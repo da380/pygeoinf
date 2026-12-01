@@ -1170,9 +1170,10 @@ class IterativeSolver(LinearSolver):
                 and on an ill-conditioned normal operator may be unreachable,
                 which with ``strict=True`` raises.
             atol: absolute floor on the same test.
-            max_iterations: iteration cap. Defaults to ``max(2 * dim, 20)``: a Krylov
-                method terminates within ``dim`` steps in exact arithmetic, but
-                rounding routinely costs a step or two more.
+            max_iterations: iteration cap. Defaults to ``max(4 * dim, 20)``: a
+                Krylov method terminates within ``dim`` steps in exact
+                arithmetic, but rounding costs more steps the worse the
+                operator is conditioned, twice ``dim`` and beyond.
             preconditioner: either a ready-made approximate inverse, or a
                 ``LinearSolver`` from which to build one once the operator is
                 known.
@@ -1293,13 +1294,15 @@ class IterativeSolver(LinearSolver):
         """The iteration cap.
 
         Krylov methods terminate within ``dim`` steps in exact arithmetic, but
-        rounding routinely costs an extra step or two, so ``dim`` itself is too
-        tight a default to be safe. A generous cap is paid for only by a solve
-        that was going to fail anyway.
+        rounding costs extra steps, more the worse the operator is
+        conditioned: conjugate gradients on a normal operator of dimension 49
+        and condition 1e5 takes about twice ``dim`` to reach a relative
+        residual of 1e-8. A generous cap is paid for only by a solve that was
+        going to fail anyway.
         """
         if self._max_iterations is not None:
             return self._max_iterations
-        return max(2 * operator.domain.dim, 20)
+        return max(4 * operator.domain.dim, 20)
 
     def _record(
         self,

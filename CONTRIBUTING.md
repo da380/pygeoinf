@@ -16,9 +16,11 @@ formatting) and `nbstripout`, and refuses commits made directly on `main`.
 The test suite is not a hook. CI runs it on Linux, Windows and macOS on every
 pull request to `main` and on `main` itself, but not on pushes to other
 branches; run whatever you touched locally before pushing (`poetry run pytest
-tests`, say). To run CI on a branch before opening a pull request, start the
-workflow by hand (`gh workflow run ci.yml --ref <branch>`, or "Run workflow" on
-the Actions tab), which runs the slow set as well.
+tests`, say). A pull request to `main` runs the slow set as well (`poetry run
+pytest tests -m slow` locally), since it is the last check before a release.
+To run CI on a branch before opening a pull request, start the workflow by
+hand (`gh workflow run ci.yml --ref <branch>`, or "Run workflow" on the Actions
+tab), which also runs both sets.
 
 CI tests the locked environment. A second workflow, `newest.yml`, runs the
 fast suite on Linux with every dependency raised to the newest version the
@@ -61,62 +63,43 @@ the same files back and forth between commits.
 
 ## Release Process
 
-This document outlines the steps to publish a new version of `pygeoinf` to PyPI.
+A release is the pull request that brings `develop` into `main`, with the new
+version number in it, followed by a GitHub release. The commit CI passes is
+the commit that is published.
 
-### Prerequisites
+### 1. Set the version in the pull request
 
-- All code changes for the new version have been merged into the `main` branch.
-- The `main` branch is stable and all tests are passing.
+On `develop`, before opening the pull request to `main` (or as a last commit
+on it), set the new version in `pyproject.toml`:
 
-### Step-by-Step Guide
+```toml
+[project]
+name = "pygeoinf"
+version = "X.Y.Z"
+```
 
-#### 1. Create a Version Bump Pull Request
+A patch release (`Z`) fixes or adjusts without adding to the public
+interface; a minor release (`Y`) adds to it. Work that is not yet settled
+stays out of the top-level namespace and does not by itself call for a minor
+release. A pull request to `main` that is not a release, a fix to the README
+say, leaves the version alone.
 
-The first step is to update the version number in the `pyproject.toml` file. This should be done in a separate branch and pull request.
+### 2. Let the checks pass, and merge
 
-1.  **Create a new branch** from `main`:
-    ```bash
-    git checkout main
-    git pull origin main
-    git checkout -b release/vX.Y.Z  # Replace X.Y.Z with the new version
-    ```
+The pull request runs the whole of CI: the lint, the fast suite and the slow
+set on Linux, Windows and macOS, and the newest-dependencies workflow. When
+they all pass, merge it into `main` as a merge commit.
 
-2.  **Update the version number** in `pyproject.toml`:
-    ```toml
-    [project]
-    name = "pygeoinf"
-    version = "X.Y.Z"  # Change this line
-    # ...
-    ```
+### 3. Publish the release on GitHub
 
-3.  **Commit and push** the change:
-    ```bash
-    git add pyproject.toml
-    git commit -m "Bump version to X.Y.Z"
-    git push origin release/vX.Y.Z
-    ```
+Merging does not publish the package. Publishing a GitHub release does, through
+`publish.yml`, which builds the package and uploads it to PyPI:
 
-4.  **Open a Pull Request** on GitHub from your `release/vX.Y.Z` branch to `main`. Title it "Release vX.Y.Z".
+```bash
+gh release create vX.Y.Z --target main --title vX.Y.Z --generate-notes
+```
 
-#### 2. Review and Merge
-
-- The pull request will trigger the CI workflow to run all tests.
-- As the repository owner, you will need to review and approve this pull request.
-- Once all checks have passed and the PR is approved, merge it into the `main` branch.
-
-#### 3. Publish the Release on GitHub
-
-Merging the PR does **not** publish the package. The final step is to create a "Release" on GitHub, which acts as the trigger for the publishing workflow.
-
-1.  **Navigate to the repository homepage** on GitHub.
-2.  **Click on "Releases"** in the right-hand sidebar.
-3.  **Click "Draft a new release"**.
-4.  **Create a new tag:** In the "Tag version" box, type the new version number (e.g., `vX.Y.Z`). Click "Create new tag: vX.Y.Z on publish".
-5.  **Target the `main` branch:** Ensure the "Target" dropdown is set to `main`.
-6.  **Add a release title:** Use the tag name as the title (e.g., `vX.Y.Z`).
-7.  **(Recommended) Write release notes:** Summarize the key changes, new features, and bug fixes in this version.
-8.  **Click "Publish release"**.
-
-Once the release is published, the `publish.yml` GitHub Action will automatically run, build the package, and upload it to PyPI.
-
-
+or, on GitHub, "Releases", then "Draft a new release": create the tag
+`vX.Y.Z` on `main`, title it `vX.Y.Z`, write the notes (the changes, the
+additions and the fixes), and publish. The tag must match the version in
+`pyproject.toml`.

@@ -187,8 +187,8 @@ class PolarBasis:
         for m, basis in enumerate(bases):
             if not isinstance(basis, SpectralBasis):
                 raise TypeError("The bases must be SpectralBasis objects.")
-            if basis.degree != m:
-                raise ValueError(f"bases[{m}] has order {basis.degree}.")
+            if basis.label != m:
+                raise ValueError(f"bases[{m}] has order {basis.label}.")
             if basis.family is not first.family:
                 raise ValueError("The bases must share one family.")
             if basis.family.index != "order":
