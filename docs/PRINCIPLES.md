@@ -62,8 +62,11 @@ Euclidean space, a field on a sphere or a ball, or a finite element space.
 6. **An inverse problem is answered with a point, a measure or a set**,
    according to the uncertainty supplied: none, a prior measure, or prior
    and noise sets. Each answer comes from an estimator that maps data to a
-   statement about a property of the model. A set answer reports outer
-   bounds with a certified bracket.
+   statement about a property of the model. A set answer reports bounds
+   from both sides. For a linear problem the bracket is certified. For a
+   nonlinear problem the outer bound rests on a claim about how far the
+   operator departs from its linearization, and the answer says whether
+   that claim was proved or estimated.
 
    Point estimators are provided as tools, used within the methods that
    carry uncertainty. A point estimator reports its error budget
@@ -122,7 +125,7 @@ Euclidean space, a field on a sphere or a ball, or a finite element space.
 | `algebra` | `HilbertSpace`, `CoordinateSpace`, `HilbertModule`, `MassWeightedSpace`, `DirectSum`, `TensorProduct`; `Operator`, `LinearOperator`, `Functional`, the expression nodes, `DiagonalLinearOperator`, the block operators, `TensorProductLinearOperator`, `Linearization` |
 | `traits` | the trait flags and their propagation rules |
 | `numerics` | linear solvers and preconditioners, the normal operators and the Tikhonov family, randomized linear algebra, the operator calculus and log-determinants, optimization and line searches, convex methods, quadratic programming, root finding, weighted chi-square distributions, Markov chain diagnostics, Gaussian mixture fitting |
-| `geometry` | convex sets, level and sublevel sets, subspaces and projectors, support functions, the feasible property set and its algorithms |
+| `geometry` | convex sets, level and sublevel sets, subspaces and projectors, support functions, the feasible property set and its algorithms; the feasible property set of a nonlinear problem, its cells, remainder bounds and searches |
 | `probability` | `ProbabilityMeasure`, `GaussianMeasure`, `GaussianMixture`, `AbsolutelyContinuousMeasure`, and the references a sampler is built on, `GaussianReference` and `MixtureReference`; products, push-forwards, conditioning, credible sets |
 | `sampling` | function-space Markov chain Monte Carlo: the target and its exact flows, the dynamics and splitting schemes they compose into, Metropolis corrections, the moves (`PCN`, `MALA`, `HMC`, `GeneralizedHMC`, `Gibbs`), the runs that apply them (`Chains`, tempered `SMC`), and the sampled posterior with its diagnostics |
 | `inference` | forward problems and their likelihood potential; point, measure and set estimators, linear and nonlinear, among them `MonteCarloEstimator`, the posterior sampled by a run of `sampling`; the reference constructors for a posterior |

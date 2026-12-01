@@ -916,7 +916,7 @@ class TestScalesOfThePriorsOwn:
         cosines = np.clip(directions @ directions.T, -1.0, 1.0)
         theirs = np.zeros((len(points), len(points)))
         for basis in field.basis:
-            l = basis.degree
+            l = basis.label
             modes = basis.evaluate(radii) * basis.theta ** (-field.beta)
             theirs += (
                 (2 * l + 1)
