@@ -22,6 +22,13 @@ To run CI on a branch before opening a pull request, start the workflow by
 hand (`gh workflow run ci.yml --ref <branch>`, or "Run workflow" on the Actions
 tab), which also runs both sets.
 
+The checks a pull request to `main` must pass are named in the "checks"
+ruleset on `main` (Settings, Rules), which no one can bypass: the lint, `Test`
+and `Slow tests` on each platform, and the newest-dependencies test. A check's
+name is its job's `name:`. Renaming a job, or adding or removing a platform,
+needs the same change to the ruleset, or every pull request waits for a check
+that never reports.
+
 CI tests the locked environment. A second workflow, `newest.yml`, runs the
 fast suite on Linux with every dependency raised to the newest version the
 pins in `pyproject.toml` admit. It runs on the same pull requests and pushes,
@@ -102,4 +109,55 @@ gh release create vX.Y.Z --target main --title vX.Y.Z --generate-notes
 or, on GitHub, "Releases", then "Draft a new release": create the tag
 `vX.Y.Z` on `main`, title it `vX.Y.Z`, write the notes (the changes, the
 additions and the fixes), and publish. The tag must match the version in
-`pyproject.toml`.
+`pyproject.toml`: `publish.yml` checks this before it builds anything, and a
+mismatch stops the release with nothing uploaded.
+
+### 4. Bring `develop` up to `main`
+
+The merge commit is on `main` alone. The "checks" ruleset requires a pull
+request's branch to be up to date with `main`, so fast-forward `develop` to
+it before the next commit there:
+
+```bash
+git checkout develop
+git fetch origin
+git merge --ff-only origin/main
+git push
+```
+
+### The whole release with `gh`
+
+The steps above as commands, from a clean `develop` (with `gh auth login`
+done once):
+
+```bash
+# 1. Set the version and push it
+poetry version X.Y.Z                 # or edit pyproject.toml
+git commit -am "Release X.Y.Z"
+git push
+
+# 2. Open the pull request and wait for its checks
+gh pr create --base main --head develop --title "Release X.Y.Z" --fill
+gh pr checks <number> --watch
+
+#    A job that fails without running ("not acquired by Runner", which
+#    macOS runners do when GitHub is short of them) needs only a re-run;
+#    the run's number is in the check's link
+gh run rerun <run-id> --failed
+
+#    Merge as a merge commit. The "main" ruleset asks for a code owner's
+#    approval and GitHub does not let an author approve their own pull
+#    request; an administrator merges past that with --admin, which the
+#    "checks" ruleset does not allow past a failing check
+gh pr merge <number> --merge --admin
+
+# 3. Publish, and watch the upload
+gh release create vX.Y.Z --target main --title vX.Y.Z --generate-notes
+gh run list --workflow publish.yml --limit 1
+gh run watch <run-id>
+poetry run python -m pip index versions pygeoinf   # PyPI's page can lag
+
+# 4. Bring develop up to main
+git checkout develop && git fetch origin
+git merge --ff-only origin/main && git push
+```
