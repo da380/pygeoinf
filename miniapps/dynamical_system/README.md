@@ -1,5 +1,10 @@
 # Parameters of a dynamical system
 
+How the app is built on the library is walked through in [IMPLEMENTATION.md](IMPLEMENTATION.md).
+The same kind of problem, a pendulum with two parameters and nothing
+between them and the readings but the integration, is
+[tutorial 15](../../tutorials/15_dynamical_system.py).
+
 A double pendulum is released from rest at known angles. Its two masses and
 two lengths are unknown. Some of its angles are read at irregular times, with
 noise, and its angular rates are never seen. The problem is to say what the
@@ -70,7 +75,7 @@ readings of each angle.
 | derivative against finite differences | 1e-7 |
 | adjoint against derivative, by the sensitivities | 5e-15 |
 | adjoint against derivative, by the adjoint equation | 2e-8 |
-| adjoint against derivative, with an unknown forcing of 1098 components | 8e-9 |
+| adjoint against derivative, with an unknown forcing of 1098 components | 5e-10 |
 | second derivative against differences of the first | 5e-7 |
 | its adjoint against it | 2e-9 |
 
@@ -151,44 +156,50 @@ angles fix it.
 
 The readings now come from a pendulum under a forcing nobody recorded, an
 angular acceleration of each arm drawn from a Gaussian prior with standard
-deviation 0.3 rad/s^2 and a correlation time of 0.3 s.
+deviation 0.03 rad/s^2 and a correlation time of 0.3 s. It moves the
+readings by 0.18 rad in all, against 0.15 rad of noise.
 
 | | `l1` | `l2` | chi-squared, 60 readings |
 |---|---|---|---|
-| forcing ignored: posterior sd | 0.15% | 0.20% | 1406 |
-| forcing ignored: truth away by | 43 sd | 25 sd | |
-| forcing unknown: posterior sd | 2.3% | 1.2% | 35 |
-| forcing unknown: truth away by | 0.1 sd | 0.6 sd | |
+| forcing ignored: posterior sd | 0.14% | 0.21% | 71 |
+| forcing ignored: truth away by | 4.2 sd | 3.1 sd | |
+| forcing unknown: posterior sd | 0.40% | 0.31% | 46 |
+| forcing unknown: truth away by | 0.1 sd | 0.2 sd | |
 
-With the forcing ignored the model of parts B and C cannot fit the readings,
-and reports the lengths to a fifth of a per cent with the truth tens of
-standard deviations away. With the forcing unknown the model is the pair of
-the parameters and the forcing, 1102 unknowns; the search for the most
-probable pair takes 15 Newton iterations, each gradient one adjoint
-integration, and the lengths' posterior is ten times wider and holds the
-truth.
+With the forcing ignored, the model of parts B and C fits the readings
+about as well as the noise allows, so nothing in the misfit says that
+anything is missing, and it reports the lengths with the truth four and
+three standard deviations away. With the forcing unknown the model is the
+pair of the parameters and the forcing, 1102 unknowns. The search for the
+most probable pair takes 8 Newton iterations, each gradient one adjoint
+integration, and the lengths' posterior is one and a half to three times
+wider and holds the truth.
 
-The forcing itself is recovered where the readings constrain it: the mode's
-error is half the forcing's own size, and the truth lies within two
-posterior standard deviations of it at 97% of the nodes. At the end of the
-record, where a push has had no time to show in the readings, the mode
-returns to zero and the posterior is the prior.
+The forcing itself is only roughly recovered: the mode follows its slower
+part where the readings constrain it, and returns to zero at the end of the
+record, where a push has had no time to show in the readings. The mode's
+error is 0.027 rad/s^2 against the forcing's own 0.033, the posterior
+standard deviation is at best 0.018 against the prior's 0.03, and the truth
+lies within two posterior standard deviations of the mode at 95% of the
+nodes.
 
 The joint Gaussian is the prior with as many directions corrected as there
 are readings, which is exact for the Gauss-Newton curvature and needs no
 solve for its covariance.
 
-This part is the expensive one, twenty-one minutes at the full scale against
-under three at the quick one: six minutes for the search and the Gaussian,
-every correction a tangent and an adjoint integration, and fifteen for the
-chains. `--table 16` reads the rule's Jacobians along the state from a table
-instead of from the rule, which makes the linearized integrations three
-times cheaper and leaves the adjoint agreeing with the derivative to 1e-6
-where the rule itself gives 1e-8.
+The chains about the joint Gaussian, with the step fixed at 0.5, accept
+0.45 of their proposals at the full scale, reach R-hat 1.02 after 600
+steps and give spreads for the lengths of 0.41% and 0.32%, the Gaussian's
+to within their error. A forcing ten times larger, `--forcing-std 0.3`,
+shows the cost of ignoring it more starkly, but its posterior is further
+from the joint Gaussian and the same chains accept about one proposal in
+eight; the local MALA,
+`--sampler local`, accepts 0.43 there, at 4.7 s a step.
 
-The chains about the joint Gaussian are converged at the quick scale
-(acceptance 0.86, R-hat below 1.04, the same spreads as the Gaussian's) and
-not at the full one: with a step fixed at 0.5 their acceptance is 0.12 and
-R-hat reaches 1.13 after 2400 steps. Their spreads for the lengths, 2.0% and
-1.1%, are near the Gaussian's, and are not to be relied on until they are
-run for longer or with a shorter step.
+This part is the expensive one, fifteen minutes at the full scale against
+two at the quick one: three and a half minutes for the search and the
+Gaussian, every correction a tangent and an adjoint integration, and twelve
+for the chains. `--table 16` reads the rule's Jacobians along the state
+from a table instead of from the rule, which makes the linearized
+integrations three times cheaper and leaves the adjoint agreeing with the
+derivative to 1e-6 where the rule itself gives 1e-8.
