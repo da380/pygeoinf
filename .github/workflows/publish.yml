@@ -1,18 +1,57 @@
 name: Publish to PyPI
 
+# Publishing a GitHub release builds the package and uploads it to PyPI. The
+# tests are not run again here: main moves only by pull requests, and each
+# ran the whole suite, slow tests included, before it was merged, so the
+# commit those checks passed is the commit published (see CONTRIBUTING.md).
 on:
   release:
     types: [published]
 
+permissions:
+  contents: read
+
 jobs:
-  publish:
+  # The release tag and the version in pyproject.toml are set by hand, in two
+  # places. If they disagree, PyPI accepts whatever pyproject says and the tag
+  # points at something never published under its name; PyPI does not allow
+  # a version to be uploaded twice, so this is checked before anything is
+  # built.
+  version:
+    name: Tag matches version
     runs-on: ubuntu-latest
 
     steps:
-    - uses: actions/checkout@v3
+    - uses: actions/checkout@v7
 
     - name: Set up Python
-      uses: actions/setup-python@v4
+      uses: actions/setup-python@v7
+      with:
+        python-version: '3.12'
+
+    - name: Install Poetry
+      run: pip install poetry
+
+    - name: Check the tag matches the package version
+      run: |
+        version=$(poetry version --short)
+        tag="${GITHUB_REF_NAME#v}"
+        if [ "$version" != "$tag" ]; then
+          echo "::error::Release tag '${GITHUB_REF_NAME}' does not match pyproject.toml version '${version}'."
+          exit 1
+        fi
+        echo "Tag and version agree on ${version}."
+
+  publish:
+    name: Publish to PyPI
+    needs: version
+    runs-on: ubuntu-latest
+
+    steps:
+    - uses: actions/checkout@v7
+
+    - name: Set up Python
+      uses: actions/setup-python@v7
       with:
         python-version: '3.12'
 

@@ -22,6 +22,13 @@ To run CI on a branch before opening a pull request, start the workflow by
 hand (`gh workflow run ci.yml --ref <branch>`, or "Run workflow" on the Actions
 tab), which also runs both sets.
 
+The checks a pull request to `main` must pass are named in the "checks"
+ruleset on `main` (Settings, Rules), which no one can bypass: the lint, `Test`
+and `Slow tests` on each platform, and the newest-dependencies test. A check's
+name is its job's `name:`. Renaming a job, or adding or removing a platform,
+needs the same change to the ruleset, or every pull request waits for a check
+that never reports.
+
 CI tests the locked environment. A second workflow, `newest.yml`, runs the
 fast suite on Linux with every dependency raised to the newest version the
 pins in `pyproject.toml` admit. It runs on the same pull requests and pushes,
@@ -102,4 +109,5 @@ gh release create vX.Y.Z --target main --title vX.Y.Z --generate-notes
 or, on GitHub, "Releases", then "Draft a new release": create the tag
 `vX.Y.Z` on `main`, title it `vX.Y.Z`, write the notes (the changes, the
 additions and the fixes), and publish. The tag must match the version in
-`pyproject.toml`.
+`pyproject.toml`: `publish.yml` checks this before it builds anything, and a
+mismatch stops the release with nothing uploaded.
