@@ -1,0 +1,4 @@
+# Every change to main needs the approval of the repository's owner. The
+# "main" ruleset requires a code owner's review on pull requests to main, so
+# an approval from anyone else with write access does not count.
+* @da380
