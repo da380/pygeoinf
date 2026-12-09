@@ -1159,6 +1159,10 @@ def _dual_cost(
             )
         )
     )
+    if structure.noise is None:
+        # Exact data with a quadratic prior is quadratic too; the point {0}
+        # contributes nothing.
+        return float(data_space.inner_product(certificate, data)) + prior_term
     noise_term = -data_space.inner_product(
         certificate, structure.noise_center()
     ) + float(

@@ -926,6 +926,38 @@ class TestTheSplitting:
             )
             assert misfit <= 0.1 + 10 * tolerance * forward.codomain.norm(data)
 
+    @pytest.mark.parametrize("shape", ["ball", "ellipsoid"])
+    def test_it_brackets_the_closed_form_on_exact_data(self, setting, shape):
+        """Exact data with a quadratic prior: the point ``{0}`` adds nothing
+        to the dual cost, and the splitting brackets the closed form."""
+        from pygeoinf.geometry.feasible import Splitting
+
+        model, forward, target, truth, data = setting
+        prior = Ball(model, radius=3.0)
+        if shape == "ellipsoid":
+            prior = Ellipsoid(
+                model,
+                prior.precision * 4.0,
+                center=model.scale(0.1, truth),
+                covariance=prior.covariance * 0.25,
+            )
+            data = forward(model.scale(0.1, truth))
+        feasible = FeasiblePropertySet(forward, target, prior, data)
+        assert feasible.form == "closed_form"
+        tolerance = 1e-7
+        splitting = Splitting(tolerance=tolerance, max_iterations=50_000)
+        for q in directions(target.codomain)[:2]:
+            closed = feasible.support(q)
+            split = feasible.support_result(q, via=splitting)
+            scale = 1.0 + abs(closed)
+            assert np.isfinite(split.value)
+            # The outer value is a bound whatever the iterate; the inner one
+            # is attained by a model feasible to the tolerance.
+            assert split.value >= closed - 1e-9 * scale
+            assert split.inner <= closed + 10 * tolerance * scale
+            assert split.converged
+            assert split.value == pytest.approx(closed, rel=1e-4, abs=1e-6)
+
 
 class TestDistanceAndTheGeneralSearch:
     def test_distance_agrees_with_the_search_on_balls(self, setting):
