@@ -692,6 +692,92 @@ class TestBackusGilbert:
             biased.push_forward(summary)(shifted), summary(centered(data)), atol=1e-8
         )
 
+    @pytest.mark.parametrize("kind", ["ball", "ellipsoid", "point"])
+    def test_a_noise_set_center_is_removed_and_pushed_forward(self, setting, rng, kind):
+        """``X (d - b)`` for a noise set about ``b``, as for a measure of
+        expectation ``b``: the estimate on ``A m + b`` is the estimate on
+        ``A m`` with the set centered, and a pushed estimator keeps the
+        offset."""
+        model, forward, target, truth, data = setting
+        data_space = forward.codomain
+        offset = data_space.random(rng=rng)
+        radius = 0.0 if kind == "point" else 0.3
+        about = Ball(data_space, radius=radius, center=offset)
+        centered_set = Ball(data_space, radius=radius)
+        if kind == "ellipsoid":
+            about = Ellipsoid(
+                data_space,
+                centered_set.precision,
+                center=offset,
+                covariance=centered_set.covariance,
+            )
+            centered_set = Ellipsoid(
+                data_space,
+                centered_set.precision,
+                covariance=centered_set.covariance,
+            )
+        biased = BackusGilbert(
+            LinearForwardProblem(forward, error=about), target, alpha=0.5
+        )
+        centered = BackusGilbert(
+            LinearForwardProblem(forward, error=centered_set), target, alpha=0.5
+        )
+        shifted = data_space.add(data, offset)
+        assert np.allclose(biased(shifted), centered(data), atol=1e-8)
+        assert np.allclose(
+            biased.bias(truth), biased.unresolved()(model.scale(-1.0, truth))
+        )
+        summary = LinearOperator.from_matrix(
+            target.codomain,
+            EuclideanSpace(1),
+            np.ones((1, target.codomain.dim)),
+            form="components",
+        )
+        assert np.allclose(
+            biased.push_forward(summary)(shifted), summary(centered(data)), atol=1e-8
+        )
+
+    def test_a_set_and_a_measure_about_one_center_agree(self, setting, rng):
+        model, forward, target, truth, data = setting
+        data_space = forward.codomain
+        offset = data_space.random(rng=rng)
+        from_ball = BackusGilbert(
+            LinearForwardProblem(
+                forward, error=Ball(data_space, radius=0.3, center=offset)
+            ),
+            target,
+        )
+        from_measure = BackusGilbert(
+            LinearForwardProblem(
+                forward,
+                error=GaussianMeasure.from_standard_deviation(
+                    data_space, 0.3, expectation=offset
+                ),
+            ),
+            target,
+        )
+        assert np.allclose(from_ball(data), from_measure(data), atol=1e-8)
+
+    def test_the_estimate_is_what_its_certificate_bounds(self, setting, rng):
+        """With a prior ball about the origin the linear certificate of ``X``
+        is symmetric about ``X (d - b)``, so its two ends average to the
+        estimate whatever the noise set's center."""
+        model, forward, target, truth, data = setting
+        data_space = forward.codomain
+        noise = Ball(data_space, radius=0.1, center=data_space.random(rng=rng))
+        problem = LinearForwardProblem(forward, error=noise)
+        prior = Ball(model, radius=3.0)
+        estimator = BackusGilbert(problem, target, covariance=prior.covariance)
+        feasible = BackusGilbertParker(problem, target, prior)(data)
+        route = LinearCertificate(operator=estimator.operator)
+        space = target.codomain
+        for q in directions(space):
+            upper = feasible.support(q, via=route)
+            lower = -feasible.support(space.negative(q), via=route)
+            assert space.inner_product(q, estimator(data)) == pytest.approx(
+                0.5 * (upper + lower), abs=1e-8 * max(1.0, abs(upper), abs(lower))
+            )
+
 
 class TestTheLinearizedSet:
     """A nonlinear forward problem linearized about a model: exact for the

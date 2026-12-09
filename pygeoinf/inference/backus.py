@@ -598,10 +598,13 @@ class BackusGilbert(LinearPointEstimator):
     ``α`` is the knob. A small ``α`` buys resolution with noise; a large
     one the reverse. When the data error is a measure with a nonzero
     expectation ``mu_e`` the estimate is ``X (d − mu_e)``, so that the
-    noise it passes has mean zero. The estimate is affine in the data, with
-    :meth:`resolution` and :meth:`propagated_covariance` from the base class
-    as its error budget and :meth:`unresolved`, ``T − X A``, as what it
-    cannot see.
+    noise it passes has mean zero. When it is a ball or an ellipsoid about
+    a center ``b`` the estimate is ``X (d − b)``, as the feasible set takes
+    ``b`` from the data, and it is then the value that the linear
+    certificate of the same ``X`` bounds. The estimate is affine in the
+    data, with :meth:`resolution` and :meth:`propagated_covariance` from the
+    base class as its error budget and :meth:`unresolved`, ``T − X A``, as
+    what it cannot see.
 
     What it does not state is a bound on the unresolved part, because no
     bound on the model has been named. Backus and Gilbert's original
@@ -689,16 +692,26 @@ class BackusGilbert(LinearPointEstimator):
             if problem.has_error and isinstance(problem.error, ProbabilityMeasure)
             else None
         )
-        translation = None
+        # The error's known offset: a measure's expectation, or the center of
+        # a ball or an ellipsoid, which the feasible set takes from the data
+        # in the same way (FeasibleStructure.shifted_data).
+        offset = None
+        center = None
         if error is not None and not (
             isinstance(error, GaussianMeasure) and error.has_zero_expectation
         ):
-            expectation = error.expectation
+            offset = error.expectation
+        elif problem.has_error and isinstance(problem.error, (Ball, Ellipsoid)):
+            if problem.data_space.norm(problem.error.center) > 0.0:
+                center = problem.error.center
+                offset = center
+        translation = None
+        if offset is not None:
             space = operator.codomain
 
             def translation() -> Any:
-                # -X mu_e, one solve, made on first use.
-                return space.negative(operator(expectation))
+                # -X mu_e, or -X b for a set about b; one solve, on first use.
+                return space.negative(operator(offset))
 
         super().__init__(
             operator,
@@ -712,6 +725,29 @@ class BackusGilbert(LinearPointEstimator):
         self._covariance = covariance
         self._error_covariance = error_covariance
         self._alpha = alpha
+        self._error_center = center
+
+    def bias(self, model: Any, /) -> Any:
+        """``X (A m + b) − X b − T m == (X A − T) m`` for a noise set about ``b``.
+
+        A set has no expectation, so the bias is taken at its center, the
+        error the estimate removes; for a measure it is the base class's, at
+        the expectation.
+
+        Args:
+            model: the model to evaluate the bias at.
+
+        Returns:
+            A vector of the property space.
+        """
+        if self._error_center is None:
+            return super().bias(model)
+        expected = self.data_space.add(
+            self._problem.forward_operator(model), self._error_center
+        )
+        return self.property_space.subtract(
+            self._value(expected), self.property_operator(model)
+        )
 
     @property
     def forward_problem(self) -> LinearForwardProblem:
