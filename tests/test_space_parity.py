@@ -48,6 +48,18 @@ def build_geometries():
 GEOMETRIES = build_geometries()
 
 
+def _within(values, reference, eps):
+    """Whether *values* meet a transform accuracy *eps*, with a factor of ten to spare.
+
+    finufft's eps bounds the error relative to the norm of the whole output,
+    not at each point, and a transform may deliver close to eps rather than
+    well inside it: a point where the field is small can carry an error far
+    above eps times its own value.
+    """
+    error = np.linalg.norm(np.subtract(values, reference))
+    return error <= 10 * eps * np.linalg.norm(reference)
+
+
 @pytest.fixture(params=sorted(GEOMETRIES))
 def geometry(request):
     return request.param, GEOMETRIES[request.param]()
@@ -665,7 +677,7 @@ class TestTransformOptions:
 
         exact = space.basis_matrix(points) @ space.to_components(field)
         loose = space.evaluate(field, points, eps=1e-4)
-        assert loose == pytest.approx(exact, rel=1e-3, abs=1e-4 * np.abs(exact).max())
+        assert _within(loose, exact, 1e-4)
 
     def test_the_operator_passes_them_down(self, geometry, rng):
         _, space = geometry
@@ -673,9 +685,7 @@ class TestTransformOptions:
         points = space.random_points(300, rng=rng)
 
         operator = space.point_evaluation_operator(points, nthreads=2, eps=1e-8)
-        assert operator(field) == pytest.approx(
-            space.evaluate(field, points), rel=1e-6, abs=1e-8
-        )
+        assert _within(operator(field), space.evaluate(field, points), 1e-8)
         assert operator.adjoint(operator(field)) is not None
 
     def test_the_defaults_are_left_to_the_geometry(self, geometry, rng):
