@@ -424,6 +424,14 @@ class NonlinearBackusGilbertParker(SetEstimator):
       The bracket is as good as the bound, which is the caller's claim
       about the operator, certified or estimated, and is reported as such.
 
+    A bracket reported certified is proved in exact arithmetic: the claim
+    is a theorem about the operator, and the constraint set's support
+    function, which the outer side reads, is in closed form. The rounding
+    of the floating-point computation is not bounded, there being no
+    directed rounding. An outer value that rests on a support function
+    computed by an optimization, as a constraint set given by a level
+    function has, is reported estimated whatever the claim.
+
     .. code-block:: python
 
         feasible = NonlinearBackusGilbertParker(problem, T, prior)(data)
@@ -600,11 +608,12 @@ class BackusGilbert(LinearPointEstimator):
     expectation ``mu_e`` the estimate is ``X (d − mu_e)``, so that the
     noise it passes has mean zero. When it is a ball or an ellipsoid about
     a center ``b`` the estimate is ``X (d − b)``, as the feasible set takes
-    ``b`` from the data, and it is then the value that the linear
-    certificate of the same ``X`` bounds. The estimate is affine in the
-    data, with :meth:`resolution` and :meth:`propagated_covariance` from the
-    base class as its error budget and :meth:`unresolved`, ``T − X A``, as
-    what it cannot see.
+    ``b`` from the data; with a prior centered at the origin it is then the
+    midpoint, in every direction, of the interval the linear certificate of
+    the same ``X`` gives. The estimate is affine in the data, with
+    :meth:`resolution` and :meth:`propagated_covariance` from the base class
+    as its error budget and :meth:`unresolved`, ``T − X A``, as what it
+    cannot see.
 
     What it does not state is a bound on the unresolved part, because no
     bound on the model has been named. Backus and Gilbert's original

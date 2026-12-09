@@ -9,6 +9,7 @@ field and of its square on an interval.
 
 from __future__ import annotations
 
+import copy
 import functools
 
 import numpy as np
@@ -23,7 +24,7 @@ from pygeoinf import (
     Operator,
 )
 from pygeoinf.algebra.operators import EvaluationError, LinearFunctional
-from pygeoinf.geometry.convex import Ball, HalfSpace, Polytope
+from pygeoinf.geometry.convex import Ball, HalfSpace, Polytope, Zonotope
 from pygeoinf.geometry.feasible import FeasiblePropertySet, FeasibleStructure
 from pygeoinf.inference import NonlinearBackusGilbertParker
 from pygeoinf.geometry.nonlinear import (
@@ -33,6 +34,7 @@ from pygeoinf.geometry.nonlinear import (
     LocalSearch,
     NonlinearFeasiblePropertySet,
     NormRemainder,
+    RemainderBound,
     SampledRemainder,
 )
 from pygeoinf.symmetric_space import line, plane
@@ -2067,6 +2069,37 @@ class TestWhereTheOperatorCannotBeEvaluated:
         assert feasible.is_feasible(result.extremal_model)
         assert cell.contains(result.extremal_model)
 
+    def test_the_search_over_cells_works_around_a_refused_center(self):
+        """A half whose center the map refuses is bounded about another of its models, or by its own reach."""
+        feasible = self.guarded_set()
+        _, forward, weights, data = two_parameter_problem(3)
+        truth = known_support(3, 1.0, 0.05)
+        result = feasible.support_result(
+            np.array([1.0]),
+            via=BranchAndPrune(attenuation_remainder(forward, weights), rtol=1e-2),
+        )
+        assert result.converged and result.certified and not result.refuted
+        assert feasible.is_feasible(result.extremal_model)
+        assert result.inner <= truth + 1e-6 <= result.value + 2e-6
+        # Cells were met whose center the map refuses, and some whose point
+        # nearest the prior's center it refuses too.
+        refused = [r.cell for r in result.cells if r.cell.center[0] < -0.2]
+        assert refused
+        assert any(
+            cell.point(
+                np.clip(cell.offsets(np.zeros(2)), -cell.half_widths, cell.half_widths)
+            )[0]
+            < -0.2
+            for cell in refused
+        )
+        # The cover: every model the map evaluates at that fits is in a cell
+        # left standing or pruned.
+        axis = np.linspace(-1.0, 1.0, 201)
+        grid = np.stack(np.meshgrid(axis, axis), -1).reshape(-1, 2)
+        fits = np.linalg.norm(np.exp(-(grid @ weights.T)) - data, axis=1) <= 0.05
+        fits &= (np.linalg.norm(grid, axis=1) <= 1.0) & (grid[:, 0] >= -0.2)
+        assert_the_cells_cover(result, grid[fits])
+
 
 class TestTheCellsLinearizedOperatorAsAMatrix:
     def test_the_matrix_and_the_operator_give_the_same_bound(self, rng):
@@ -2100,6 +2133,731 @@ class TestTheCellsLinearizedOperatorAsAMatrix:
         # The unit ball reaches 1 + 0.3 one way along the first, and
         # 2 (1 + 0.4) along the second, from this center.
         assert np.allclose(cell.half_widths, [1.3, 2.8])
+
+
+# --------------------------------------------------------------------- #
+#                 A cell's reach across its slabs                        #
+# --------------------------------------------------------------------- #
+
+
+def metric_orthonormal(space, vectors):
+    """Gram-Schmidt in the space's own metric."""
+    out = []
+    for vector in vectors:
+        for done in out:
+            vector = space.axpy(-space.inner_product(done, vector), done, vector)
+        out.append(space.scale(1.0 / space.norm(vector), vector))
+    return out
+
+
+def slab_supremum(space, cell, vector):
+    """``sup |(v, m − center)|`` over the slabs cut by the cell's ball, by an optimizer.
+
+    Written in components with the space's Gram matrix, so that it is the
+    other route to the number on a dense metric as well.
+    """
+    from scipy.optimize import minimize
+
+    gram = space.gram_matrix()
+    center, ball = cell.center, cell.ball
+    constraints = [
+        {
+            "type": "ineq",
+            "fun": lambda m: ball.radius**2
+            - (m - ball.center) @ gram @ (m - ball.center),
+        }
+    ]
+    for direction, half_width in zip(cell.directions, cell.half_widths):
+        row = gram @ direction
+        constraints.append(
+            {"type": "ineq", "fun": lambda m, r=row, w=half_width: w - r @ (m - center)}
+        )
+        constraints.append(
+            {"type": "ineq", "fun": lambda m, r=row, w=half_width: w + r @ (m - center)}
+        )
+    row = gram @ vector
+    best = 0.0
+    for sign in (1.0, -1.0):
+        for start in (center, ball.center):
+            found = minimize(
+                lambda m: -sign * (row @ (m - center)),
+                start,
+                constraints=constraints,
+                method="SLSQP",
+                options={"ftol": 1e-14, "maxiter": 1000},
+            )
+            if min(c["fun"](found.x) for c in constraints) >= -1e-9:
+                best = max(best, -found.fun)
+    return best
+
+
+class TestACellsReachAcrossItsSlabs:
+    """A cell held in a ball pays the ball's radius across its slabs, wherever its center lies along them."""
+
+    def setting(self, space, rng, *, along_the_slabs=True):
+        directions = metric_orthonormal(
+            space, [space.random(rng=rng) for _ in range(3)]
+        )
+        ball = Ball(space, radius=1.0, center=space.scale(0.3, space.random(rng=rng)))
+        center = ball.center
+        for weight, direction in zip((0.7, -0.4, 0.2), directions):
+            center = space.axpy(weight, direction, space.copy(center))
+        if not along_the_slabs:
+            center = space.axpy(0.2, space.random(rng=rng), center)
+        cell = Cell(
+            space,
+            center,
+            directions=directions,
+            half_widths=[0.2, 0.5, 0.9],
+            ball=ball,
+        )
+        return cell
+
+    @pytest.mark.parametrize("dense", [False, True])
+    def test_it_is_the_supremum_for_a_cell_cut_along_its_slabs(self, rng, dense):
+        """Two routes to one number: the dual's fixed point, and an optimizer."""
+        space = make_dense_metric_space(5) if dense else EuclideanSpace(5)
+        cell = self.setting(space, rng)
+        for _ in range(4):
+            vector = space.random(rng=rng)
+            assert cell.half_width(vector) == pytest.approx(
+                slab_supremum(space, cell, vector), rel=1e-6
+            )
+
+    @pytest.mark.parametrize("dense", [False, True])
+    def test_it_bounds_a_cell_off_the_span_and_never_exceeds_the_old_bound(
+        self, rng, dense
+    ):
+        space = make_dense_metric_space(5) if dense else EuclideanSpace(5)
+        for along in (True, False):
+            cell = self.setting(space, rng, along_the_slabs=along)
+            # The same slabs bounded about the cell's own center, by the
+            # distance from it that the ball allows.
+            about = Cell(
+                space,
+                cell.center,
+                directions=cell.directions,
+                half_widths=cell.half_widths,
+                radius=cell.radius,
+            )
+            for _ in range(4):
+                vector = space.random(rng=rng)
+                bound = cell.half_width(vector)
+                assert bound >= slab_supremum(space, cell, vector) - 1e-9
+                assert bound <= about.half_width(vector) * (1.0 + 1e-12)
+
+    def test_a_vector_near_the_span_pays_for_its_part_across(self):
+        """The control: a part across the slabs of 5e-7 reaches five hundred times the slab."""
+        space = EuclideanSpace(3)
+        slab = np.array([1.0, 0.0, 0.0])
+        vector = np.array([1.0, 5e-7, 0.0])
+        cell = Cell(
+            space, np.zeros(3), directions=[slab], half_widths=[1e-6], radius=1e3
+        )
+        # A model of the cell: on the slab's edge, and across it out to the radius.
+        model = np.array([1e-6, np.sqrt(1e6 - 1e-12), 0.0])
+        assert cell.contains(model)
+        reach = abs(vector @ model)
+        assert reach > 100.0 * 1e-6
+        assert cell.half_width(vector) >= reach
+        together = cell.bounds_along(
+            np.array([[slab @ vector]]), np.array([np.linalg.norm(vector)])
+        )
+        assert together[0] >= reach
+        # With no radius nothing bounds it; the slab's own direction is
+        # bounded by the slab alone.
+        unbounded = Cell(space, np.zeros(3), directions=[slab], half_widths=[1e-6])
+        assert unbounded.half_width(vector) == float("inf")
+        assert unbounded.half_width(-3.0 * slab) == pytest.approx(3e-6, rel=1e-12)
+
+    def test_a_cell_cut_off_the_prior_s_center_brackets_no_wider_than_before(self):
+        """Two routes: the cell held in the prior, and the same slabs bounded about their own center."""
+        feasible = two_parameter_set(3, 1.0, 0.05)
+        _, forward, weights, data = two_parameter_problem(3)
+        truth, best = searched_support(weights, data, 1.0, 0.05)
+        claim = attenuation_remainder(forward, weights)
+        # One slab, so that two of the three paths reach across it; the
+        # center lies off the prior's along the slab, as a half's does.
+        slab = weights[0] / np.linalg.norm(weights[0])
+        center = (slab @ best + 0.1) * slab
+        cell = feasible.cell(center, directions=[slab], half_widths=[0.25])
+        about = Cell(
+            feasible.model_space,
+            center,
+            directions=[slab],
+            half_widths=[0.25],
+            radius=cell.radius,
+        )
+        assert cell.contains(best) and about.contains(best)
+        assert cell.radius == pytest.approx(1.0 + np.linalg.norm(center))
+        held, before = claim.remainder_set(cell), claim.remainder_set(about)
+        assert np.all(held.upper <= before.upper * (1.0 + 1e-12))
+        assert np.any(held.upper < 0.9 * before.upper)
+        direction = np.array([1.0])
+        new = feasible.cell_support_result(direction, cell, claim)
+        old = feasible.cell_support_result(direction, about, claim)
+        for result in (new, old):
+            assert result.certified and not result.refuted
+            assert result.inner <= truth + 1e-6 <= result.value + 1e-6
+        assert new.value < old.value - 1e-3
+
+
+# --------------------------------------------------------------------- #
+#                A search over cells on dense metrics                    #
+# --------------------------------------------------------------------- #
+
+
+def dense_exponential_problem(*, refuse_overflow=True):
+    """``F(m) = W exp(−B m)`` on dense model and data metrics, with sets, data and a claim.
+
+    Two parameters, so that a grid over the model's components, measured in
+    the model metric, finds the truth. ``W`` has entries of both signs, so
+    the remainder's box reaches the data space through the range of each
+    row of its matrix, and the data metric is not diagonal, so a box read in
+    components where the metric was meant would show. Without
+    ``refuse_overflow`` the map returns what the exponential gives far from
+    the prior, infinities among it.
+
+    Returns the set, the certified claim, ``B`` and ``W`` as matrices.
+    """
+    rng = np.random.default_rng(11)
+    model, data_space = make_dense_metric_space(2), make_dense_metric_space(3)
+    weights = np.abs(rng.normal(size=(3, 2))) + 0.3
+    mixing = np.array([[1.0, 0.3, -0.2], [0.1, 1.0, 0.4], [-0.3, 0.2, 1.0]])
+
+    def value(m):
+        exponents = -(weights @ m)
+        if refuse_overflow and np.any(exponents > 50.0):
+            raise EvaluationError("The exponential overflows at this model.")
+        with np.errstate(over="ignore", invalid="ignore"):
+            return mixing @ np.exp(exponents)
+
+    def derivative(m):
+        with np.errstate(over="ignore", invalid="ignore"):
+            scaled = np.exp(-(weights @ m))[:, None] * weights
+            return LinearOperator.from_matrix(
+                model, data_space, -mixing @ scaled, form="components"
+            )
+
+    forward = Operator.from_callables(model, data_space, value, derivative=derivative)
+    nodes = EuclideanSpace(3)
+    claim = ComponentwiseRemainder(
+        data_space,
+        LinearOperator.from_matrix(model, nodes, weights, form="components"),
+        lambda low, high: (np.exp(-high), np.exp(-low)),
+        then=LinearOperator.from_matrix(nodes, data_space, mixing, form="components"),
+    )
+    property_operator = LinearOperator.from_matrix(
+        model, EuclideanSpace(1), np.array([[1.0, -0.6]]), form="components"
+    )
+    sigma = 0.06
+    error = rng.normal(size=3)
+    error *= 0.5 * sigma / data_space.norm(error)
+    data = value(np.array([0.25, -0.15])) + error
+    feasible = NonlinearFeasiblePropertySet(
+        forward,
+        property_operator,
+        Ball(model, radius=1.0),
+        data,
+        noise=Ball(data_space, radius=sigma),
+    )
+    return feasible, claim, weights, mixing
+
+
+def dense_feasible(points):
+    """Which rows of an array of model components lie in the prior and fit, in the two metrics."""
+    feasible, _, weights, mixing = dense_exponential_problem()
+    model, data_space = feasible.model_space, feasible.data_space
+    residual = feasible.data - np.exp(-(points @ weights.T)) @ mixing.T
+    misfit = np.einsum("ij,jk,ik->i", residual, data_space.gram_matrix(), residual)
+    size = np.einsum("ij,jk,ik->i", points, model.gram_matrix(), points)
+    return (misfit <= feasible.noise.radius**2) & (size <= feasible.prior.radius**2)
+
+
+def dense_grid(count):
+    """A grid over the components of the models the prior can hold."""
+    feasible, _, _, _ = dense_exponential_problem()
+    reach = 1.0 / np.sqrt(np.linalg.eigvalsh(feasible.model_space.gram_matrix()).min())
+    axis = np.linspace(-reach, reach, count)
+    return np.stack(np.meshgrid(axis, axis), -1).reshape(-1, 2), axis[1] - axis[0]
+
+
+@functools.lru_cache
+def dense_truth(sign):
+    """The support by a zooming grid: attained, so short of the truth by the last spacing at most."""
+    row = sign * np.array([1.0, -0.6])
+
+    def best_of(points):
+        inside = points[dense_feasible(points)]
+        return inside[np.argmax(inside @ row)]
+
+    grid, spacing = dense_grid(801)
+    best = best_of(grid)
+    while spacing > 1e-8:
+        local = np.linspace(-2.0 * spacing, 2.0 * spacing, 81)
+        spacing = local[1] - local[0]
+        best = best_of(best + np.stack(np.meshgrid(local, local), -1).reshape(-1, 2))
+    return float(row @ best)
+
+
+def assert_the_cells_cover(result, models):
+    """Every model lies in a cell left standing or pruned, and none strictly inside a cell shown empty."""
+    kept = [
+        record.cell for record in result.cells if record.status in ("live", "pruned")
+    ]
+    empty = [record.cell for record in result.cells if record.status == "empty"]
+    assert len(models) > 20
+    for model in models:
+        assert any(cell.contains(model, rtol=1e-9) for cell in kept)
+        assert not any(cell.contains(model, rtol=-1e-6) for cell in empty)
+
+
+class TestASearchOverCellsOnDenseMetrics:
+    """``W exp(−B m)``, ``W`` of both signs, on dense model and data metrics."""
+
+    def check(self, sign, tighten):
+        feasible, claim, _, _ = dense_exponential_problem()
+        truth = dense_truth(sign)
+        direction = np.array([sign])
+        result = feasible.support_result(
+            direction,
+            via=BranchAndPrune(claim, rtol=1e-3, tighten=tighten, max_cells=80),
+        )
+        assert result.converged and result.certified and not result.refuted
+        assert feasible.is_feasible(result.extremal_model)
+        assert result.inner <= truth + 1e-6
+        assert result.value >= truth - 1e-6
+        pulled = feasible.property_operator.adjoint(direction)
+        width = 2.0 * feasible.prior.radius * feasible.model_space.norm(pulled)
+        assert result.value - result.inner <= 1e-3 * width
+        grid, _ = dense_grid(201)
+        assert_the_cells_cover(result, grid[dense_feasible(grid)])
+
+    @pytest.mark.parametrize("sign", [1.0, -1.0])
+    def test_the_bracket_holds_the_truth_closes_and_covers(self, sign):
+        """Two routes: the bracket, and a grid in the metrics. Downward, the cells' duals start where their parents' ended."""
+        self.check(sign, 0)
+
+    def test_with_tightening_too(self):
+        for sign in (1.0, -1.0):
+            self.check(sign, 2)
+
+    def test_the_claimed_box_holds_the_remainder_through_the_mixing(self):
+        feasible, claim, _, _ = dense_exponential_problem()
+        model, forward = feasible.model_space, feasible.forward_operator
+        rng = np.random.default_rng(2)
+        checked = 0
+        for _ in range(10):
+            center = 0.3 * rng.normal(size=2)
+            cell = Cell(
+                model,
+                center,
+                directions=[rng.normal(size=2) for _ in range(2)],
+                half_widths=rng.uniform(0.05, 0.4, 2),
+                radius=0.8,
+            )
+            box = claim.remainder_set(cell)
+            local = forward.at(center)
+            for _ in range(40):
+                inside = cell.point(rng.uniform(-1.0, 1.0, 2) * cell.half_widths)
+                if not cell.contains(inside):
+                    continue
+                remainder = (
+                    forward(inside) - local.value - local.derivative(inside - center)
+                )
+                assert np.all(remainder <= box.upper + 1e-12)
+                assert np.all(remainder >= box.lower - 1e-12)
+                checked += 1
+        assert checked > 100
+
+
+class TestTheCellsCoverTheFeasibleSet:
+    @pytest.mark.parametrize("tighten", [0, 2])
+    def test_on_the_plane(self, tighten):
+        """Every feasible model of a grid is in a cell left standing or pruned, in either direction."""
+        feasible = two_parameter_set(3, 1.0, 0.05)
+        _, forward, weights, data = two_parameter_problem(3)
+        axis = np.linspace(-1.0, 1.0, 201)
+        grid = np.stack(np.meshgrid(axis, axis), -1).reshape(-1, 2)
+        fits = np.linalg.norm(np.exp(-(grid @ weights.T)) - data, axis=1) <= 0.05
+        fits &= np.linalg.norm(grid, axis=1) <= 1.0
+        method = BranchAndPrune(
+            attenuation_remainder(forward, weights), rtol=1e-3, tighten=tighten
+        )
+        for sign in (1.0, -1.0):
+            result = feasible.support_result(np.array([sign]), via=method)
+            assert result.converged and not result.refuted
+            assert_the_cells_cover(result, grid[fits])
+
+
+# --------------------------------------------------------------------- #
+#                   Where the forward map misbehaves                     #
+# --------------------------------------------------------------------- #
+
+
+class TestWhereTheForwardMapIsNotFinite:
+    """A map that returns infinities far from the prior: the models are refused, not carried."""
+
+    def test_it_fits_nothing_there_and_a_search_cannot_begin_there(self):
+        feasible, _, _, _ = dense_exponential_problem(refuse_overflow=False)
+        far = np.array([-400.0, -400.0])
+        assert not np.all(np.isfinite(feasible.forward_operator(far)))
+        assert not feasible.fits(far) and not feasible.is_feasible(far)
+        with pytest.raises(EvaluationError):
+            feasible.residual(far)
+        with np.errstate(over="ignore", invalid="ignore"):
+            result = feasible.support_result(np.array([1.0]), start=far)
+        assert result.extremal_model is None
+        assert "could not be evaluated" in result.message
+
+    def test_the_search_over_cells_steps_back_from_them(self):
+        """A local search that steps where the map overflows backs off, and the bracket holds."""
+        feasible, claim, _, _ = dense_exponential_problem(refuse_overflow=False)
+        truth = dense_truth(1.0)
+        with np.errstate(over="ignore", invalid="ignore"):
+            result = feasible.support_result(
+                np.array([1.0]), via=BranchAndPrune(claim, rtol=1e-3, max_cells=80)
+            )
+        assert result.converged and result.certified and not result.refuted
+        assert result.inner <= truth + 1e-6 <= result.value + 2e-6
+
+
+class _FailingBox(Zonotope):
+    """A box whose support function fails, with a message that mentions emptiness."""
+
+    def support_function(self):
+        def fail(direction):
+            raise ValueError("attempt to get argmax of an empty sequence")
+
+        return fail
+
+
+class _FailingClaim(ComponentwiseRemainder):
+    """The attenuation's certified claim, its sets failing inside the dual."""
+
+    def remainder_set(self, cell):
+        box = super().remainder_set(cell)
+        return _FailingBox(
+            box.domain, list(box.generators), lower=box.lower, upper=box.upper
+        )
+
+
+class _ClaimsConvergence:
+    """A minimizer that walks a long way in one direction and reports convergence there."""
+
+    def __init__(self, step):
+        self._step = step
+
+    def minimize(self, cost, start):
+        from pygeoinf.numerics.optimization import OptimizationResult
+
+        point = cost.domain.add(start, self._step)
+        return OptimizationResult(
+            minimizer=point,
+            value=float(cost(point)),
+            gradient_norm=0.0,
+            iterations=1,
+            evaluations=1,
+            converged=True,
+            message="converged",
+        )
+
+
+class TestEmptinessIsProvedNotRead:
+    def test_a_dual_run_that_reports_convergence_is_still_checked_for_emptiness(
+        self,
+    ):
+        """No model moves the second datum, which lies just beyond its noise ball's reach."""
+        from pygeoinf.geometry.feasible import Dual
+
+        model, data_space = EuclideanSpace(1), EuclideanSpace(2)
+        forward = LinearOperator.from_matrix(
+            model, data_space, np.array([[1.0], [0.0]]), form="components"
+        )
+        linear = FeasiblePropertySet.from_structure(
+            FeasibleStructure(
+                forward,
+                LinearOperator.identity(model),
+                Ball(model, radius=1.0),
+                noise=Ball(data_space, radius=1.0),
+                solver=None,
+            ),
+            np.array([0.0, 1.01]),
+        )
+        # From this start the first subgradient is no ray of emptiness, and
+        # the walk the minimizer reports converged on is one.
+        dual = Dual(
+            method=_ClaimsConvergence(np.array([0.0, -1e6])),
+            start=np.array([0.0, -100.0]),
+        )
+        with pytest.raises(ValueError, match="empty"):
+            linear.support_result(np.array([1.0]), via=dual)
+
+    def test_an_error_inside_the_dual_is_not_taken_for_an_empty_cell(self):
+        """The control: an error whose message says "empty" propagates; a certificate of emptiness does not."""
+        feasible = two_parameter_set(3, 1.0, 0.05)
+        _, forward, weights, _ = two_parameter_problem(3)
+        failing = _FailingClaim(
+            forward.codomain,
+            list(weights),
+            lambda low, high: (np.exp(-high), np.exp(-low)),
+        )
+        cell = square_cell(feasible, np.array([0.2, -0.1]), 0.5)
+        direction = np.array([1.0])
+        with pytest.raises(ValueError, match="argmax"):
+            feasible.cell_support_result(direction, cell, failing)
+        with pytest.raises(ValueError, match="argmax"):
+            feasible.tightened_cell(cell, failing)
+        with pytest.raises(ValueError, match="argmax"):
+            feasible.support_result(direction, via=BranchAndPrune(failing))
+        far = square_cell(feasible, np.array([-0.5, 0.5]), 0.2)
+        honest = attenuation_remainder(forward, weights)
+        assert feasible.cell_support_result(direction, far, honest).value == float(
+            "-inf"
+        )
+        assert feasible.tightened_cell(far, honest) is None
+
+    def test_a_prior_whose_support_is_computed_leaves_the_bound_an_estimate(self):
+        """Two routes to one number, one of them read off an optimization: that one is estimated."""
+        from pygeoinf.geometry.sets import SublevelSet
+
+        feasible = two_parameter_set(3, 1.0, 0.05)
+        _, forward, weights, data = two_parameter_problem(3)
+        ball = feasible.prior
+        computed = NonlinearFeasiblePropertySet(
+            forward,
+            feasible.property_operator,
+            SublevelSet(ball.level_function(), level=ball.level),
+            data,
+            noise=feasible.noise,
+        )
+        claim = attenuation_remainder(forward, weights)
+        direction = np.array([1.0])
+        center = feasible.support_result(direction).extremal_model
+        exact = feasible.cell_support_result(
+            direction, square_cell(feasible, center, 0.125), claim
+        )
+        estimated = computed.cell_support_result(
+            direction, square_cell(computed, center, 0.125), claim
+        )
+        assert claim.certified
+        assert exact.certified and not estimated.certified
+        assert estimated.value == pytest.approx(exact.value, rel=1e-6)
+
+
+# --------------------------------------------------------------------- #
+#                          The cost of a search                          #
+# --------------------------------------------------------------------- #
+
+
+class RecordingRemainder(RemainderBound):
+    """A claim answered by another, keeping the cells it is asked about."""
+
+    def __init__(self, inner):
+        super().__init__(certified=inner.certified)
+        self.inner, self.asked = inner, []
+
+    def slab_directions(self):
+        return self.inner.slab_directions()
+
+    def remainder_set(self, cell):
+        self.asked.append(cell)
+        return self.inner.remainder_set(cell)
+
+
+class TestTheCostOfASearchOverCells:
+    def test_a_cell_s_remainder_set_is_worked_out_once(self):
+        feasible = two_parameter_set(3, 1.0, 0.05)
+        _, forward, weights, _ = two_parameter_problem(3)
+        recording = RecordingRemainder(attenuation_remainder(forward, weights))
+        result = feasible.support_result(
+            np.array([1.0]), via=BranchAndPrune(recording, rtol=1e-2, tighten=1)
+        )
+        assert result.converged
+        assert any(record.status == "split" for record in result.cells)
+        assert len(recording.asked) == len({id(cell) for cell in recording.asked})
+
+    def test_the_evaluations_a_sampled_claim_spends_are_counted(self):
+        feasible = two_parameter_set(3, 0.5, 0.05)
+        _, forward, weights, _ = two_parameter_problem(3)
+        calls = [0]
+
+        def counted(model):
+            calls[0] += 1
+            return forward(model)
+
+        sampled = SampledRemainder(
+            Operator.from_callables(
+                forward.domain, forward.codomain, counted, derivative=forward.derivative
+            ),
+            samples=16,
+            rng=np.random.default_rng(0),
+        )
+        method = BranchAndPrune(
+            sampled, directions=list(weights), rtol=1e-3, max_repairs=0
+        )
+        result = feasible.support_result(np.array([1.0]), via=method)
+        assert calls[0] > 100
+        assert result.evaluations >= calls[0]
+
+    def test_a_sampled_claim_does_not_depend_on_the_order_it_is_asked_in(self, rng):
+        """The points of the slabs follow from the seed and their number, as a worker's copy's do."""
+        # Seven and eight slabs: too many for the corners to be sampled, so
+        # the random points along the slabs are what the estimate rests on.
+        model = make_dense_metric_space(9)
+        paths = [model.scale(0.3, model.random(rng=rng)) for _ in range(8)]
+        forward = attenuation(model, paths)
+        center = model.scale(0.2, model.random(rng=rng))
+        seven = Cell(model, center, directions=paths[:7], half_widths=[0.3] * 7)
+        eight = Cell(model, center, directions=paths, half_widths=[0.3] * 8)
+
+        def estimate():
+            return SampledRemainder(forward, samples=8, rng=np.random.default_rng(7))
+
+        first, second = estimate(), estimate()
+        copied = copy.deepcopy(first)
+        upper_seven, upper_eight = (
+            first.remainder_set(seven).upper,
+            first.remainder_set(eight).upper,
+        )
+        assert np.array_equal(second.remainder_set(eight).upper, upper_eight)
+        assert np.array_equal(second.remainder_set(seven).upper, upper_seven)
+        assert np.array_equal(copied.remainder_set(eight).upper, upper_eight)
+
+
+# --------------------------------------------------------------------- #
+#                        A quadratic forward map                         #
+# --------------------------------------------------------------------- #
+
+
+class TestAQuadraticMap:
+    """``F_i(m) = (a_i, m) + ½ (m, H_i m)``: the remainder and its curvature in closed form."""
+
+    def setting(self, rng):
+        model, data = make_dense_metric_space(4), make_dense_metric_space(3)
+        forward, forms = quadratic_map(model, data, rng)
+        return model, data, forward, forms
+
+    def remainder(self, forward, center, step):
+        local = forward.at(center)
+        space, data = forward.domain, forward.codomain
+        return data.subtract(
+            data.subtract(forward(space.add(center, step)), local.value),
+            local.derivative(step),
+        )
+
+    def test_the_remainder_is_half_the_forms_on_the_step(self, rng):
+        model, data, forward, forms = self.setting(rng)
+        center = model.random(rng=rng)
+        for _ in range(5):
+            step = model.random(rng=rng)
+            exact = 0.5 * np.array([step @ form @ step for form in forms])
+            found = data.to_components(self.remainder(forward, center, step))
+            assert np.allclose(found, exact, rtol=1e-10, atol=1e-12)
+
+    def test_the_curvature_of_a_certificate_bounds_its_remainder(self, rng):
+        """Two routes: ``κ(λ)`` from the weighted forms, and ``−(λ, R(δ))`` by evaluation."""
+        from scipy.linalg import eigh
+
+        model, data, forward, forms = self.setting(rng)
+        certificate = data.random(rng=rng)
+        weights = [
+            data.inner_product(certificate, data.basis_vector(i))
+            for i in range(data.dim)
+        ]
+        values, vectors = eigh(
+            -sum(weight * form for weight, form in zip(weights, forms)),
+            model.gram_matrix(),
+        )
+        kappa = values[-1]
+        center = model.random(rng=rng)
+
+        def bent(step):
+            return -data.inner_product(
+                certificate, self.remainder(forward, center, step)
+            )
+
+        for _ in range(20):
+            step = model.random(rng=rng)
+            assert bent(step) <= 0.5 * kappa * model.squared_norm(step) + 1e-10
+        top = model.from_components(vectors[:, -1])
+        assert bent(top) == pytest.approx(
+            0.5 * kappa * model.squared_norm(top), rel=1e-9
+        )
+
+    def test_the_sandwich_on_a_cell_holds_with_the_exact_norm_bound(self, rng):
+        from scipy.linalg import eigh
+
+        model, data, forward, forms = self.setting(rng)
+        # |F''[v, v]| <= L |v|^2: each form's largest eigenvalue in the model
+        # metric, and the data metric's largest, which a component vector's
+        # norm is at most the root of times its Euclidean length.
+        radii = [
+            np.abs(eigh(form, model.gram_matrix(), eigvals_only=True)).max()
+            for form in forms
+        ]
+        constant = float(
+            np.sqrt(
+                np.linalg.eigvalsh(data.gram_matrix()).max() * np.sum(np.square(radii))
+            )
+        )
+        claim = NormRemainder(data, constant)
+        truth = model.scale(
+            0.3 / model.norm(model.random(rng=rng)), model.random(rng=rng)
+        )
+        representer = model.random(rng=rng)
+        property_operator = LinearOperator.from_callables(
+            model,
+            EuclideanSpace(1),
+            lambda m: np.array([model.inner_product(representer, m)]),
+            adjoint=lambda y: model.scale(float(y[0]), representer),
+        )
+        feasible = NonlinearFeasiblePropertySet(
+            forward,
+            property_operator,
+            Ball(model, radius=1.0),
+            forward(truth),
+            noise=Ball(data, radius=0.05),
+        )
+        cell = feasible.cell(truth, radius=0.1)
+        claimed = claim.remainder_set(cell)
+        steps = []
+        for _ in range(300):
+            step = model.random(rng=rng)
+            steps.append(model.scale(rng.uniform(0.0, 0.1) / model.norm(step), step))
+        assert all(
+            claimed.contains(self.remainder(forward, truth, step)) for step in steps
+        )
+        direction = np.array([1.0])
+        result = feasible.cell_support_result(direction, cell, claim)
+        assert result.certified and not result.refuted
+        assert feasible.is_feasible(result.extremal_model)
+        assert result.inner <= result.value
+        inside = [model.add(truth, step) for step in steps]
+        fitting = [m for m in inside if feasible.is_feasible(m)]
+        assert len(fitting) > 20
+        assert max(model.inner_product(representer, m) for m in fitting) <= result.value
+
+
+# --------------------------------------------------------------------- #
+#                       Refinement on values and squares                 #
+# --------------------------------------------------------------------- #
+
+
+class TestRefinement:
+    def test_the_gap_shrinks_as_cells_are_split(self):
+        """Values and squares: the outer value falls and the attained one rises with each split."""
+        feasible, remainder, _ = TestBranchAndPrune().setting()
+        result = feasible.support_result(
+            np.array([1.0]), via=BranchAndPrune(remainder, max_cells=17)
+        )
+        assert result.certified and not result.refuted
+        outer = [upper for _, upper, _ in result.history]
+        inner = [lower for _, _, lower in result.history]
+        assert all(b <= a + 1e-12 for a, b in zip(outer, outer[1:]))
+        assert all(b >= a for a, b in zip(inner, inner[1:]))
+        gaps = [upper - lower for upper, lower in zip(outer, inner)]
+        assert gaps[-1] < 0.5 * gaps[0]
 
 
 # --------------------------------------------------------------------- #

@@ -59,12 +59,13 @@ rng = np.random.default_rng(1)
 # The order and the scale decide how hard a certified bound is. A rougher
 # space, or a shorter scale, lets a model of a given norm be larger at a
 # point, and the remainder over a cell grows with it. With the values below
-# the tightened cell's remainder set is about the size of the noise ball,
-# and the certified interval is 1.3 times as wide as the attained one. With
-# ORDER = 2.0 and SCALE = 0.2 the remainder set stays ten times the noise
-# ball whether 4, 16 or 48 slabs are taken, and the certified interval is
-# 1.6 times as wide as the attained one. A slab costs two support solves
-# in each sweep of the tightening, so more of them also take longer.
+# the tightened cell's remainder set is about four fifths of the noise
+# ball, and the certified interval is 1.2 times as wide as the attained one.
+# With ORDER = 2.0 and SCALE = 0.2 the remainder set stays near seven times
+# the noise ball whether 4, 16 or 48 slabs are taken, and the certified
+# interval is 1.45 to 1.6 times as wide as the attained one. A slab costs
+# two support solves in each sweep of the tightening, so more of them also
+# take longer.
 ORDER = 3.0  # the Sobolev order of the model space, above one for point values
 SCALE = 0.25  # its length scale, in units of the square's side
 SLABS = 4  # the directions the cell is cut along

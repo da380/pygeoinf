@@ -2781,10 +2781,10 @@ class Dual(Algorithm):
     fallen: a ray ``r`` in the data space along which the cost falls at a
     negative rate, ``(r, d) + h_prior(−A* r) + h_noise(−r) < 0``, which no
     model of the prior with an error in the noise set allows. The rays
-    tried are the first step and, for a run that stops at its budget, the
-    displacement of the run and the last descent direction; a run that
-    stops at its budget without such a ray reports itself not converged,
-    whatever its value.
+    tried are the first step, the displacement of the run and the last
+    descent direction, the last two whether the run converged or stopped
+    at its budget; a run that stops at its budget without such a ray
+    reports itself not converged, whatever its value.
     """
 
     name = "dual"
@@ -2994,21 +2994,22 @@ class Dual(Algorithm):
             structure, data, cost, self._start_for(feasible, direction)
         )
         result = self._minimizer(weight=weight).minimize(cost, start)
-        if not result.converged:
-            # Any ray certifies by the sign of the cost's rate along it; the
-            # run's displacement and its last descent direction are where an
-            # unbounded cost is falling.
-            rays = [
-                data_space.subtract(result.minimizer, start),
-                data_space.negative(cost.gradient(result.minimizer)),
-            ]
-            if any(_empty_along(structure, data, ray) for ray in rays):
-                raise _Unbounded(
-                    f"The dual fell to {result.value:.3g} along a ray on which "
-                    "its cost decreases without bound: no model lies both "
-                    "inside the prior set and within the noise set of the "
-                    "data, so the feasible set is empty."
-                )
+        # Any ray certifies by the sign of the cost's rate along it; the
+        # run's displacement and its last descent direction are where an
+        # unbounded cost is falling. They are tried for a run that reports
+        # convergence too: a bundle can stop at a kink that hides the
+        # descent, and an unbounded cost then looks like a finite minimum.
+        rays = [
+            data_space.subtract(result.minimizer, start),
+            data_space.negative(cost.gradient(result.minimizer)),
+        ]
+        if any(_empty_along(structure, data, ray) for ray in rays):
+            raise _Unbounded(
+                f"The dual fell to {result.value:.3g} along a ray on which "
+                "its cost decreases without bound: no model lies both "
+                "inside the prior set and within the noise set of the "
+                "data, so the feasible set is empty."
+            )
         certificate = result.minimizer
         memo = feasible.cached(("dual", "warm", threading.get_ident()), dict)
         memo["last"] = certificate

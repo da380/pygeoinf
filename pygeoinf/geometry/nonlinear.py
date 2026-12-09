@@ -69,6 +69,7 @@ from .feasible import (
     FeasibleStructure,
     InclusionResult,
     SupportResult,
+    _Unbounded,
     _computes_support,
     _is_point,
     _require_property_coordinates,
@@ -130,13 +131,18 @@ def _rescaled(functional: Functional, scale: float, shift: float) -> Functional:
 class Cell:
     """A piece of the model space about a model: slabs along chosen directions.
 
-    ``{ m : |(u_j, m − center)| <= w_j for every j, |m − center| <= radius }``.
-    A cell is where a forward operator is compared with its linearization
-    about the center, so it is thin along the directions ``u_j`` in which
-    the operator curves and as wide as the constraint set allows in the
-    others, which is what ``radius`` records. A cell is meant to be
-    intersected with a constraint set, and has no boundary of its own
-    across its slabs beyond the radius.
+    ``{ m : |(u_j, m − center)| <= w_j for every j, |m − center| <= radius,
+    m in ball }``. A cell is where a forward operator is compared with its
+    linearization about the center, so it is thin along the directions
+    ``u_j`` in which the operator curves and as wide as the constraint set
+    allows in the others. Across its slabs a cell is bounded by a ball that
+    holds it: one about its own center, of ``radius``, or ``ball``, a ball
+    about another model, which for a cell cut from a ball constraint set is
+    the set itself. The second does not grow as the cell's center moves
+    away from the ball's: the part of a model across the slabs is then the
+    part of its offset from the ball's center, however far along the slabs
+    the cell lies. A cell is meant to be intersected with a constraint set,
+    and has no boundary of its own across its slabs beyond these.
     """
 
     def __init__(
@@ -148,6 +154,7 @@ class Cell:
         directions: Sequence[Any] = (),
         half_widths: Sequence[float] = (),
         radius: float = float("inf"),
+        ball: Ball | None = None,
     ) -> None:
         """
         Args:
@@ -160,6 +167,10 @@ class Cell:
                 the center; infinite if nothing is known. Slabs along a
                 basis of the whole space give a bound of their own, and the
                 smaller is kept.
+            ball: a ball of the model space that holds every model of the
+                cell, such as a constraint set that is one; none if omitted.
+                The cell is the part of the slabs inside it, and its
+                distance from the ball's center bounds :attr:`radius` too.
 
         Raises:
             ValueError: if the half-widths do not match the directions in
@@ -171,23 +182,28 @@ class Cell:
         self._directions = tuple(directions)
         self._half_widths = np.asarray(half_widths, dtype=float).reshape(-1)
         self._radius = float(radius)
+        self._ball = ball
         if self._half_widths.shape != (len(self._directions),):
             raise ValueError("There must be one half-width per direction.")
         if np.any(self._half_widths <= 0.0):
             raise ValueError("Every half-width must be positive.")
         if self._radius <= 0.0:
             raise ValueError("The radius must be positive.")
+        count = len(self._directions)
         self._gram = np.array(
             [
                 [domain.inner_product(a, b) for b in self._directions]
                 for a in self._directions
             ]
-        ).reshape(len(self._directions), len(self._directions))
+        ).reshape(count, count)
+        # Slabs along a basis of the whole space leave no part of a vector
+        # outside their span.
+        self._spanning = bool(count) and count == domain.dim
         if self._directions:
             sizes = np.sqrt(np.diag(self._gram))
             if np.linalg.eigvalsh(self._gram / np.outer(sizes, sizes)).min() < 1e-10:
                 raise ValueError("The slab directions must be linearly independent.")
-            if len(self._directions) == domain.dim:
+            if self._spanning:
                 # Slabs along a basis bound the cell on their own: the
                 # squared distance is the offsets' quadratic form in the
                 # inverse Gram matrix.
@@ -199,6 +215,24 @@ class Cell:
             self._directions
             and np.abs(self._gram - np.eye(len(self._directions))).max() <= 1e-10
         )
+        # The ball's center seen from the cell's: its offsets along the slab
+        # directions, and the norm of the part of it outside their span.
+        self._shift = np.zeros(count)
+        self._across = 0.0
+        if ball is not None:
+            offset = domain.subtract(ball.center, center)
+            self._shift = np.array(
+                [domain.inner_product(u, offset) for u in self._directions]
+            )
+            across = domain.copy(offset)
+            if self._directions:
+                weights = np.linalg.solve(self._gram, self._shift)
+                for weight, direction in zip(weights, self._directions):
+                    across = domain.axpy(-float(weight), direction, across)
+            self._across = 0.0 if self._spanning else float(domain.norm(across))
+            self._radius = min(
+                self._radius, float(ball.radius) + float(domain.norm(offset))
+            )
 
     @property
     def domain(self) -> HilbertSpace:
@@ -225,6 +259,11 @@ class Cell:
         """A bound on the distance of any model of the cell from the center."""
         return self._radius
 
+    @property
+    def ball(self) -> Ball | None:
+        """The ball that holds every model of the cell, where one was given."""
+        return self._ball
+
     def offsets(self, model: Any, /) -> np.ndarray:
         """``(u_j, m − center)`` for each slab direction."""
         space = self._domain
@@ -246,18 +285,21 @@ class Cell:
         return out
 
     def contains(self, model: Any, /, *, rtol: float = 1e-9) -> bool:
-        """Whether a model lies within every slab and within the radius.
+        """Whether a model lies within every slab, within the radius and in the ball.
 
         Args:
             model: a model.
             rtol: how far outside still counts as inside, relative to each
-                half-width and to the radius.
+                half-width and to the radius, and as the ball's own
+                membership test reads it.
         """
         space = self._domain
         if np.any(np.abs(self.offsets(model)) > self._half_widths * (1.0 + rtol)):
             return False
         distance = space.norm(space.subtract(model, self._center))
-        return bool(distance <= self._radius * (1.0 + rtol))
+        if not distance <= self._radius * (1.0 + rtol):
+            return False
+        return self._ball is None or bool(self._ball.contains(model, rtol=rtol))
 
     def half_width(self, vector: Any, /) -> float:
         """A bound on ``|(v, m − center)|`` over the cell, for any vector ``v``.
@@ -271,66 +313,166 @@ class Cell:
         space = self._domain
         pairings = np.array([space.inner_product(u, vector) for u in self._directions])
         size = np.array([float(space.norm(vector))])
-        return float(self.bounds_along(pairings[None, :], size)[0])
+        rest = self._rests([vector], pairings[None, :])
+        return float(self.bounds_along(pairings[None, :], size, rests=rest)[0])
 
-    def bounds_along(self, pairings: np.ndarray, sizes: np.ndarray, /) -> np.ndarray:
+    def _rests(self, vectors: Sequence[Any], pairings: np.ndarray) -> np.ndarray:
+        """The norms of the vectors' parts outside the span of the slab directions.
+
+        Formed as vectors and then measured, which is accurate to the
+        rounding of the vectors themselves; the same number from the
+        pairings and the norms alone is a difference of two squares, and
+        loses half the digits.
+        """
+        if self._spanning:
+            return np.zeros(len(vectors))
+        space = self._domain
+        pairings = np.asarray(pairings, dtype=float).reshape(
+            len(vectors), len(self._directions)
+        )
+        out = []
+        for vector, paired in zip(vectors, pairings):
+            residual = space.copy(vector)
+            if self._directions:
+                weights = np.linalg.solve(self._gram, paired)
+                for weight, direction in zip(weights, self._directions):
+                    residual = space.axpy(-float(weight), direction, residual)
+            out.append(float(space.norm(residual)))
+        return np.array(out)
+
+    def bounds_along(
+        self,
+        pairings: np.ndarray,
+        sizes: np.ndarray,
+        /,
+        *,
+        rests: np.ndarray | None = None,
+    ) -> np.ndarray:
         """Bounds on ``|(v, m − center)|`` over the cell, for several vectors at once.
 
         A vector enters through its inner products with the slab directions
-        and its norm, which is all the bound reads. The part of ``v`` in
-        the span of the slab directions, ``sum_j a_j u_j``, is bounded by
-        ``sum_j |a_j| w_j``, and the rest by its norm times the radius; the
-        whole by ``|v|`` times the radius; and the smaller is taken. Where
-        the directions are orthonormal the bound is sharpened to the exact
-        supremum over the slabs cut by the ball of the cell's radius,
-        ``min over d of sum_j w_j (|a_j| − d_j) + radius |(rest, d)|``, in
-        which a slab wider than the ball allows simply drops out.
+        and its norm, which is all the bound reads. Write
+        ``v == sum_j a_j u_j + v⊥`` with ``v⊥`` orthogonal to the slab
+        directions; ``|v⊥|`` is the rest. The part in the span is bounded by
+        ``sum_j |a_j| w_j``, the rest by its norm times the cell's reach
+        across the slabs, and the whole of ``v`` by its norm times the
+        radius; the smaller is taken.
+
+        With a ball of center ``c`` and radius ``r``, write ``o == c −
+        center``, ``s_j == (u_j, o)`` and ``e`` for the norm of the part of
+        ``o`` outside the span. Then ``(v⊥, m − center) == (v⊥, m − c) +
+        (v⊥, o)``, whose size is at most ``|v⊥| (r + e)``; ``e`` is zero for
+        a cell whose center lies off the ball's along the slabs alone, as
+        every cell cut from another by its slabs does, and the reach across
+        is then the ball's radius however far that is. The whole of ``v`` is
+        bounded by ``|v| r + |a · s| + |v⊥| e``.
+
+        Where the directions are orthonormal the bound is sharpened to the
+        supremum over the slabs cut by the ball, by its dual: for any ``k``,
+        ``(v, m − center) <= sum_j |a_j − k_j| w_j + (k, s) +
+        r sqrt(|k|^2 + |v⊥|^2) + |v⊥| e``, the slabs' support function at
+        ``a − k`` plus the ball's at what the slabs leave, and the same with
+        ``−a`` for ``−v``. The ``k`` taken are the iterates of the fixed
+        point that is the optimum, ``k_j`` the clip of ``a_j`` to
+        ``[−L (w_j + s_j), L (w_j − s_j)]`` with
+        ``L == sqrt(|k|^2 + |v⊥|^2) / r``, which is exact when ``e`` is
+        zero; every iterate bounds, and the least is kept. A slab wider than
+        the ball allows simply drops out. The same holds of the ball of the
+        radius about the cell's own center, with ``s`` and ``e`` zero, and
+        the least of all is taken.
 
         Args:
             pairings: one row per vector, its inner products ``(u_j, v)``
                 with the slab directions.
             sizes: the vectors' norms.
+            rests: the norms ``|v⊥|`` of the vectors' parts outside the
+                span of the slab directions, where the caller has them.
+                Worked out from the pairings and the norms if omitted, as a
+                difference of two squares, which is exact in exact
+                arithmetic and in floating point leaves a vector in the
+                span with a rest of about ``1e-8`` of its norm.
 
         Returns:
             One bound per vector; infinite where the cell has no finite
-            radius and the vector is not in the span of the slab directions.
+            radius and the vector is not in the span of the slab directions,
+            to within ``1e-8`` of its norm, the threshold at which a search
+            over cells takes a direction to be in the span of others.
         """
         sizes = np.asarray(sizes, dtype=float)
         radius = self._radius
-        with np.errstate(invalid="ignore"):
-            whole = np.where(sizes > 0.0, sizes * radius, 0.0)
-        if not self._directions:
-            return whole
-        pairings = np.asarray(pairings, dtype=float).reshape(len(sizes), -1)
-        weights = np.linalg.solve(self._gram, pairings.T).T
-        # What is left of |v|^2 outside the span, to the rounding of the
-        # subtraction; below that the vector is in the span.
-        rest = np.maximum(sizes**2 - np.einsum("ij,ij->i", pairings, weights), 0.0)
-        rest = np.where(rest <= 1e-12 * sizes**2, 0.0, np.sqrt(rest))
-        split = np.abs(weights) @ self._half_widths
-        with np.errstate(invalid="ignore"):
-            split = split + np.where(rest > 0.0, rest * radius, 0.0)
-        bound = np.minimum(split, whole)
-        if self._orthonormal and np.isfinite(radius):
-            # The supremum over the slabs cut by the ball, by its dual: any
-            # d between zero and |a| bounds, and the fixed point is exact.
-            along = np.abs(weights)
-            level = sizes / radius
-            for _ in range(60):
-                kept = np.minimum(level[:, None] * self._half_widths[None, :], along)
-                updated = np.sqrt(rest**2 + (kept**2).sum(axis=1)) / radius
-                settled = np.abs(updated - level).max() <= 1e-12 * max(
-                    level.max(), 1e-300
-                )
-                level = updated
-                if settled:
-                    break
-            kept = np.minimum(level[:, None] * self._half_widths[None, :], along)
-            cut = (along - kept) @ self._half_widths + radius * np.sqrt(
-                rest**2 + (kept**2).sum(axis=1)
+        ball = self._ball
+        count = len(self._directions)
+        pairings = np.asarray(pairings, dtype=float).reshape(len(sizes), count)
+        weights = np.linalg.solve(self._gram, pairings.T).T if count else pairings
+        if self._spanning:
+            rest = np.zeros(len(sizes))
+        elif rests is not None:
+            rest = np.maximum(np.asarray(rests, dtype=float).reshape(-1), 0.0)
+        else:
+            rest = np.sqrt(
+                np.maximum(sizes**2 - np.einsum("ij,ij->i", pairings, weights), 0.0)
             )
-            bound = np.minimum(bound, cut)
-        return bound
+        along = np.abs(weights) @ self._half_widths
+        if np.isfinite(radius):
+            bound = np.minimum(along + rest * radius, sizes * radius)
+            if self._orthonormal and radius > 0.0:
+                bound = np.minimum(
+                    bound, self._cut(weights, rest, self._zero_shift, radius)
+                )
+        else:
+            # Nothing bounds the cell across its slabs: a vector is bounded
+            # only if it lies in their span, and is taken to when what is
+            # left of it is within the threshold at which a search over
+            # cells drops a direction as dependent on others.
+            bound = np.where(rest <= 1e-8 * sizes, along, np.inf)
+        if ball is not None:
+            reach, shift, across = float(ball.radius), self._shift, self._across
+            offset = np.abs(weights @ shift) + rest * across
+            bound = np.minimum(bound, along + rest * (reach + across))
+            bound = np.minimum(bound, sizes * reach + offset)
+            if self._orthonormal and reach > 0.0:
+                sharpened = rest * across + np.maximum(
+                    self._cut(weights, rest, shift, reach),
+                    self._cut(-weights, rest, shift, reach),
+                )
+                bound = np.minimum(bound, sharpened)
+        return np.maximum(bound, 0.0)
+
+    @property
+    def _zero_shift(self) -> np.ndarray:
+        return np.zeros(len(self._directions))
+
+    def _cut(
+        self, weights: np.ndarray, rest: np.ndarray, shift: np.ndarray, reach: float
+    ) -> np.ndarray:
+        """``sup (v, m − center)`` over slabs cut by a ball, for orthonormal slab directions.
+
+        The ball is centered where the slab offsets are ``shift`` and the
+        part across the slabs is zero; ``weights`` are the ``a_j`` and
+        ``rest`` the ``|v⊥|`` of each vector. Any ``k`` gives a bound,
+        ``sum_j |a_j − k_j| w_j + (k, shift) + reach sqrt(|k|^2 + |v⊥|^2)``,
+        by weak duality for the slabs and the ball; the least over the
+        fixed-point iterates is returned.
+        """
+        widths = self._half_widths
+        low, high = -widths - shift, widths - shift
+        level = np.sqrt(rest**2 + (weights**2).sum(axis=1)) / reach
+        best = np.full(len(rest), np.inf)
+        for _ in range(60):
+            kept = np.clip(weights, level[:, None] * low, level[:, None] * high)
+            size = np.sqrt(rest**2 + (kept**2).sum(axis=1))
+            best = np.minimum(
+                best,
+                np.abs(weights - kept) @ widths + kept @ shift + reach * size,
+            )
+            updated = size / reach
+            settled = np.abs(updated - level).max(initial=0.0) <= 1e-12 * max(
+                level.max(initial=0.0), 1e-300
+            )
+            level = updated
+            if settled:
+                break
+        return best
 
     def row_operator(self) -> LinearOperator:
         """``m -> ((u_j, m))_j``, into a Euclidean space of the slabs' number."""
@@ -363,19 +505,25 @@ class RemainderBound(ABC):
     bound was written for. ``certified`` says whether it is a theorem about
     that operator or an estimate; an outer bound on a feasible set is as
     good as the claim it was built on, and reports which kind that was.
+
+    A certified claim is proved in exact arithmetic: the set holds the
+    remainder of the real numbers the computation stands for. The rounding
+    of the floating-point computation of the set, of the remainder and of
+    a bound built on them is not bounded, there being no directed rounding
+    anywhere.
     """
 
     def __init__(self, /, *, certified: bool) -> None:
         """
         Args:
-            certified: whether the claim is proved for the operator, as
-                opposed to estimated.
+            certified: whether the claim is proved for the operator, in
+                exact arithmetic, as opposed to estimated.
         """
         self._certified = bool(certified)
 
     @property
     def certified(self) -> bool:
-        """Whether the claim is proved, as opposed to estimated."""
+        """Whether the claim is proved, in exact arithmetic, as opposed to estimated."""
         return self._certified
 
     def slab_directions(self) -> tuple[Any, ...] | None:
@@ -416,6 +564,43 @@ class RemainderBound(ABC):
             ``bounding_ball``.
         """
 
+    def _remainder_set_and_cost(self, cell: Cell, /) -> tuple[ConvexSet, int]:
+        """The remainder set, and how many evaluations of the forward operator it took."""
+        return self.remainder_set(cell), 0
+
+
+class _PerCell(RemainderBound):
+    """A remainder bound whose set is worked out once for each cell it is asked about.
+
+    What a search over cells asks the same cell's set for several times
+    over: to bound it, to choose where to split it, and to tighten it. The
+    forward evaluations the sets cost are counted.
+    """
+
+    def __init__(self, remainder: RemainderBound, /) -> None:
+        super().__init__(certified=remainder.certified)
+        self._remainder = remainder
+        self._sets: dict[int, tuple[Cell, ConvexSet]] = {}
+        self.evaluations = 0
+
+    def slab_directions(self) -> tuple[Any, ...] | None:
+        """The directions of the bound it answers by."""
+        return self._remainder.slab_directions()
+
+    def including(self, model: Any, /) -> RemainderBound | None:
+        """The bound it answers by, enlarged to hold a model."""
+        return self._remainder.including(model)
+
+    def remainder_set(self, cell: Cell, /) -> ConvexSet:
+        """The set of the bound it answers by, worked out the first time the cell is asked about."""
+        kept = self._sets.get(id(cell))
+        if kept is None or kept[0] is not cell:
+            found, cost = self._remainder._remainder_set_and_cost(cell)
+            self.evaluations += int(cost)
+            kept = (cell, found)
+            self._sets[id(cell)] = kept
+        return kept[1]
+
 
 class NormRemainder(RemainderBound):
     """The remainder bounded in norm: ``|F''(m)[v, v]| <= L |v|^2`` over the cell.
@@ -443,7 +628,8 @@ class NormRemainder(RemainderBound):
                 bilinear map: a number that holds over every cell the bound
                 is asked about, or a callable of the cell returning one
                 that holds over that cell.
-            certified: whether ``L`` is proved for the operator.
+            certified: whether ``L`` is proved for the operator, in exact
+                arithmetic.
 
         Raises:
             ValueError: if a constant given as a number is negative.
@@ -517,7 +703,7 @@ class ComponentwiseRemainder(RemainderBound):
             then: ``W``, from the Euclidean space of the functionals'
                 values into the data space; omitted when the values are
                 the data.
-            certified: whether the ranges are proved.
+            certified: whether the ranges are proved, in exact arithmetic.
 
         Raises:
             ValueError: if the rows do not match the space they feed, the
@@ -550,6 +736,7 @@ class ComponentwiseRemainder(RemainderBound):
         self._count = count
         self._sizes: np.ndarray | None = None
         self._paired: tuple[Any, np.ndarray] | None = None
+        self._rests: np.ndarray | None = None
         self._matrix: np.ndarray | None = None
 
     def _materialized(self) -> tuple[Any, ...]:
@@ -602,7 +789,16 @@ class ComponentwiseRemainder(RemainderBound):
                     ]
                 ).reshape(self._count, len(cell.directions))
             self._paired = (cell.directions, paired)
-        widths = cell.bounds_along(self._paired[1], self._sizes)
+            self._rests = None
+        rests = None
+        if not np.isfinite(cell.radius):
+            # Unbounded across its slabs, a cell bounds only the functionals
+            # in their span, which is decided on the parts outside it
+            # measured as vectors.
+            if self._rests is None:
+                self._rests = cell._rests(self._materialized(), self._paired[1])
+            rests = self._rests
+        widths = cell.bounds_along(self._paired[1], self._sizes, rests=rests)
         if not np.all(np.isfinite(widths)):
             raise ValueError(
                 "The cell is unbounded along a functional; give it a radius "
@@ -649,7 +845,11 @@ class SampledRemainder(RemainderBound):
 
     The same perturbations and the same points of the slabs are used for
     every cell, so the estimate is a fixed function of the cell, and two
-    cells can be compared by it.
+    cells can be compared by it. The perturbations are drawn at
+    construction, and the points of the slabs follow from a seed drawn
+    then and the number of slabs, so the estimate does not depend on the
+    order cells are asked about in, nor on which copy of the estimate is
+    asked, as in a worker process.
 
     The models are drawn at random, and a model found by optimization is
     not: it sits where the operator curves most in the direction that
@@ -684,7 +884,8 @@ class SampledRemainder(RemainderBound):
                 remainder has one; with many data and no such structure its
                 corners lie far beyond any remainder seen, and the ball is
                 the tighter by far.
-            rng: the generator for the random points of the slabs.
+            rng: the generator the seed of the random points of the slabs
+                is drawn from, once.
             across: called with no arguments and returning a model-space
                 perturbation; ``samples`` of them are drawn, once. Each
                 sampled model is then also moved across the slabs by one
@@ -705,7 +906,7 @@ class SampledRemainder(RemainderBound):
         self._forward = forward
         self._samples = int(samples)
         self._safety = float(safety)
-        self._rng = resolve_rng(rng)
+        self._seed = int(resolve_rng(rng).integers(2**63 - 1))
         self._within = within
         self._shape = shape
         self._across = (
@@ -736,7 +937,7 @@ class SampledRemainder(RemainderBound):
         return other
 
     def _slab_points(self, count: int) -> np.ndarray:
-        """Where along the slabs to sample, as multiples of the half-widths; fixed per slab count."""
+        """Where along the slabs to sample, as multiples of the half-widths; fixed by the seed and the slab count."""
         if count not in self._patterns:
             points = [np.zeros(count)]
             points += [
@@ -747,7 +948,8 @@ class SampledRemainder(RemainderBound):
                     np.array([1.0 if (index >> j) & 1 else -1.0 for j in range(count)])
                     for index in range(2**count)
                 ]
-            points += list(self._rng.uniform(-1.0, 1.0, size=(self._samples, count)))
+            drawn = np.random.default_rng([self._seed, count])
+            points += list(drawn.uniform(-1.0, 1.0, size=(self._samples, count)))
             self._patterns[count] = np.array(points).reshape(len(points), count)
         return self._patterns[count]
 
@@ -758,15 +960,21 @@ class SampledRemainder(RemainderBound):
         models taken in by :meth:`including`, the ones the cell holds.
 
         A model the forward operator refuses, by raising
-        :class:`~pygeoinf.algebra.operators.EvaluationError`, is passed
-        over: it is no model of the feasible set.
+        :class:`~pygeoinf.algebra.operators.EvaluationError` or by
+        returning a value that is not finite, is passed over: it is no
+        model of the feasible set.
 
         Raises:
             ValueError: if the cell has neither slabs to sample along nor
                 perturbations to sample across them with, has no finite
                 radius to scale those perturbations to, or holds no
                 sampled model the forward operator evaluates.
+            EvaluationError: if the forward operator cannot be evaluated
+                at the cell's center.
         """
+        return self._remainder_set_and_cost(cell)[0]
+
+    def _remainder_set_and_cost(self, cell: Cell, /) -> tuple[ConvexSet, int]:
         count = len(cell.directions)
         if count == 0 and self._across is None:
             raise ValueError(
@@ -780,6 +988,8 @@ class SampledRemainder(RemainderBound):
             )
         space, data_space = self._forward.domain, self._forward.codomain
         linearization = self._forward.at(cell.center)
+        _finite(data_space, linearization.value)
+        evaluations = 1
         coefficients, sizes = [], []
         for index, multiples in enumerate(self._slab_points(count)):
             model = cell.point(multiples * cell.half_widths)
@@ -800,8 +1010,11 @@ class SampledRemainder(RemainderBound):
                     model = space.axpy(room / size, step, model)
             if self._within is not None:
                 model = self._within.project(model)
+            evaluations += 1
             try:
-                departure = _remainder(self._forward, linearization, model)
+                departure = _finite(
+                    data_space, _remainder(self._forward, linearization, model)
+                )
             except EvaluationError:
                 # Where the operator cannot evaluate there is no model to
                 # fit the data, and nothing for the remainder to bound.
@@ -822,14 +1035,61 @@ class SampledRemainder(RemainderBound):
                 "The forward operator evaluated at none of the sampled models."
             )
         if self._shape == "ball":
-            return Ball(data_space, radius=self._safety * max(sizes))
+            return Ball(data_space, radius=self._safety * max(sizes)), evaluations
         coefficients = np.array(coefficients)
         return Zonotope(
             data_space,
             [data_space.basis_vector(i) for i in range(data_space.dim)],
             lower=self._safety * np.minimum(coefficients.min(axis=0), 0.0),
             upper=self._safety * np.maximum(coefficients.max(axis=0), 0.0),
+        ), evaluations
+
+
+def _finite(space: HilbertSpace, vector: Any, /) -> Any:
+    """A vector of the forward operator's codomain, or an evaluation error where it is not finite.
+
+    A value with an infinite or undefined component, or one too large for
+    its norm to be represented, is no prediction: the operator is taken to
+    have failed at the model, as if it had raised
+    :class:`~pygeoinf.algebra.operators.EvaluationError` itself.
+    """
+    with np.errstate(over="ignore", invalid="ignore"):
+        size = space.norm(vector)
+    if not np.isfinite(size):
+        raise EvaluationError(
+            "The forward operator returned a value that is not finite."
         )
+    return vector
+
+
+def _checked(forward: Operator) -> Operator:
+    """The forward operator, raising an evaluation error where its value is not finite.
+
+    What a search sees in place of the operator: a line search backs off
+    from a model where the value overflows, as it does from one the
+    operator refuses, instead of carrying an infinite misfit into its
+    arithmetic.
+    """
+    data_space = forward.codomain
+
+    def value(model: Any) -> Any:
+        return _finite(data_space, forward(model))
+
+    def linearize(model: Any) -> Linearization:
+        local = forward.at(model)
+        _finite(data_space, local.value)
+        return local
+
+    return Operator.from_callables(
+        forward.domain,
+        data_space,
+        value,
+        derivative=forward.derivative,
+        second_derivative=forward.second_derivative
+        if forward.has_second_derivative
+        else None,
+        linearize=linearize,
+    )
 
 
 def _remainder(forward: Operator, linearization: Linearization, model: Any) -> Any:
@@ -949,9 +1209,15 @@ class CellSupportResult(SupportResult):
     """
 
     certified: bool = True
-    """Whether the remainder claim ``value`` rests on was certified. An
-    estimated claim leaves ``value`` an estimate, however well the
-    optimization behind it converged."""
+    """Whether ``value`` is proved, in exact arithmetic, to bound the
+    property: the remainder claim it rests on was certified, and the
+    constraint set's support function, which the bound reads, is in closed
+    form. An estimated claim leaves ``value`` an estimate, however well the
+    optimization behind it converged, and so does a constraint set whose
+    support is computed numerically, by an optimization of its level
+    function, which may stop short of the supremum. The rounding of the
+    floating-point computation is not bounded; there is no directed
+    rounding."""
     refuted: bool = False
     """Whether a model evaluated in the cell had a remainder outside the
     claimed set. The claim is then false and ``value`` bounds nothing."""
@@ -1070,6 +1336,13 @@ class BranchSupportResult(CellSupportResult):
     the remainder claim; ``inner`` is attained by ``extremal_model``, a
     checked model. ``converged`` says the two met to the tolerance asked;
     a search that stopped at its budget returns the bracket it had.
+
+    ``certificate`` is the dual certificate of one cell, the live cell with
+    the largest outer value, and bounds that cell's part of the set alone.
+    ``value`` is a maximum over cells, pruned ones among them, and no single
+    certificate bounds it: it rests on the cells' values together. The
+    certificate is None when no cell is live, or when the top one could
+    not be linearized and stands at the value of the cell it was cut from.
     """
 
     cells: tuple[CellRecord, ...] = ()
@@ -1107,7 +1380,9 @@ class BranchInclusionResult(InclusionResult):
     """
 
     certified: bool = True
-    """Whether the remainder claim an exclusion rests on was certified."""
+    """Whether an exclusion is proved in exact arithmetic: the remainder
+    claim it rests on was certified and the constraint set's support
+    function is in closed form, as for :attr:`CellSupportResult.certified`."""
     cells: tuple[CellRecord, ...] = ()
     """Every cell examined. ``"empty"`` here means shown to hold no fitting
     model with the property; a record's ``value`` is not used."""
@@ -1153,6 +1428,23 @@ class BranchAndPrune:
     bounded afresh on the larger claim, until no checked model contradicts
     it; the result counts the repairs and carries the claim it ends on.
     Otherwise, or when the repairs run out, the result is marked refuted.
+
+    A cell is linearized about its center. Where the forward operator
+    cannot be evaluated there, or returns a value that is not finite, it is
+    linearized about another model of the cell, the best checked model if
+    the cell holds it or the constraint set's center clipped to the cell's
+    slabs, on the cell widened along its slabs to be centered there, which
+    holds the cell. Where no such model evaluates either, the cell keeps
+    the outer value of the cell it was cut from, which holds it, or its own
+    reach along the direction where that is smaller, and is split in its
+    turn: a cell is dropped only on a proof, so the cells left standing
+    always cover every feasible model the claim allows.
+
+    A cell's dual starts from its parent's certificate. A start of that
+    kind can stall a bundle method at a point that is not the minimum,
+    where a kink of the cost hides the descent, and the cell then keeps its
+    parent's value however small it is; a cell whose value is no smaller
+    than its parent's is solved again from the origin.
 
     The number of cells needed grows exponentially with the number of
     directions that are both curved enough to need narrow slabs and left
@@ -1238,6 +1530,11 @@ class BranchAndPrune:
             ValueError: if the constraint set is unbounded along a
                 direction.
         """
+        return self._root(feasible, _PerCell(self._remainder))
+
+    def _root(
+        self, feasible: "NonlinearFeasiblePropertySet", claims: RemainderBound
+    ) -> Cell:
         space = feasible.model_space
         center = feasible._default_start()
         chosen = _independent(space, self._directions)
@@ -1245,14 +1542,21 @@ class BranchAndPrune:
         cell = feasible.cell(center, directions=chosen, half_widths=widths)
         # A slab the remainder set does not narrow with is not worth its
         # row in every cell's problem.
-        base = _extent(self._remainder.remainder_set(cell))
-        keep = []
-        for index in range(len(chosen)):
-            thin = np.array(widths, dtype=float)
-            thin[index] *= 1e-3
-            trial = feasible.cell(center, directions=chosen, half_widths=thin)
-            if _extent(self._remainder.remainder_set(trial)) < base * (1.0 - 1e-12):
-                keep.append(index)
+        try:
+            base = _extent(claims.remainder_set(cell))
+            keep = []
+            for index in range(len(chosen)):
+                thin = np.array(widths, dtype=float)
+                thin[index] *= 1e-3
+                trial = feasible.cell(center, directions=chosen, half_widths=thin)
+                if _extent(claims.remainder_set(trial)) < base * (1.0 - 1e-12):
+                    keep.append(index)
+        except EvaluationError:
+            # A claim that evaluates the operator where it cannot be: every
+            # slab is kept.
+            keep = list(range(len(chosen)))
+        if len(keep) == len(chosen):
+            return cell
         return feasible.cell(
             center,
             directions=[chosen[index] for index in keep],
@@ -1260,21 +1564,66 @@ class BranchAndPrune:
         )
 
     def _split_index(
-        self, feasible: "NonlinearFeasiblePropertySet", cell: Cell, root: Cell
+        self,
+        feasible: "NonlinearFeasiblePropertySet",
+        cell: Cell,
+        root: Cell,
+        claims: RemainderBound,
     ) -> int:
         """The slab whose halving shrinks the remainder set most; the relatively widest on a tie."""
-        base = _extent(self._remainder.remainder_set(cell))
-        gains = []
-        for index in range(len(cell.directions)):
-            halved = cell.half_widths.copy()
-            halved[index] *= 0.5
-            trial = feasible.cell(
-                cell.center, directions=cell.directions, half_widths=halved
-            )
-            gains.append(base - _extent(self._remainder.remainder_set(trial)))
+        relatively = int(np.argmax(cell.half_widths / root.half_widths))
+        try:
+            base = _extent(claims.remainder_set(cell))
+            gains = []
+            for index in range(len(cell.directions)):
+                halved = cell.half_widths.copy()
+                halved[index] *= 0.5
+                trial = feasible.cell(
+                    cell.center, directions=cell.directions, half_widths=halved
+                )
+                gains.append(base - _extent(claims.remainder_set(trial)))
+        except EvaluationError:
+            return relatively
         if max(gains) > 1e-12 * base:
             return int(np.argmax(gains))
-        return int(np.argmax(cell.half_widths / root.half_widths))
+        return relatively
+
+    @staticmethod
+    def _linearized(
+        feasible: "NonlinearFeasiblePropertySet", cell: Cell, best: Any
+    ) -> tuple[Cell, Linearization | None]:
+        """A cell that holds the given one and the operator linearized about its center.
+
+        The cell itself where the operator evaluates at its center.
+        Otherwise the first of the best checked model, where the cell holds
+        it, and the constraint set's center clipped to the cell's slabs at
+        which the operator evaluates becomes the center, the slabs widened
+        by its offsets so that the new cell holds the old. None for the
+        linearization where neither evaluates.
+        """
+        forward = feasible._evaluated
+        try:
+            return cell, forward.at(cell.center)
+        except EvaluationError:
+            pass
+        candidates = []
+        if best is not None and cell.contains(best, rtol=0.0):
+            candidates.append(best)
+        middle = cell.offsets(feasible._default_start())
+        widths = cell.half_widths
+        candidates.append(cell.point(np.clip(middle, -widths, widths)))
+        for model in candidates:
+            try:
+                linearization = forward.at(model)
+            except EvaluationError:
+                continue
+            widened = feasible.cell(
+                model,
+                directions=cell.directions,
+                half_widths=widths + np.abs(cell.offsets(model)),
+            )
+            return widened, linearization
+        return cell, None
 
     def support(
         self,
@@ -1343,7 +1692,7 @@ class BranchAndPrune:
         """One search over cells on the claim as it stands, and the checked models that contradict it."""
         space, data_space = feasible.model_space, feasible.data_space
         forward, prior, noise = (
-            feasible.forward_operator,
+            feasible._evaluated,
             feasible.prior,
             feasible.noise,
         )
@@ -1353,6 +1702,7 @@ class BranchAndPrune:
             raise ValueError("The direction is annihilated by the property operator.")
         reach = feasible._reach(pulled)
         search = self._search or LocalSearch()
+        claims = _PerCell(self._remainder)
         # Any certificate bounds, so a cell's dual is solved only as far as
         # the gap asked of the whole search makes worth while.
         dual_tolerance = max(1e-10, 1e-2 * self._rtol)
@@ -1370,7 +1720,11 @@ class BranchAndPrune:
             except EvaluationError:
                 return
             evaluations += 1
-            if entry is not None and entry["cell"].contains(model, rtol=0.0):
+            if (
+                entry is not None
+                and entry["linearization"] is not None
+                and entry["cell"].contains(model, rtol=0.0)
+            ):
                 if _departs(
                     forward, entry["linearization"], entry["claimed"], model, predicted
                 ):
@@ -1383,10 +1737,49 @@ class BranchAndPrune:
             if fits and along > attained:
                 best, attained = model, along
 
-        def bound(cell: Cell, parent: dict[str, Any] | None) -> dict[str, Any] | None:
+        def solve(linear: FeasiblePropertySet, start: Any) -> SupportResult:
+            """A cell's dual, from a start.
+
+            A short run first: a cell with no feasible model, or none worth
+            having, shows itself in a few steps, by a certificate of
+            emptiness or a value below the one attained, and any certificate
+            bounds. Only a cell still in play is run out.
+            """
+            nonlocal evaluations
+            result = linear.support_result(
+                direction,
+                via=Dual(tolerance=dual_tolerance, max_iterations=40, start=start),
+            )
+            evaluations += int(result.evaluations)
+            if not result.converged and result.value > attained:
+                result = linear.support_result(
+                    direction,
+                    via=Dual(tolerance=dual_tolerance, start=result.certificate),
+                )
+                evaluations += int(result.evaluations)
+            return result
+
+        def bound(
+            cell: Cell, parent: dict[str, Any] | None, cap: float
+        ) -> dict[str, Any] | None:
             """The outer value of a cell, or None for a cell shown empty."""
-            nonlocal evaluations, unconverged
-            rows = feasible._active_slabs(cell)
+            nonlocal unconverged
+            about, linearization = self._linearized(feasible, cell, best)
+            if linearization is None:
+                # No model of the cell evaluates. The cell it was cut from
+                # holds it, and that cell's value bounds it; so does the
+                # cell's own reach along the direction, data or none.
+                along = float(space.inner_product(pulled, cell.center))
+                return {
+                    "cell": cell,
+                    "rows": None,
+                    "value": min(cap, along + cell.half_width(pulled)),
+                    "certificate": None,
+                    "extremal": None,
+                    "linearization": None,
+                    "claimed": None,
+                }
+            rows = feasible._active_slabs(about)
             # A parent's certificate starts its halves, where they have
             # the same rows and so the same space of certificates.
             warm = (
@@ -1394,28 +1787,17 @@ class BranchAndPrune:
                 if parent is not None and parent["rows"] == rows
                 else None
             )
-            linearization = forward.at(cell.center)
-            claimed = self._remainder.remainder_set(cell)
-            linear = feasible._cell_set(cell, linearization, _grown(ball, claimed))
-            # A short run first: a cell with no feasible model, or none
-            # worth having, shows itself in a few steps, by a certificate
-            # of emptiness or a value below the one attained, and any
-            # certificate bounds. Only a cell still in play is run out.
+            claimed = claims.remainder_set(about)
+            linear = feasible._cell_set(about, linearization, _grown(ball, claimed))
             try:
-                result = linear.support_result(
-                    direction,
-                    via=Dual(tolerance=dual_tolerance, max_iterations=40, start=warm),
-                )
-                evaluations += int(result.evaluations)
-                if not result.converged and result.value > attained:
-                    result = linear.support_result(
-                        direction,
-                        via=Dual(tolerance=dual_tolerance, start=result.certificate),
-                    )
-                    evaluations += int(result.evaluations)
-            except ValueError as error:
-                if "empty" not in str(error):
-                    raise
+                result = solve(linear, warm)
+                if warm is not None and result.value >= cap:
+                    # A start at the parent's certificate can stall where a
+                    # kink hides the descent; the origin is tried as well.
+                    cold = solve(linear, linear.structure.data_space.zero())
+                    if cold.value < result.value:
+                        result = cold
+            except _Unbounded:
                 return None
             # A dual that stopped at its budget still certifies its value,
             # by weak duality; it is only a looser bound than it might be.
@@ -1441,7 +1823,7 @@ class BranchAndPrune:
             searches += 1
             offer(first.extremal_model, None)
 
-        root = self.root(feasible)
+        root = self._root(feasible, claims)
         records: list[list[Any]] = []
         heap: list[tuple[float, int, int, dict[str, Any]]] = []
         history: list[tuple[int, float, float]] = []
@@ -1453,9 +1835,9 @@ class BranchAndPrune:
             narrowed = cell
             if self._tighten:
                 narrowed = feasible.tightened_cell(
-                    cell, self._remainder, sweeps=self._tighten, rtol=dual_tolerance
+                    cell, claims, sweeps=self._tighten, rtol=dual_tolerance
                 )
-            entry = None if narrowed is None else bound(narrowed, parent)
+            entry = None if narrowed is None else bound(narrowed, parent, cap)
             if entry is None:
                 records.append([cell, float("-inf"), "empty"])
                 return
@@ -1506,7 +1888,7 @@ class BranchAndPrune:
                 heapq.heappush(heap, (-entry["value"], index, index, entry))
                 message = "the cell has no slabs to split"
                 break
-            split = self._split_index(feasible, cell, root)
+            split = self._split_index(feasible, cell, root, claims)
             records[index][2] = "split"
             for sign in (-1.0, 1.0):
                 offsets = np.zeros(len(cell.directions))
@@ -1543,11 +1925,11 @@ class BranchAndPrune:
             inner=attained,
             converged=bool(converged),
             algorithm=self.name,
-            evaluations=evaluations,
+            evaluations=evaluations + claims.evaluations,
             certificate=heap[0][3]["certificate"] if heap else None,
             extremal_model=best,
             message=message,
-            certified=self._remainder.certified,
+            certified=feasible._certifies(self._remainder),
             refuted=refuted,
             cells=tuple(CellRecord(*record) for record in records),
             history=tuple(history),
@@ -1587,9 +1969,11 @@ class BranchAndPrune:
                 coordinate map.
         """
         _require_property_coordinates(feasible.domain, "Membership")
-        forward, prior = feasible.forward_operator, feasible.prior
+        prior = feasible.prior
+        space, property_space = feasible.model_space, feasible.domain
         ball = feasible._noise_ball()
         search = self._search or LocalSearch()
+        claims = _PerCell(self._remainder)
         dual_tolerance = max(1e-10, 1e-2 * self._rtol)
         evaluations, searches = 0, 0
         records: list[list[Any]] = []
@@ -1602,10 +1986,10 @@ class BranchAndPrune:
                 lower_bound=float("inf") if excluded else float("-inf"),
                 converged=bool(model is not None or excluded),
                 algorithm=self.name,
-                evaluations=evaluations,
+                evaluations=evaluations + claims.evaluations,
                 fitting_model=model,
                 message=message,
-                certified=self._remainder.certified,
+                certified=feasible._certifies(self._remainder),
                 cells=tuple(CellRecord(*record) for record in records),
                 searches=searches,
             )
@@ -1620,12 +2004,33 @@ class BranchAndPrune:
                 return found
             return None
 
-        def holds_none(cell: Cell) -> bool:
-            """Whether the linearized problem on a cell has no model with the property."""
+        def holds_none(cell: Cell) -> tuple[bool, ConvexSet | None]:
+            """Whether the linearized problem on a cell has no model with the property, and the remainder set it had.
+
+            A cell none of whose models the operator evaluates at has no
+            remainder set, and is shown to hold none only where the value
+            lies beyond the cell's own reach along a property row.
+            """
             nonlocal evaluations
-            claimed = self._remainder.remainder_set(cell)
+            about, linearization = self._linearized(feasible, cell, None)
+            if linearization is None:
+                rows, _ = feasible._property_rows()
+                beyond = any(
+                    abs(
+                        float(
+                            property_space.inner_product(
+                                property_space.basis_vector(i), value
+                            )
+                        )
+                        - float(space.inner_product(row, cell.center))
+                    )
+                    > cell.half_width(row)
+                    for i, row in enumerate(rows)
+                )
+                return beyond, None
+            claimed = claims.remainder_set(about)
             linear = feasible._cell_set(
-                cell, forward.at(cell.center), _grown(ball, claimed), pin=value
+                about, linearization, _grown(ball, claimed), pin=value
             )
             for budget in (40, 300):
                 result = linear.feasibility_result(
@@ -1633,10 +2038,10 @@ class BranchAndPrune:
                 )
                 evaluations += int(result.evaluations)
                 if result.level == float("inf"):
-                    return True
+                    return True, claimed
                 if result.converged:
-                    return False
-            return False
+                    return False, claimed
+            return False, claimed
 
         origin = start
         if origin is None:
@@ -1650,30 +2055,33 @@ class BranchAndPrune:
                     found.fitting_model, found.level, False, "a model has the property"
                 )
 
-        root = self.root(feasible)
-        heap: list[tuple[float, int, int, Cell]] = []
+        root = self._root(feasible, claims)
+        heap: list[tuple[float, int, int, tuple[Cell, ConvexSet | None]]] = []
 
         def admit(cell: Cell) -> None:
             narrowed = cell
             if self._tighten:
                 narrowed = feasible.tightened_cell(
-                    cell, self._remainder, sweeps=self._tighten, rtol=dual_tolerance
+                    cell, claims, sweeps=self._tighten, rtol=dual_tolerance
                 )
-            if narrowed is None or holds_none(narrowed):
+            empty, claimed = (True, None) if narrowed is None else holds_none(narrowed)
+            if empty:
                 records.append([cell, float("-inf"), "empty"])
                 return
             cell = narrowed
             records.append([cell, float("nan"), "live"])
-            extent = _extent(self._remainder.remainder_set(cell))
-            heapq.heappush(heap, (-extent, len(records), len(records) - 1, cell))
+            extent = float("inf") if claimed is None else _extent(claimed)
+            heapq.heappush(
+                heap, (-extent, len(records), len(records) - 1, (cell, claimed))
+            )
 
         admit(root)
         while heap and len(records) + 2 <= self._max_cells:
-            _, _, index, cell = heapq.heappop(heap)
+            _, _, index, (cell, claimed) = heapq.heappop(heap)
             # A search in the cell is worth its cost once the remainder is
             # below the noise, where the linearized problem that could not
             # be shown empty is close to the real one.
-            if _shrunk(ball, self._remainder.remainder_set(cell), 0.0) is not None:
+            if claimed is not None and _shrunk(ball, claimed, 0.0) is not None:
                 found = look(cell.center, cell)
                 if found is not None:
                     return finish(
@@ -1683,9 +2091,9 @@ class BranchAndPrune:
                         "a model has the property",
                     )
             if not cell.directions:
-                heapq.heappush(heap, (0.0, index, index, cell))
+                heapq.heappush(heap, (0.0, index, index, (cell, claimed)))
                 break
-            split = self._split_index(feasible, cell, root)
+            split = self._split_index(feasible, cell, root, claims)
             records[index][2] = "split"
             for sign in (-1.0, 1.0):
                 offsets = np.zeros(len(cell.directions))
@@ -2181,6 +2589,9 @@ class NonlinearFeasiblePropertySet(Subset):
                 "leaves a local search no interior. Use a small ball about it."
             )
         self._forward = forward
+        # What every evaluation here goes through: a value that is not
+        # finite is a model the operator cannot evaluate.
+        self._evaluated = _checked(forward)
         self._property_operator = property_operator
         self._prior = prior
         self._noise = noise
@@ -2275,14 +2686,20 @@ class NonlinearFeasiblePropertySet(Subset):
     # ----------------------------------------------------------------- #
 
     def residual(self, model: Any, /) -> Any:
-        """``d − F(m)``, the part of the data a model leaves to the noise."""
-        return self.data_space.subtract(self._data, self._forward(model))
+        """``d − F(m)``, the part of the data a model leaves to the noise.
+
+        Raises:
+            EvaluationError: if the forward operator cannot be evaluated at
+                the model, or returns a value that is not finite.
+        """
+        return self.data_space.subtract(self._data, self._evaluated(model))
 
     def fits(self, model: Any, /) -> bool:
         """Whether a model's residual lies in the noise set, by evaluating ``F``.
 
         Decided by the noise set's own membership test at no tolerance. A
-        model the forward operator cannot evaluate fits nothing.
+        model the forward operator cannot evaluate, or at which it returns a
+        value that is not finite, fits nothing.
         """
         try:
             residual = self.residual(model)
@@ -2340,7 +2757,7 @@ class NonlinearFeasiblePropertySet(Subset):
             flip = AffineOperator(
                 LinearOperator.identity(data_space) * (-1.0), self._data
             )
-            misfit = self._noise_level @ (flip @ self._forward)
+            misfit = self._noise_level @ (flip @ self._evaluated)
             return (
                 _rescaled(
                     self._prior_level,
@@ -2492,7 +2909,7 @@ class NonlinearFeasiblePropertySet(Subset):
         Args:
             model: ``m*``, the linearization point.
         """
-        return self._linearized(self._forward.at(model))
+        return self._linearized(self._evaluated.at(model))
 
     def _linearized(self, linearization: Linearization) -> FeasiblePropertySet:
         data_space = self.data_space
@@ -2647,7 +3064,7 @@ class NonlinearFeasiblePropertySet(Subset):
         half_widths: Sequence[float] | None = None,
         radius: float | None = None,
     ) -> Cell:
-        """A cell about a model, its radius read from the prior where the prior has one.
+        """A cell about a model, held in the prior where the prior is a ball.
 
         Args:
             center: the model the cell is about.
@@ -2656,8 +3073,9 @@ class NonlinearFeasiblePropertySet(Subset):
                 from the center along each direction if omitted, so that
                 the cell is the whole prior, cut nowhere yet.
             radius: a bound on the distance of a model of the cell from the
-                center, if one is known. A ball prior gives its own, the
-                farthest any of its models can be, and the smaller is kept.
+                center, if one is known. A ball prior is the cell's
+                :attr:`Cell.ball`, which bounds it across its slabs by the
+                prior's own radius wherever its center lies along them.
 
         Returns:
             The cell.
@@ -2673,16 +3091,13 @@ class NonlinearFeasiblePropertySet(Subset):
             half_widths = [
                 self._half_reach(direction, center) for direction in directions
             ]
-        bound = float("inf") if radius is None else float(radius)
-        if isinstance(self._prior, Ball):
-            offset = space.norm(space.subtract(center, self._prior.center))
-            bound = min(bound, self._prior.radius + offset)
         return Cell(
             space,
             center,
             directions=directions,
             half_widths=half_widths,
-            radius=bound,
+            radius=float("inf") if radius is None else float(radius),
+            ball=self._prior if isinstance(self._prior, Ball) else None,
         )
 
     def _noise_ball(self) -> Ball:
@@ -2835,7 +3250,9 @@ class NonlinearFeasiblePropertySet(Subset):
 
         Returns:
             The narrowed cell, or None when the cell's outer set is empty:
-            the cell holds no feasible model, given the claim.
+            the cell holds no feasible model, given the claim. A cell whose
+            center the forward operator cannot be evaluated at is returned
+            as far as it was narrowed before it was centered there.
 
         Raises:
             TypeError: if the noise set is not a ball.
@@ -2846,7 +3263,10 @@ class NonlinearFeasiblePropertySet(Subset):
             return cell
         frame = EuclideanSpace(count)
         for _ in range(sweeps):
-            linearization = self._forward.at(cell.center)
+            try:
+                linearization = self._evaluated.at(cell.center)
+            except EvaluationError:
+                break
             linear = self._cell_set(
                 cell,
                 linearization,
@@ -2874,9 +3294,8 @@ class NonlinearFeasiblePropertySet(Subset):
                             high[index] = min(high[index], float(result.value))
                         else:
                             low[index] = max(low[index], -float(result.value))
-            except ValueError as error:
-                if "empty" not in str(error):
-                    raise
+            except _Unbounded:
+                # The dual's certificate of emptiness.
                 return None
             if np.any(low > high + 1e-9 * cell.half_widths):
                 return None
@@ -2916,7 +3335,7 @@ class NonlinearFeasiblePropertySet(Subset):
             TypeError: if the noise set is not a ball.
         """
         noise = _grown(self._noise_ball(), remainder.remainder_set(cell))
-        return self._cell_set(cell, self._forward.at(cell.center), noise)
+        return self._cell_set(cell, self._evaluated.at(cell.center), noise)
 
     def inner_set(
         self,
@@ -2953,7 +3372,7 @@ class NonlinearFeasiblePropertySet(Subset):
         noise = _shrunk(self._noise_ball(), remainder.remainder_set(cell), margin)
         if noise is None:
             return None
-        return self._cell_set(cell, self._forward.at(cell.center), noise)
+        return self._cell_set(cell, self._evaluated.at(cell.center), noise)
 
     def cell_support_result(
         self,
@@ -2993,16 +3412,23 @@ class NonlinearFeasiblePropertySet(Subset):
             max_repairs: how many times at most to enlarge a contradicted
                 claim; zero to report it refuted as it stands.
 
+        The outer value is found by :class:`~pygeoinf.geometry.feasible.Dual`,
+        whose every certificate bounds and whose certificate of emptiness is
+        the only thing that shows a cell empty.
+
         Returns:
             The result; ``value`` is minus infinity when the outer set is
             empty.
 
         Raises:
             TypeError: if the noise set is not a ball.
+            EvaluationError: if the forward operator cannot be evaluated at
+                the cell's center, or returns a value there that is not
+                finite.
         """
         space, data_space = self.model_space, self.data_space
         ball = self._noise_ball()
-        linearization = self._forward.at(cell.center)
+        linearization = self._evaluated.at(cell.center)
         pulled = self._property_operator.adjoint(direction)
         checked: list[tuple[Any, Any]] = []
         searched, repairs, evaluations = None, 0, 0
@@ -3016,26 +3442,25 @@ class NonlinearFeasiblePropertySet(Subset):
             ):
                 return
             try:
-                checked.append((model, self._forward(model)))
+                checked.append((model, self._evaluated(model)))
             except EvaluationError:
                 return
 
         while True:
-            claimed = remainder.remainder_set(cell)
+            claimed, cost = remainder._remainder_set_and_cost(cell)
+            evaluations += int(cost)
             try:
                 outer = self._cell_set(
                     cell, linearization, _grown(ball, claimed)
-                ).support_result(direction)
-            except ValueError as error:
-                if "empty" not in str(error):
-                    raise
+                ).support_result(direction, via=Dual())
+            except _Unbounded:
                 return CellSupportResult(
                     value=float("-inf"),
                     inner=float("-inf"),
                     converged=True,
                     algorithm="cell",
-                    evaluations=0,
-                    certified=remainder.certified,
+                    evaluations=evaluations,
+                    certified=self._certifies(remainder),
                     message="no model of the cell fits the data, given the remainder claim",
                     remainder=remainder,
                 )
@@ -3087,10 +3512,25 @@ class NonlinearFeasiblePropertySet(Subset):
             certificate=outer.certificate,
             extremal_model=best,
             message=message,
-            certified=remainder.certified,
+            certified=self._certifies(remainder),
             refuted=bool(against),
             repairs=repairs,
             remainder=remainder,
+        )
+
+    def _certifies(self, remainder: RemainderBound) -> bool:
+        """Whether an outer value on a claim is proved, in exact arithmetic.
+
+        The claim must be certified, and the constraint set's support
+        function, which the cell's dual reads, in closed form: one computed
+        by an optimization of a level function can stop short of the
+        supremum, and a bound read from it is an estimate.
+        """
+        prior = self._prior
+        return bool(
+            remainder.certified
+            and isinstance(prior, ConvexSet)
+            and prior.has_support_function
         )
 
     def __repr__(self) -> str:
