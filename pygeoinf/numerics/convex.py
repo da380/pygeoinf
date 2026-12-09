@@ -1042,6 +1042,16 @@ class ProximalPoint(Optimizer):
 
 
 @dataclass(frozen=True)
+class _ModelStep:
+    """One solve of the bundle's model: where it points and what it says."""
+
+    candidate: Any
+    decrease: float
+    error: float
+    slope: float
+
+
+@dataclass(frozen=True)
 class BundleResult(OptimizationResult):
     """The outcome of a bundle minimization.
 
@@ -1052,14 +1062,35 @@ class BundleResult(OptimizationResult):
     """
 
     gap: float = float("inf")
-    """The model's predicted decrease at the last step.
+    """The decrease the model allows at the last step, at the stated weight.
 
-    A *practical* stopping criterion, and stated as one. The cutting-plane
-    model lies below the function everywhere, so the unregularized gap would
-    bound ``f(center) - f*``; this one includes the proximal term, so it is
-    the decrease predicted under that regularization and is generally smaller.
-    It behaves like a bound and is the right thing to stop on, but it is not
-    certified.
+    The last step's model is solved for a convex combination of the cuts,
+    an approximate subgradient at the point returned: with ``g`` its
+    aggregate and ``e`` its linearization error there,
+    ``f(x) >= value - e + (g, x - minimizer)`` for every ``x``, and so,
+    with ``w`` the :attr:`weight`,
+
+        ``f(x) >= value - gap - (w / 2) ||x - minimizer||^2``,
+
+    where ``gap == e + ||g||^2 / (2 w)``. The bound holds given exact
+    values and subgradients, but its slack grows with the distance from
+    the minimizer, so it bounds ``value - min f`` only as far as the
+    minimum lies within about ``sqrt(2 gap / w)`` of it. It is a stopping
+    criterion with a stated meaning, not a certified bound on the minimum. The method stops when it falls below the tolerance,
+    which passes both of the textbook tests at once: the aggregate error
+    ``e`` is below the tolerance, and so is ``||g||^2 / (2 w)``, the
+    decrease a step of ``||g|| / w`` along the aggregate would make.
+
+    The weight is never heavier than the starting one. Null steps make the
+    method's weight heavier, and at a heavier weight the same quantity
+    shrinks with every null step whether or not the aggregate does.
+    """
+
+    weight: float = float("nan")
+    """The proximal weight :attr:`gap` is stated at.
+
+    The lighter of the weight of the last step and the starting weight, in
+    the units of a subgradient per unit length.
     """
 
     lower_bound: float = -np.inf
@@ -1091,9 +1122,19 @@ class ProximalBundleMethod(Optimizer):
 
     That is what makes it the right method for a support function: subgradient
     descent needs a step-size schedule chosen in advance and converges at
-    ``1/sqrt(k)``, while here the model's own gap gives a stopping criterion
+    ``1/sqrt(k)``, while here the bundle itself gives a stopping criterion
     that means something -- see :attr:`BundleResult.gap` for exactly what it
     does and does not bound.
+
+    The stopping test is a pair: the aggregate linearization error at the
+    center is small, and so is the aggregate subgradient ``g``, measured
+    over the step ``||g|| / w`` that a weight ``w`` takes along it, which
+    makes its test ``||g||^2 / (2 w)`` one on the value. The weight in the
+    second is never heavier than the starting one. Every null step makes
+    the method's weight heavier and its step shorter, so after a run of
+    them the decrease predicted at the current weight is tiny while the
+    aggregate is not, and a test at that weight would stop where the
+    center is not a minimum.
     """
 
     def __init__(
@@ -1111,21 +1152,30 @@ class ProximalBundleMethod(Optimizer):
         Args:
             weight: the starting proximal weight, in the units of a
                 subgradient per unit length. Larger keeps steps shorter. It
-                halves on every serious step and doubles on every null step,
-                within ``1e-8`` and ``1e12`` times its starting value, so a
-                weight in other units than the problem's costs iterations.
-                One so heavy that the first model, a single linearization,
-                predicts a decrease below the tolerance is not taken for
-                convergence: a linear model certifies nothing, and the weight
-                is reset to ``||g||^2 / |f|`` at the start, the weight whose
-                first step takes the linearization to zero.
-            tolerance: relative. Stop when the model's gap falls below this
+                halves on every serious step, down to ``1e-8`` times its
+                starting value, and doubles on every null step; one that
+                would pass ``1e12`` times its starting value is set back to
+                the starting value instead, since a weight held at its
+                ceiling only shortens the steps further. The stopping test
+                is stated at no heavier a weight than the starting one, so
+                a weight in other units than the problem's costs iterations
+                when too light and loosens the test when too heavy. One so
+                heavy that the first model, a single linearization, predicts
+                a decrease below the tolerance is not taken for convergence:
+                a linear model certifies nothing, and the weight is reset to
+                ``||g||^2 / |f|`` at the start, the weight whose first step
+                takes the linearization to zero.
+            tolerance: relative, on the value. Stop when the model's
+                aggregate linearization error ``e`` and aggregate
+                subgradient ``g`` have ``e + ||g||^2 / (2 w)`` below this
                 times the larger of ``|f|``, the best value so far, and half
                 ``|f|`` at the start, the objective's own scale where its
-                minimum is zero; where the value at the start is zero, the
-                first model's gap stands in for it. There is no absolute
-                floor: the same problem in other units stops at the same
-                iterate.
+                minimum is zero; ``w`` is the lighter of the current and the
+                starting weights, and :attr:`BundleResult.gap` says what the
+                quantity bounds. Where the value at the start is zero, the
+                first model's predicted decrease stands in for the scale.
+                There is no absolute floor: the same problem in other units
+                stops at the same iterate.
             max_iterations: the cap.
             capacity: how many cuts to keep; the oldest are dropped.
             descent: the fraction of the predicted decrease a step must
@@ -1168,11 +1218,11 @@ class ProximalBundleMethod(Optimizer):
     ) -> "ProximalBundleMethod":
         """Refused: this method stops on its gap, not on a gradient or a value.
 
-        The gap between the model's prediction and the best value is what a
-        nonsmooth objective can be judged by, and it is set once, as
-        ``tolerance=`` at construction. Changing the gradient or value
-        tolerances would change nothing, so it is refused rather than
-        accepted silently.
+        A nonsmooth objective is judged by the bundle's own aggregate, an
+        approximate subgradient at the center with its error, and its
+        tolerance is set once, as ``tolerance=`` at construction. Changing
+        the gradient or value tolerances would change nothing, so it is
+        refused rather than accepted silently.
 
         Args:
             gtol: not used by this method.
@@ -1226,8 +1276,9 @@ class ProximalBundleMethod(Optimizer):
                 subgradient. Defaults to the functional's own.
 
         Returns:
-            The least value found, where it was found, and the model's gap at
-            the last step (a practical bound, not a certified one).
+            The least value found, where it was found, and the gap at the
+            last step, with the weight it is stated at:
+            :attr:`BundleResult.gap` says what it bounds.
         """
         return self._minimize(functional, x0, subgradient=subgradient)
 
@@ -1265,23 +1316,35 @@ class ProximalBundleMethod(Optimizer):
         # first step aiming the linear model at zero predicts, or the first
         # model's own predicted decrease where the start's value is zero.
         reference: float | None = 0.5 * abs(best) if best != 0.0 else None
-        lightest, heaviest = 1e-8 * weight, 1e12 * weight
+        # The starting weight, fixed at the first iteration unless the first
+        # model shows it too heavy. The test is stated at no heavier a weight
+        # than this: null steps make the weight heavier, which shrinks the
+        # decrease the model predicts at it whatever the aggregate does.
+        starting: float | None = None
+        lightest = heaviest = weight
+        serious = 0
+        stated = weight
 
         for iteration in range(1, self._max_iterations + 1):
-            candidate, gap = self._solve_model(space, center, best, cuts, weight)
+            model = self._solve_model(space, center, best, cuts, weight)
             if reference is None:
-                reference = gap
-            if (
-                len(cuts) == 1
-                and 0.0 < gap <= self._gap_tolerance * max(abs(best), reference)
-                and best != 0.0
-            ):
-                # One linearization is no certificate: a gap this small from
-                # it says the weight is too heavy for the problem's units.
-                weight = space.squared_norm(cuts[0][0]) / abs(best)
+                reference = model.decrease
+            tolerance = self._gap_tolerance * max(abs(best), reference)
+            if starting is None:
+                if 0.0 < model.decrease <= tolerance and best != 0.0:
+                    # One linearization is no certificate: a decrease this
+                    # small from it says the weight is too heavy for the
+                    # problem's units.
+                    weight = space.squared_norm(cuts[0][0]) / abs(best)
+                    model = self._solve_model(space, center, best, cuts, weight)
+                starting = weight
                 lightest, heaviest = 1e-8 * weight, 1e12 * weight
-                candidate, gap = self._solve_model(space, center, best, cuts, weight)
-            if gap <= self._gap_tolerance * max(abs(best), reference):
+            # The error, and the decrease the aggregate predicts at the
+            # stated weight: the two tests' quantities, both in the units of
+            # the value, and their sum below the tolerance passes both.
+            stated = min(weight, starting)
+            gap = model.error + model.slope**2 / (2.0 * stated)
+            if gap <= tolerance:
                 return BundleResult(
                     minimizer=center,
                     value=best,
@@ -1292,20 +1355,32 @@ class ProximalBundleMethod(Optimizer):
                     message="gap tolerance reached",
                     history=history,
                     gap=gap,
+                    weight=stated,
+                    serious_steps=serious,
                 )
 
-            value = float(functional(candidate))
+            value = float(functional(model.candidate))
             evaluations += 1
-            cuts.append((space.copy(slope(candidate)), value, space.copy(candidate)))
+            cuts.append(
+                (
+                    space.copy(slope(model.candidate)),
+                    value,
+                    space.copy(model.candidate),
+                )
+            )
             if len(cuts) > self._capacity:
                 cuts.pop(0)
                 self._dropped = True
 
-            if best - value >= self._descent * gap:
-                center, best = candidate, value  # a serious step
+            if best - value >= self._descent * model.decrease:
+                center, best = model.candidate, value  # a serious step
                 weight = max(weight * 0.5, lightest)
+                serious += 1
             else:
-                weight = min(weight * 2.0, heaviest)  # a null step: trust less
+                # A null step: trust the model less. A weight that has
+                # reached its ceiling starts again from where it began, since
+                # held there it would only shorten the steps further.
+                weight = weight * 2.0 if weight * 2.0 <= heaviest else starting
             history.append(best)
 
         return BundleResult(
@@ -1318,6 +1393,8 @@ class ProximalBundleMethod(Optimizer):
             message="iteration limit reached",
             history=history,
             gap=gap,
+            weight=stated,
+            serious_steps=serious,
         )
 
     def _gram(self, space: Any, cuts: Any) -> np.ndarray:
@@ -1360,16 +1437,17 @@ class ProximalBundleMethod(Optimizer):
         value: float,
         cuts: Any,
         weight: float,
-    ) -> tuple[Any, float]:
+    ) -> _ModelStep:
         """Minimize the cutting-plane model plus a proximal term.
 
         The dual of that quadratic program is a simplex-constrained least
         squares in the *number of cuts*, which is small -- so it is solved
         there rather than in the space, which may be large.
 
-        Returns the candidate and the predicted decrease, which is the model's
-        gap and the stopping criterion; :attr:`BundleResult.gap` says what it
-        does and does not bound.
+        Returns the candidate, the predicted decrease that decides whether
+        the step is serious, and the two parts of the stopping test: the
+        aggregate linearization error and the norm of the aggregate
+        subgradient, which :attr:`BundleResult.gap` combines.
         """
         gram = self._gram(space, cuts)
 
@@ -1392,10 +1470,14 @@ class ProximalBundleMethod(Optimizer):
         for coefficient, (gradient, _, _) in zip(weights, cuts):
             combination = space.axpy(coefficient, gradient, combination)
         candidate = space.add(center, space.scale(-step_size, combination))
-        decrease = 0.5 * step_size * space.squared_norm(combination) + float(
-            weights @ errors
+        squared = max(float(space.squared_norm(combination)), 0.0)
+        error = max(float(weights @ errors), 0.0)
+        return _ModelStep(
+            candidate=candidate,
+            decrease=0.5 * step_size * squared + error,
+            error=error,
+            slope=float(np.sqrt(squared)),
         )
-        return candidate, max(decrease, 0.0)
 
     def _simplex_weights(self, quadratic: np.ndarray, errors: np.ndarray) -> np.ndarray:
         """``argmin w' Q w / 2 + e' w`` over the unit simplex.

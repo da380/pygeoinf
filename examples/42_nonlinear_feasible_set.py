@@ -108,17 +108,21 @@ local = feasible.support_result(up)
 remainder = ComponentwiseRemainder(
     D, list(paths), lambda low, high: (np.exp(-high), np.exp(-low))
 )
-bracket = feasible.support_result(up, via=BranchAndPrune(remainder))
+# By default the search first cuts its cell's slabs back to what the data
+# allow, which here leaves one cell that closes the bracket. Without that,
+# it halves cells until the bracket closes, and those are the cells drawn
+# below.
+tight = feasible.support_result(up, via=BranchAndPrune(remainder))
+bracket = feasible.support_result(up, via=BranchAndPrune(remainder, tighten=0))
 
 print("two parameters: the largest value of the property over the feasible set")
 print(f"  linearized about a fitting model   {linearized.support(up):.4f}")
 print(f"  attained by a local search         {local.inner:.4f}")
+print(f"  bracketed by the search over cells [{tight.inner:.4f}, {tight.value:.4f}]")
 print(
-    f"  bracketed by the search over cells [{bracket.inner:.4f}, {bracket.value:.4f}]"
-)
-print(
-    f"    {len(bracket.cells)} cells, certified: {bracket.certified},"
-    f" refuted: {bracket.refuted}"
+    f"    {len(tight.cells)} cell(s), certified: {tight.certified},"
+    f" refuted: {tight.refuted}; {len(bracket.cells)} cells untightened,"
+    f" [{bracket.inner:.4f}, {bracket.value:.4f}]"
 )
 print()
 print("the linearized value is below a value a feasible model attains. It is")

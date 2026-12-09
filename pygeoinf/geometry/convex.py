@@ -2456,6 +2456,17 @@ class Zonotope(ConvexSet):
         self._lock = threading.Lock()
         self._factor: np.ndarray | None = None
 
+    def __getstate__(self) -> dict[str, Any]:
+        # A worker process gets the zonotope without its lock, which cannot
+        # cross a process boundary.
+        state = dict(self.__dict__)
+        state.pop("_lock")
+        return state
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        self.__dict__.update(state)
+        self._lock = threading.Lock()
+
     @property
     def generators(self) -> tuple[Any, ...]:
         """The vectors ``g_i``."""

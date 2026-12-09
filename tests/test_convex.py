@@ -475,6 +475,97 @@ class TestTheBundleLearnsFromNullSteps:
         assert len(distinct) == len(seen)
 
 
+class TestTheBundleStopsOnlyAtAMinimum:
+    """Convergence means the aggregate subgradient is small, not only the
+    decrease predicted at the current weight. Null steps make that weight
+    heavier, and the decrease predicted at it falls with every one of them
+    whether or not the center is a minimum. Each minimum here is a linear
+    program's, solved exactly."""
+
+    @staticmethod
+    def largest_of_affine(seed, n, m):
+        """``max_i (g_i, x) + b_i``, and its minimum."""
+        from scipy.optimize import linprog
+
+        generator = np.random.default_rng(seed)
+        slopes = generator.standard_normal((m, n))
+        offsets = generator.standard_normal(m)
+        space = EuclideanSpace(n)
+        functional = Functional.from_callables(
+            space,
+            lambda x: float(np.max(slopes @ x + offsets)),
+            gradient=lambda x: slopes[int(np.argmax(slopes @ x + offsets))],
+        )
+        program = linprog(
+            np.concatenate([np.zeros(n), [1.0]]),
+            A_ub=np.hstack([slopes, -np.ones((m, 1))]),
+            b_ub=-offsets,
+            bounds=[(None, None)] * (n + 1),
+            method="highs",
+        )
+        assert program.status == 0
+        return space, functional, float(program.fun)
+
+    @staticmethod
+    def absolute_residual(seed, n, m):
+        """``||A x - b||_1``, and its minimum."""
+        from scipy.optimize import linprog
+
+        generator = np.random.default_rng(seed)
+        matrix = generator.standard_normal((m, n))
+        offset = generator.standard_normal(m)
+        space = EuclideanSpace(n)
+        functional = Functional.from_callables(
+            space,
+            lambda x: float(np.abs(matrix @ x - offset).sum()),
+            gradient=lambda x: matrix.T @ np.sign(matrix @ x - offset),
+        )
+        identity = np.eye(m)
+        program = linprog(
+            np.concatenate([np.zeros(n), np.ones(m)]),
+            A_ub=np.block([[matrix, -identity], [-matrix, -identity]]),
+            b_ub=np.concatenate([offset, -offset]),
+            bounds=[(None, None)] * n + [(0.0, None)] * m,
+            method="highs",
+        )
+        assert program.status == 0
+        return space, functional, float(program.fun)
+
+    @pytest.mark.parametrize("qp_solver", [None, "builtin"])
+    def test_a_bundle_too_small_for_the_kink_is_not_converged(self, qp_solver):
+        """Five cuts cannot hold the pieces that meet at the minimum of the
+        largest of a hundred affine functions in twenty dimensions, so every
+        step near it is a null step. A test on the decrease predicted at the
+        weight those steps inflate stops 40% above the minimum."""
+        from pygeoinf.numerics.convex import ProximalBundleMethod
+
+        space, functional, minimum = self.largest_of_affine(0, 20, 100)
+        result = ProximalBundleMethod(
+            tolerance=1e-8, max_iterations=300, capacity=5, qp_solver=qp_solver
+        ).minimize(functional, space.zero())
+        assert result.value >= minimum - 1e-9 * abs(minimum)
+        assert not result.converged
+        assert result.message == "iteration limit reached"
+
+    def test_a_run_of_null_steps_does_not_end_the_run(self):
+        """With the default bundle, a test at the current weight stops
+        ``||A x - b||_1`` at ``1.4e-4`` above its minimum; the minimum is
+        reached to the tolerance instead."""
+        from pygeoinf.numerics.convex import ProximalBundleMethod
+
+        tolerance = 1e-8
+        space, functional, minimum = self.absolute_residual(3, 20, 100)
+        result = ProximalBundleMethod(tolerance=tolerance, max_iterations=300).minimize(
+            functional, space.zero()
+        )
+        assert result.converged
+        assert minimum - 1e-9 * minimum <= result.value
+        assert result.value - minimum <= 10.0 * tolerance * minimum
+        scale = max(result.value, 0.5 * functional(space.zero()))
+        assert 0.0 <= result.gap <= tolerance * scale
+        assert 0.0 < result.weight and 0 < result.serious_steps < result.iterations
+
+
 class TestTheBundleSubproblem:
     """Accelerated, and it says when it has not converged."""
 

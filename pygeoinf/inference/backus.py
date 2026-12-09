@@ -38,7 +38,11 @@ from ..geometry.feasible import (
     FeasibleStructure,
     linear_certificate_operator,
 )
-from ..geometry.nonlinear import NonlinearFeasiblePropertySet
+from ..geometry.nonlinear import (
+    BranchAndPrune,
+    NonlinearFeasiblePropertySet,
+    RemainderBound,
+)
 from ..geometry.sets import SublevelSet
 from ..numerics.solvers import LinearSolver
 from ..probability.base import ProbabilityMeasure
@@ -417,12 +421,16 @@ class NonlinearBackusGilbertParker(SetEstimator):
       constraint set and fit the data puts its property in the set. This
       needs nothing but the operator's derivative, and says nothing of what
       a search did not reach.
-    - **from both sides**, by a search over cells, given a bound on how far
-      the operator departs from its linearization over a cell: the
-      feasible models of each cell are held between two feasible sets of
-      the linearized problem, and the cells together bracket the whole.
-      The bracket is as good as the bound, which is the caller's claim
-      about the operator, certified or estimated, and is reported as such.
+    - **from both sides**, given a bound on how far the operator departs
+      from its linearization: the caller's claim about the operator,
+      certified or estimated, and reported as such. With a ball as the
+      constraint set, the claim bounds the curvature of the data term
+      over it, and a local search's answer and multipliers give an outer
+      value at one further evaluation, which meets the attained value
+      where the problem is concave about the answer. Elsewhere, a search
+      over cells holds the feasible models of each cell between two
+      feasible sets of the linearized problem, and the cells together
+      bracket the whole.
 
     A bracket reported certified is proved in exact arithmetic: the claim
     is a theorem about the operator, and the constraint set's support
@@ -438,7 +446,19 @@ class NonlinearBackusGilbertParker(SetEstimator):
         feasible.support_result(direction)          # a checked model, no outer bound
         feasible.support_results(direction, starts) # one search per start
         feasible.support_result(direction, via=BranchAndPrune(remainder))
+        feasible.support_sweep(directions, via=BranchAndPrune(remainder), n_jobs=4)
         feasible.inclusion_result(value)            # a proof of membership, or none
+
+        bracketed = NonlinearBackusGilbertParker(problem, T, prior, remainder=claim)
+        bracketed(data).support_result(direction)   # as far as the bracket needs
+
+    Given a remainder claim, the set's probes named by no algorithm go as
+    far as they must to close the bracket: a local search, its certificate
+    of global optimality
+    (:class:`~pygeoinf.geometry.nonlinear.OptimalityCertificate`), and a
+    search over cells
+    (:class:`~pygeoinf.geometry.nonlinear.BranchAndPrune`) where the
+    bracket is still open; ``via=`` names any one of them.
 
     The confidence set is taken from the problem when not given, as
     :class:`BackusGilbertParker` takes it; exact data are not accepted, and
@@ -456,6 +476,8 @@ class NonlinearBackusGilbertParker(SetEstimator):
         noise: ConvexSet | SublevelSet | None = None,
         level: float = 0.95,
         solver: LinearSolver | None = None,
+        remainder: RemainderBound | None = None,
+        branch: BranchAndPrune | None = None,
     ) -> None:
         """
         Args:
@@ -472,12 +494,23 @@ class NonlinearBackusGilbertParker(SetEstimator):
                 hardened from a measure.
             solver: how the linearized sets invert the operators they
                 build. Conjugate gradients by default.
+            remainder: a claim about how far the forward operator departs
+                from its linearization, which the sets returned use to
+                bound the feasible set from outside. Without one they
+                answer from inside, by local searches, unless an algorithm
+                is named with a claim of its own.
+            branch: the search over cells the sets fall back on where a
+                certificate leaves a bracket open; ``BranchAndPrune`` on
+                the claim with its defaults if omitted. See
+                :class:`~pygeoinf.geometry.nonlinear.NonlinearFeasiblePropertySet`.
 
         Raises:
-            ValueError: if an operator or set is on the wrong space, or the
-                problem has no data error and no confidence set is given.
-            TypeError: if the forward operator carries no derivative, or a
-                set is not convex or has no level function with a gradient.
+            ValueError: if an operator or set is on the wrong space, the
+                problem has no data error and no confidence set is given,
+                or the search over cells rests on another claim.
+            TypeError: if the forward operator carries no derivative, a set
+                is not convex or has no level function with a gradient, or
+                the claim is not a remainder bound.
         """
         confidence = _confidence_set(problem, noise, level)
         if confidence is None:
@@ -491,6 +524,7 @@ class NonlinearBackusGilbertParker(SetEstimator):
         self._noise = confidence
         self._level = level
         self._solver = solver
+        self._branch = branch
         # Built once on the data space's origin, so that a set or an operator
         # on the wrong space is refused here and not at the first data.
         self._template = NonlinearFeasiblePropertySet(
@@ -500,7 +534,10 @@ class NonlinearBackusGilbertParker(SetEstimator):
             problem.data_space.zero(),
             noise=confidence,
             solver=solver,
+            remainder=remainder,
+            branch=branch,
         )
+        self._remainder = self._template.remainder
 
     @property
     def forward_problem(self) -> ForwardProblem:
@@ -521,6 +558,11 @@ class NonlinearBackusGilbertParker(SetEstimator):
     def noise(self) -> ConvexSet | SublevelSet:
         """The confidence set on the data space, as resolved."""
         return self._noise
+
+    @property
+    def remainder(self) -> RemainderBound | None:
+        """The claim about the forward operator, if one was given."""
+        return self._remainder
 
     @property
     def data_space(self) -> HilbertSpace:
@@ -547,6 +589,8 @@ class NonlinearBackusGilbertParker(SetEstimator):
             noise=self._noise,
             level=self._level,
             solver=self._solver,
+            remainder=self._remainder,
+            branch=self._branch,
         )
 
     def __repr__(self) -> str:

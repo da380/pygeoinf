@@ -18,6 +18,7 @@ from pygeoinf.geometry import (
     InclusionResult,
     LinearCertificate,
     SupportResult,
+    Zonotope,
 )
 from pygeoinf.inference import BackusGilbertParker, LinearForwardProblem
 from pygeoinf.numerics.solvers import ModelSpace
@@ -1178,6 +1179,87 @@ class TestABudgetedRunStillCertifies:
             assert budgeted.inner <= reference.value + slack, route
             assert budgeted.value >= reference.value - reference.gap - slack, route
             assert budgeted.value >= budgeted.inner - slack, route
+
+
+class TestTheDualOnBoxesAgainstALinearProgram:
+    """A box prior and a box noise set make the support a linear program.
+
+    The dual cost is then polyhedral, with long shallow valleys between its
+    kinks, where a bundle method makes run after run of null steps. A
+    direction the dual reports converged must be within its tolerance of
+    the program's value, solved exactly, as a fraction of the width of the
+    set along it; and no value may fall below it, every one being a bound.
+    The directions are swept in order, each warm-started from the last.
+    """
+
+    @staticmethod
+    def box(space, lower, upper):
+        basis = [space.from_components(row) for row in np.eye(space.dim)]
+        return Zonotope(space, basis, lower=lower, upper=upper)
+
+    def setting(self, seed, metric):
+        rng = np.random.default_rng(seed)
+        n, m = 30, 20
+        dense = metric == "dense"
+        model = make_dense_metric_space(n) if dense else EuclideanSpace(n)
+        data = WeightedSpace(rng.uniform(0.5, 2.0, m)) if dense else EuclideanSpace(m)
+        forward = LinearOperator.from_matrix(
+            model, data, rng.normal(size=(m, n)), form="components"
+        )
+        target = LinearOperator.from_matrix(
+            model, EuclideanSpace(2), rng.normal(size=(2, n)), form="components"
+        )
+        truth = model.from_components(rng.uniform(-0.8, 0.8, n))
+        sigma = np.full(m, 0.005)
+        observed = data.add(
+            forward(truth), data.from_components(rng.uniform(-1.0, 1.0, m) * sigma)
+        )
+        feasible = FeasiblePropertySet(
+            forward,
+            target,
+            self.box(model, -np.ones(n), np.ones(n)),
+            observed,
+            noise=self.box(data, -sigma, sigma),
+        )
+        return feasible, forward, target, observed, sigma
+
+    @staticmethod
+    def program(forward, target, observed, sigma, direction):
+        """The support by the linear program in the model's components."""
+        from scipy.optimize import linprog
+
+        model, data = forward.domain, forward.codomain
+        units = [model.from_components(row) for row in np.eye(model.dim)]
+        columns = np.column_stack([data.to_components(forward(u)) for u in units])
+        cost = np.array(
+            [target.codomain.inner_product(direction, target(u)) for u in units]
+        )
+        values = data.to_components(observed)
+        result = linprog(
+            -cost,
+            A_ub=np.vstack([columns, -columns]),
+            b_ub=np.concatenate([values + sigma, sigma - values]),
+            bounds=[(-1.0, 1.0)] * model.dim,
+            method="highs",
+        )
+        assert result.status == 0
+        return -float(result.fun)
+
+    @pytest.mark.parametrize("seed, metric", [(7, "plain"), (3, "dense")])
+    def test_a_converged_direction_is_at_the_program_s_value(self, seed, metric):
+        from pygeoinf.geometry.feasible import Dual
+
+        tolerance = 1e-10
+        feasible, forward, target, observed, sigma = self.setting(seed, metric)
+        angles = np.linspace(0.0, 2.0 * np.pi, 16, endpoint=False)
+        qs = [np.array([np.cos(a), np.sin(a)]) for a in angles]
+        exact = [self.program(forward, target, observed, sigma, q) for q in qs]
+        for index, q in enumerate(qs):
+            width = exact[index] + exact[(index + 8) % 16]
+            result = feasible.support_result(q, via=Dual(tolerance=tolerance))
+            assert result.value >= exact[index] - 1e-9 * width
+            assert result.converged, index
+            assert result.value - exact[index] <= 10.0 * tolerance * width, index
 
 
 class TestTheLinearCertificateOperator:
