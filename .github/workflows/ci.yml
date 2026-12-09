@@ -52,7 +52,13 @@ jobs:
         SKIP: no-commit-to-branch
       run: pre-commit run --all-files --show-diff-on-failure --color=always
 
+  # A job's name is the name of its check, which the "checks" ruleset on
+  # main requires by name. It is fixed here and carries the platform alone:
+  # left to GitHub, the name would list every matrix value, the Python
+  # version among them, and changing that version would leave every pull
+  # request waiting for a check that never reports.
   build-and-test:
+    name: Test (${{ matrix.os }})
     if: github.event_name != 'schedule'
     runs-on: ${{ matrix.os }}
     strategy:
@@ -84,6 +90,7 @@ jobs:
 
   # The slow set, without coverage tracing, which would double its time.
   slow-tests:
+    name: Slow tests (${{ matrix.os }})
     if: github.event_name != 'push'
     runs-on: ${{ matrix.os }}
     strategy:
