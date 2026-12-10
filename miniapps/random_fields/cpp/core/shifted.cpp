@@ -1,5 +1,7 @@
 #include "shifted.hpp"
 
+#include "fields.hpp"
+
 #include <cmath>
 #include <exception>
 #include <sstream>
@@ -237,6 +239,7 @@ SolveReport ShiftedSolver::solve(const mfem::Vector& b, mfem::Vector& x) {
     x.SetSize(b.Size());
     x = 0.0;
     cg_->Mult(b, x);
+    count_solve();
     SolveReport report{cg_->GetNumIterations(), cg_->GetFinalRelNorm(), cg_->GetConverged()};
     if (!report.converged) {
         std::ostringstream message;

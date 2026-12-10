@@ -34,5 +34,7 @@ docs/source/pygeoinf*.rst
 miniapps/**/*.so
 miniapps/**/*.pyd
 miniapps/*/results/
-# The MFEM that miniapps/install_mfem.py downloads, builds and installs.
+# The MFEM that miniapps/install_mfem.py downloads, builds and installs, and
+# the include paths a build writes for an editor's clangd.
 miniapps/external/
+miniapps/*/cpp/.clangd

@@ -1,19 +1,30 @@
 // The Python module mfemfields: the coastal layout and its mesh, the
-// multigrid hierarchy and its domains, and shifted solves, bound with
-// nanobind. Vectors cross as NumPy arrays of a domain's degrees of freedom.
+// multigrid hierarchy and its domains, shifted solves, the Sobolev spaces of
+// a domain and their vectors, Matern priors and point evaluation, bound with
+// nanobind. Arrays cross as NumPy arrays of a domain's degrees of freedom; a
+// space's vectors are opaque Field objects that only the space reads.
+#include "core/fields.hpp"
 #include "core/hierarchy.hpp"
 #include "core/layout.hpp"
+#include "core/points.hpp"
+#include "core/prior.hpp"
 #include "core/shifted.hpp"
 
 #include <nanobind/nanobind.h>
 #include <nanobind/ndarray.h>
 #include <nanobind/stl/function.h>
+#include <nanobind/stl/optional.h>
 #include <nanobind/stl/string.h>
+#include <nanobind/stl/tuple.h>
 #include <nanobind/stl/vector.h>
 
+#include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <memory>
+#include <optional>
 #include <stdexcept>
+#include <tuple>
 
 namespace nb = nanobind;
 using namespace nb::literals;
@@ -105,6 +116,28 @@ Array dof_positions(const rf::Hierarchy& hierarchy, int level, rf::Domain domain
 void check_level(const rf::Hierarchy& h, int level) {
     if (level < 0 || level >= h.levels())
         throw std::invalid_argument("The level must lie in [0, " + std::to_string(h.levels()) + ").");
+}
+
+// A copy of an MFEM vector as a new NumPy array.
+Array copied(const mfem::Vector& v) {
+    double* out;
+    Array result = owned({std::size_t(v.Size())}, out);
+    std::memcpy(out, v.GetData(), sizeof(double) * v.Size());
+    return result;
+}
+
+// A sparse matrix's CSR arrays, (indptr, indices, data), as NumPy arrays.
+nb::tuple csr(const mfem::SparseMatrix& A) {
+    const int n = A.Height(), nnz = A.NumNonZeroElems();
+    double *ip, *jp, *vp;
+    Array indptr = owned({std::size_t(n + 1)}, ip), indices = owned({std::size_t(nnz)}, jp),
+          data = owned({std::size_t(nnz)}, vp);
+    for (int i = 0; i <= n; ++i) ip[i] = A.GetI()[i];
+    for (int k = 0; k < nnz; ++k) {
+        jp[k] = A.GetJ()[k];
+        vp[k] = A.GetData()[k];
+    }
+    return nb::make_tuple(indptr, indices, data);
 }
 
 rf::SolveSettings settings_of(const std::string& method, double rtol, int max_iterations,
@@ -261,15 +294,33 @@ NB_MODULE(mfemfields, m) {
     nb::class_<rf::OperatorFamily>(m, "OperatorFamily")
         .def("__init__",
              [](rf::OperatorFamily* self, const rf::Hierarchy& hierarchy, rf::Domain domain,
-                double length, bool robin, double robin_constant) {
+                double length, bool robin, double robin_constant,
+                std::optional<std::tuple<double, double, double>> tensor) {
                  rf::Coefficients c;
                  c.length = length;
                  c.robin = robin;
                  c.robin_constant = robin_constant;
+                 if (tensor) {
+                     const auto [xx, xy, yy] = *tensor;
+                     if (!(std::isfinite(xx) && std::isfinite(xy) && std::isfinite(yy) && xx > 0.0 &&
+                           yy > 0.0 && xx * yy - xy * xy > 0.0))
+                         throw std::invalid_argument("The tensor must be finite and positive definite.");
+                     c.tensor = [xx, xy, yy](double, double, double* t) {
+                         t[0] = xx;
+                         t[1] = xy;
+                         t[2] = yy;
+                     };
+                 }
                  new (self) rf::OperatorFamily(hierarchy, domain, c);
              },
              "hierarchy"_a, "domain"_a, "length"_a, "robin"_a = false, "robin_constant"_a = 0.7,
-             nb::keep_alive<1, 2>())
+             "tensor"_a = nb::none(), nb::keep_alive<1, 2>())
+        .def("matrices",
+             [](const rf::OperatorFamily& self) {
+                 const int fine = self.levels() - 1;
+                 return nb::make_tuple(csr(self.mass(fine)), csr(self.stiffness(fine)));
+             },
+             "((indptr, indices, data) of M, the same of K + R) on the finest level.")
         .def_prop_ro("size", [](const rf::OperatorFamily& self) { return self.size(self.levels() - 1); })
         .def("mass",
              [](const rf::OperatorFamily& self, const Input& x) {
@@ -349,6 +400,135 @@ NB_MODULE(mfemfields, m) {
             return counts;
         });
 
+
+    nb::class_<rf::Rational>(m, "Rational")
+        .def("__init__",
+             [](rf::Rational* self, double constant, const std::vector<double>& weights,
+                const std::vector<double>& shifts) {
+                 if (weights.size() != shifts.size())
+                     throw std::invalid_argument("A rational function needs one shift per weight.");
+                 new (self) rf::Rational{constant, weights, shifts};
+             },
+             "constant"_a, "weights"_a = std::vector<double>(), "shifts"_a = std::vector<double>())
+        .def_prop_ro("constant", [](const rf::Rational& r) { return r.constant; })
+        .def_prop_ro("weights", [](const rf::Rational& r) { return r.weights; })
+        .def_prop_ro("shifts", [](const rf::Rational& r) { return r.shifts; });
+
+    nb::class_<rf::PowerOperator>(m, "PowerOperator")
+        .def("__init__",
+             [](rf::PowerOperator* self, const rf::OperatorFamily& family, int power,
+                const rf::Rational& rational, double rtol) {
+                 new (self) rf::PowerOperator(family, power, rational,
+                                              settings_of("multigrid", rtol, 2000, 2), nullptr);
+             },
+             "family"_a, "power"_a, "rational"_a, "rtol"_a = 1e-12, nb::keep_alive<1, 2>())
+        .def("set_threads", &rf::PowerOperator::set_threads, "threads"_a)
+        .def_prop_ro("terms", &rf::PowerOperator::terms)
+        .def("apply_values",
+             [](rf::PowerOperator& self, const Input& u) {
+                 mfem::Vector out;
+                 self.apply_values(wrap(u), out);
+                 return copied(out);
+             },
+             "values"_a, "r(A) A^{-power} applied to a function's values.");
+
+    nb::class_<rf::Field>(m, "Field")
+        .def_prop_ro("has_values", [](const rf::Field& f) { return f.has_values; })
+        .def_prop_ro("has_load", [](const rf::Field& f) { return f.has_load; });
+
+    nb::class_<rf::SobolevSpace>(m, "SobolevSpace")
+        .def("__init__",
+             [](rf::SobolevSpace* self, const rf::OperatorFamily& family, double order,
+                const rf::Rational& gram, const rf::Rational& riesz, const rf::Rational& noise,
+                double rtol, bool lazy) {
+                 new (self) rf::SobolevSpace(family, order, gram, riesz, noise,
+                                             settings_of("multigrid", rtol, 2000, 2), lazy);
+             },
+             "family"_a, "order"_a, "gram"_a, "riesz"_a, "noise"_a, "rtol"_a = 1e-12,
+             "lazy"_a = true, nb::keep_alive<1, 2>())
+        .def_prop_ro("dim", &rf::SobolevSpace::dim)
+        .def_prop_ro("order", &rf::SobolevSpace::order)
+        .def_prop_ro("lazy", &rf::SobolevSpace::lazy)
+        .def("set_threads", &rf::SobolevSpace::set_threads, "threads"_a)
+        .def("zero", &rf::SobolevSpace::zero)
+        .def("copy",
+             [](const rf::SobolevSpace& self, const rf::Field& x) {
+                 self.check(x);
+                 return rf::Field(x);
+             },
+             "x"_a)
+        .def("from_values",
+             [](const rf::SobolevSpace& self, const Input& v) {
+                 return self.from_values(mfem::Vector(wrap(v)));
+             },
+             "values"_a)
+        .def("from_load",
+             [](rf::SobolevSpace& self, const Input& b) { return self.from_load(mfem::Vector(wrap(b))); },
+             "load"_a)
+        .def("values", [](rf::SobolevSpace& self, rf::Field& x) { return copied(self.values(x)); },
+             "x"_a)
+        .def("load", [](rf::SobolevSpace& self, rf::Field& x) { return copied(self.load(x)); }, "x"_a)
+        .def("inner", &rf::SobolevSpace::inner, "x"_a, "y"_a)
+        .def("axpy", &rf::SobolevSpace::axpy, "a"_a, "x"_a, "y"_a)
+        .def("scale", &rf::SobolevSpace::scale, "a"_a, "x"_a)
+        .def("white_noise", &rf::SobolevSpace::white_noise, "seed"_a)
+        .def("random", &rf::SobolevSpace::random, "seed"_a)
+        .def("noise_load", [](const rf::SobolevSpace& self, std::uint64_t seed) {
+            return copied(self.noise_load(seed));
+        }, "seed"_a);
+
+    nb::class_<rf::MaternPrior>(m, "MaternPrior")
+        .def("__init__",
+             [](rf::MaternPrior* self, rf::SobolevSpace& space, rf::SobolevSpace& white,
+                const rf::OperatorFamily& family, double eta, int covariance_power,
+                const rf::Rational& covariance_rational, int factor_power,
+                const rf::Rational& factor_rational, double rtol) {
+                 new (self) rf::MaternPrior(space, white, family, eta, covariance_power,
+                                            covariance_rational, factor_power, factor_rational,
+                                            settings_of("multigrid", rtol, 2000, 2));
+             },
+             "space"_a, "white"_a, "family"_a, "eta"_a, "covariance_power"_a,
+             "covariance_rational"_a, "factor_power"_a, "factor_rational"_a, "rtol"_a = 1e-12,
+             nb::keep_alive<1, 2>(), nb::keep_alive<1, 3>(), nb::keep_alive<1, 4>())
+        .def_prop_ro("eta", &rf::MaternPrior::eta)
+        .def("set_threads", &rf::MaternPrior::set_threads, "threads"_a)
+        .def("covariance", &rf::MaternPrior::covariance, "x"_a)
+        .def("factor", &rf::MaternPrior::factor, "w"_a)
+        .def("factor_adjoint", &rf::MaternPrior::factor_adjoint, "x"_a);
+
+    nb::class_<rf::PointSet>(m, "PointSet")
+        .def("__init__",
+             [](rf::PointSet* self, const rf::Hierarchy& hierarchy, rf::Domain domain,
+                nb::ndarray<const double, nb::shape<-1, 2>, nb::c_contig, nb::device::cpu> points) {
+                 std::vector<double> xy(points.data(), points.data() + 2 * points.shape(0));
+                 new (self) rf::PointSet(hierarchy, domain, xy);
+             },
+             "hierarchy"_a, "domain"_a, "points"_a)
+        .def_prop_ro("size", &rf::PointSet::size)
+        .def("found",
+             [](const rf::PointSet& self) {
+                 double* out;
+                 Array result = owned({std::size_t(self.size())}, out);
+                 for (int p = 0; p < self.size(); ++p) out[p] = self.found()[p];
+                 return result;
+             })
+        .def("evaluate",
+             [](const rf::PointSet& self, const Input& u) {
+                 mfem::Vector out;
+                 self.evaluate(wrap(u), out);
+                 return copied(out);
+             },
+             "values"_a, "The values at the points of the function with these dof values.")
+        .def("adjoint",
+             [](const rf::PointSet& self, const Input& y) {
+                 mfem::Vector b;
+                 self.adjoint(wrap(y), b);
+                 return copied(b);
+             },
+             "y"_a, "The load W^T y.");
+
+    m.def("solves", &rf::solves, "Conjugate-gradient solves run so far.");
+    m.def("reset_solves", &rf::reset_solves);
     m.def("default_threads", &rf::default_threads);
     m.def("raise_mfem_error", []() { MFEM_VERIFY(false, "an error raised inside MFEM"); },
           "Raise MFEM's own error, to check that it arrives as a Python exception.");

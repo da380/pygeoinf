@@ -25,7 +25,8 @@ endif()
 
 # The core, in sources of its own so that another app can compile them into
 # its module; then the binding.
-set(CORE core/layout.cpp core/hierarchy.cpp core/shifted.cpp)
+set(CORE core/layout.cpp core/hierarchy.cpp core/shifted.cpp core/fields.cpp core/prior.cpp
+    core/points.cpp)
 
 # STABLE_ABI: one module serves every CPython from 3.12.
 # NB_STATIC: nanobind's small runtime is linked into the module.

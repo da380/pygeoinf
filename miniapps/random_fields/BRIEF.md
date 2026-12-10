@@ -210,36 +210,67 @@ on the space is of order `ν + 1 − s` against the Laplacian, whose
 eigenvalues grow linearly in two dimensions). Every prior refuses
 `ν <= s`, and says so.
 
-**Backed by MFEM, with no coordinates.** A `HilbertSpace` whose vectors are
-MFEM vectors in a nanobind class that owns its memory, following
-`MfemHilbertSpace` in `miniapps/mfem/src/hilbert_space.py`: a bare dof space
-(dot product, axpy, scale, copy, zero in C++) reweighted through
-`MassWeightedSpace` by a Gram operator and its inverse, each one C++ call:
+**Backed by MFEM, with no coordinates.** `SeaSpace` (`src/space.py`) is a
+`HilbertSpace` whose vectors are the extension's opaque `Field` objects;
+every operation is one C++ call into `SobolevSpace` (`cpp/core/fields.*`).
+A `Field` holds a function's degree-of-freedom values, or the load `b` of
+the representer `G⁻¹ b`, or both.
 
-- the Gram operator `G = M A_s^s` and the Riesz map `G⁻¹`, both rational
-  functions of `A_s` (section 7), built from one rational function, one from
-  its partial fractions and the other from its reciprocal's, so that they
-  are exact inverses to the solves' tolerance and `check_space` does not
-  measure the approximation's error; which of the two is approximated and
-  which inverted is the builder's choice, documented;
-- white noise in the space's own inner product, covariance `G⁻¹`:
-  `A_s^{-s/2} M⁻¹ b` with `b` MFEM's white-noise load (covariance `M`), the
-  power again rational;
+- **The Gram product and the Riesz map from one rational function.** With
+  `ρ ≈ x^-(s - 1)` on `A_s`'s spectrum (a decreasing function: positive
+  weights, negative poles, the safe kind for AAA), the Riesz map is
+  `G⁻¹ = ρ(A) A⁻¹ M⁻¹` (one solve, then `ρ`) and the Gram product its exact
+  reciprocal `G = (M + K) ρ⁻¹(A)`, with no mass solve. `ρ⁻¹`'s partial
+  fractions come from `ρ`'s zeros, refined by Newton's method, with
+  weights `1 / ρ'(z)`; `ρ · ρ⁻¹` is one to `1e-14` over the spectrum, and
+  `Riesz(Gram(x))` returns `x` to `3e-12`, the solves' tolerance.
+- **White noise** in the space's own metric: the finite element white noise
+  (a load of covariance `M`, from each element's mass matrix's Cholesky
+  factor and a seed) through `r(A) M⁻¹` with `r ≈ x^(-s/2)`; `L²` (order
+  zero, Gram matrix `M`) is the same class, and is what a prior's factor
+  draws from.
+- **Representers held as their loads, a switchable shortcut.** An adjoint
+  makes `from_load(b)`. The Gram product of such a field is `b` itself; an
+  inner product with it is `b · values`; a sum of such fields stays a load.
+  Values are computed (one Riesz map) only when something reads them. In a
+  data-space product `A Q A*` the library applies the Riesz map and then the
+  Gram product, which cancel: the shortcut skips both. With `lazy=False`
+  (`--no-lazy`) the backend computes every one the library asks for, the
+  answer agreeing to `5e-14`. This is the app's example of a backend
+  optimizing what the library does correctly from operators alone; part A
+  prints both costs (quick scale: 17 solves against 41 a product).
+- **One representation from the other, or one alone.** A field holds both
+  values and a load only when one was computed from the other by `G` or
+  `G⁻¹`; arithmetic on loads drops the values. Values and a load each
+  updated by its own arithmetic carry independent rounding, and their cross
+  product, a field's squared norm, can come out negative for a field that is
+  rounding noise (`check_space` found exactly that).
+- **Every field knows its space.** A load means `G⁻¹ load` in its own
+  space's metric only, so every operation checks that a field is its own
+  space's and of its size; a field of another space, even of the same
+  size (the sea's `H^s` and `L²` are), is refused, as is any vector of the
+  wrong size reaching C++ (which would otherwise read or write out of
+  bounds).
 - `is_function_space` true; no component map, so `matrix()` and the
   library's dense and diagonal routes refuse, and nothing in the app needs
   them.
 
 **Functionals and operators on it**, each with its adjoint written:
 
-- point evaluation at a list of points: rows of basis-function values, the
-  element and reference coordinates found by `Mesh::FindPoints`; gauges lie
-  on curved coasts, so if `FindPoints` is unreliable there, locate them
-  through the block map's reference coordinates, which are known; the
-  adjoint is the Riesz map of the combined point loads;
+- point evaluation at a list of points (`PointSet`): each point wrapped
+  onto the torus, located through a bucket grid of element bounding boxes
+  and MFEM's inverse transformation on the curved elements, the shape
+  functions there its weights; the adjoint is the representer of the point
+  loads, held as its load;
 - a regional average over a disc: a load vector by quadrature, its
-  representer one Riesz map;
-- evaluation on a regular plotting grid of sea points, the bridge to arrays
-  for figures.
+  representer the same way (parts D and E);
+- evaluation on a regular plotting grid of sea points (`PlotGrid`), the
+  bridge to arrays for figures.
+
+**The norm of a value at a point** in `H^s` is bounded and converges, from
+below, to the plane's `(4π ℓ_s² (s − 1))^(-1/2)`, slowly: its tail goes like
+`(k ℓ_s)^(-1/2)`, so at `s = 5/4` and `ℓ_s = 25` km it reaches three
+quarters of the limit at `h = 25` km. In `L²` it grows like `1/h`.
 
 ## 6. The priors
 
@@ -320,17 +351,34 @@ within a correlation length, so measured.
 ## 7. Rational approximations, solvers and threads
 
 **Rational approximations** of `x^{−β}`, `0 < β < 1`, on `[1, Λ]`, by
-SciPy's AAA (`scipy.interpolate.AAA`, SciPy ≥ 1.15) in Python, on
-logarithmically spaced samples; poles, residues, zeros and any constant
-term passed to C++. `Λ` is the top of the operator's spectrum, estimated by
-MFEM's `PowerMethod` with a margin. Guards, each a refusal naming what
-failed: poles real and negative, residues positive, constant term
-non-negative, the largest relative error on a dense logarithmic grid within
-`rational_rtol` (a scale option, default `1e-10`). Measured during
-planning: 13 poles at `Λ = 1e3`, 16 to 17 at `1e4`, 18 to 20 at `1e5`, for
-errors of `1e-10` to `1e-9`, every pole real and negative, every residue
-positive, the zeros real and negative. A second route at the quick scale:
-the library's Lanczos `operator_power` on the same operator.
+SciPy's AAA (`scipy.interpolate.AAA`, SciPy ≥ 1.15) in Python, on 4000
+logarithmically spaced samples (`src/rational.py`). The partial fractions
+the operators apply are taken from AAA's barycentric form exactly: each
+pole refined by Newton's method on the denominator, its residue
+`N(p) / D'(p)`, the constant the value at infinity, `Σ wⱼfⱼ / Σ wⱼ`. (The
+residues SciPy reports, with a constant fitted at the ends, left the
+partial fractions off by up to `1e-7` where the function is small, though
+the barycentric form met `1e-10`; least squares on fixed poles is
+ill-conditioned once twenty poles crowd together.) The error measured,
+guarded and reported is the partial fractions' own, on a grid twenty times
+denser than the samples. AAA's tolerance runs from a tenth of
+`rational_rtol` down to `1e-14`; an iterate is a candidate only if it passes
+every guard (poles real and negative, weights positive, constant
+non-negative, every term finite), and the first candidate within
+`rational_rtol` is taken. The partial fractions have an error floor near
+`1e-10` that tighter tolerances do not lower (up to `6e-10` for exponents
+near one and spectra near `1e6`), so the default is `1e-9`, far below any
+discretization error: no exponent in `[0.05, 0.95]` and no spectrum up to
+`1e6` is refused. `Λ` is one plus the largest eigenvalue of `K v = λ M v`,
+by SciPy's Lanczos from a fixed start on the matrices the family exports,
+times 1.02, rounded up to three significant figures, so that the same family
+always gives the same approximation (ARPACK's own start changes from call to
+call, and a prior's term count with it). Measured: 8 terms at `Λ = 20`, 10
+at `185`, 14 to 15 at `2940`, about 17 at `1.3e4`, about 21 at `1e5`. The
+reciprocal `1/ρ` from `ρ`'s Newton-refined zeros with weights `1/ρ'(z)` is
+exact to `2e-14`, and a non-finite or inexact one is refused. A second
+route: the library's Lanczos `operator_power` on the same operator, given
+room to converge (2500 iterations), agrees to `1e-11`.
 
 **Each term is a shifted solve** of `(1 + b) M + K_Θ` (plus the Robin
 boundary term, or with the Dirichlet degrees of freedom eliminated), all
@@ -515,23 +563,29 @@ the same command line, and runs every part at it.
 
 ## 11. Scales
 
-Targets, fixed after measuring at the quick scale (stage 1):
+Measured cost of one data-space product `A Q A* e` (point values, the
+Robin prior at `ν = 5/2`, four threads): 17 solves and 76 ms at the quick
+scale, 19 solves and 0.42 s at the full; without the shortcut 40 and 46
+solves, 0.13 s and 0.78 s. The evidence costs about one product a datum for
+each prior, so the data count, the grid and the evidence's own mesh are all
+options, the presets moderate:
 
 | | quick | full |
 |---|---|---|
-| mesh | quadratic elements, `h = 50` km (about 10k degrees of freedom on the torus) | `h = 25` km (about 40k) |
-| priors | `ℓ ∈ {80, 120}` km | `ℓ ∈ {60, 80, 100, 120}` km |
-| evidence `ν` | `{2, 3}` | `{3/2, 2, 5/2, 3}` |
+| mesh (`--refinements`) | `h = 50` km, 8.8k sea dofs | `h = 25` km, 34k sea dofs |
 | data | about 60: 12 gauges, 4 tracks | about 200: 20 gauges, 8 tracks |
-| run time | under a minute (the test runs it) | a few minutes |
+| evidence `ℓ` | `{80, 120}` km | `{60, 80, 100, 120}` km |
+| evidence `ν` | `{2, 3}` | `{3/2, 2, 5/2, 3}` |
+| evidence mesh (`--evidence-refinements`) | the quick mesh | the quick mesh (the full one costs about five times as much) |
+| run time | under a minute a part (the test runs it) | a few minutes a part |
 
+The evidence on the quick mesh: part A's torus check puts its covariances
+within `5e-4` of exact at `ℓ = 100` km, and within a few times that at
+`ℓ = 60`; the README states the effect on the log evidence once, measured.
 Domain, space (`s = 5/4`, `ℓ_s = 25` km), `σ = 0.1` m, the noise and the
 truth are the same at both scales. Every field of the scale is an option of
-its own name (`--noise-gauge`, `--space-length`, `--evidence-lengths`, ...),
-with `--quick` or `--full` choosing the preset, `--outdir`, and `--threads`;
-one seed, one generator per part. The quick scale's `ℓ` resolves to about
-three nodes a length; the torus check reports the discretization error that
-leaves.
+its own name, with `--quick` or `--full` choosing the preset, `--outdir`,
+`--threads` and `--lazy/--no-lazy`; one seed, one generator per part.
 
 ## 12. Order of work
 

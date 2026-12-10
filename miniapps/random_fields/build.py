@@ -56,6 +56,25 @@ def importable() -> bool:
     return result.returncode == 0
 
 
+def _clangd(prefix: pathlib.Path) -> None:
+    """Write ``cpp/.clangd``, the include flags an editor's clangd needs to read
+    the sources: this machine's paths, so git ignores the file."""
+    import sysconfig
+
+    import nanobind
+
+    flags = [
+        "-std=c++17",
+        f"-I{SOURCES}",
+        f"-I{prefix / 'include'}",
+        f"-I{prefix / 'include' / 'mfem'}",
+        f"-I{nanobind.include_dir()}",
+        f"-I{sysconfig.get_paths()['include']}",
+    ]
+    lines = ["CompileFlags:", "  Add:"] + [f"    - {flag}" for flag in flags]
+    (SOURCES / ".clangd").write_text("\n".join(lines) + "\n")
+
+
 def build(*, jobs: int) -> None:
     """Configure, build and copy the module into the app's ``src/``."""
     import nanobind
@@ -67,6 +86,7 @@ def build(*, jobs: int) -> None:
         raise SystemExit(sentence)
     print(sentence)
     threads = "ON" if installer.threaded(prefix) else "OFF"
+    _clangd(prefix)
     with tempfile.TemporaryDirectory(prefix="mfemfields_build_") as scratch:
         configure = [
             "cmake",
