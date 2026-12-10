@@ -3198,6 +3198,16 @@ class Distance(Algorithm):
     direction, the certificate of exclusion. The level reported is the
     prior's when inside and infinite when outside: this algorithm has no
     fitting model to measure.
+
+    The support values and contact points are themselves the results of
+    solves with a tolerance, and a contact point falls short of attaining
+    its support value by more than the value is in error. The cuts the
+    minimizer is given are therefore not exact, and a gap finer than they
+    are cannot be reached: the default minimizer asks for a relative gap of
+    ``1e-8``, and stops, without reporting convergence, once the value has
+    not moved by that over thirty iterations. The distance is then good to
+    a few parts in ``1e5``, far finer than a decision between inside and
+    outside needs unless the point lies that close to the boundary.
     """
 
     name = "distance"
@@ -3208,8 +3218,9 @@ class Distance(Algorithm):
         Args:
             tolerance: the distance under which a point counts as inside,
                 relative to the larger of its norm and its projection's.
-            method: the minimizer of the projection dual; a proximal bundle
-                method by default.
+            method: the minimizer of the projection dual; by default a
+                proximal bundle method with a relative gap of ``1e-8``
+                that stops after thirty iterations without progress.
         """
         self._tolerance = tolerance
         self._method = method
@@ -3231,9 +3242,12 @@ class Distance(Algorithm):
         oracle = ConvexSet.from_support_function(
             space, feasible.support, maximizer=feasible.support_maximizer
         )
-        nearest, distance, result = _project_by_support(
-            oracle, value, method=self._method
-        )
+        method = self._method
+        if method is None:
+            from ..numerics.convex import ProximalBundleMethod
+
+            method = ProximalBundleMethod(tolerance=1e-8, max_iterations=500, stall=30)
+        nearest, distance, result = _project_by_support(oracle, value, method=method)
         inside = distance <= self._tolerance * max(
             space.norm(value), space.norm(nearest)
         )

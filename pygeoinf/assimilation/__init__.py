@@ -1,0 +1,184 @@
+"""
+Sequential inference on dynamical systems: a state that evolves in time,
+observed at a sequence of times.
+
+The package poses the problem; what answers it is built from the rest of the
+library. A system says how a state is carried from one time to a later one
+(:mod:`.systems`): a :class:`DynamicalSystem` by its propagator alone, a
+:class:`DrivenSystem` by an evolution that also takes an input, which is how
+whatever is not known about the evolution enters. An
+:class:`AssimilationProblem` (:mod:`.problem`) joins a system to the
+uncertainty of its inputs and to observations of its state, each an ordinary
+forward problem at a time::
+
+    system = DampedWave(space, damping=0.3, wave_speed=1.0, mass=1.0, noise=q)
+    problem = system.assimilation_problem([(t, observation) for t in times])
+
+    forecast = problem.forecast(prior, t, 0.0)       # the law of the state at t
+    truth = problem.simulate(prior, rng=rng)         # a trajectory and its data
+
+    batch = problem.batch_problem(constraint="weak")
+    prior_on_all = problem.batch_prior(prior, constraint="weak")
+    posterior = LinearGaussianInversion(batch, prior_on_all)(truth.data)
+
+Time is continuous and the observations are at discrete times, which need
+not be evenly spaced: a propagator runs between any two times. The batch
+problem poses the whole record as one inverse problem, for the estimators in
+:mod:`pygeoinf.inference`; in the linear case with Gaussian measures its
+posterior is exact, and it is the answer any sequential method on the same
+problem is held to.
+
+For a linear problem with Gaussian measures the sequential answer is exact
+too (:mod:`.kalman`). A :class:`KalmanFilter` gives the law of the state at
+each observation time given the data up to it, and the evidence of the
+record; a :class:`KalmanSmoother` gives the law of the whole trajectory given
+all of the data, which is the batch posterior reached step by step::
+
+    kalman = KalmanFilter(problem, prior, covariance=DenseCovariance())
+    result = kalman(truth.data)                  # forecasts, analyses, evidence
+    smoothed = KalmanSmoother(problem, prior, covariance=DenseCovariance())(
+        truth.data
+    )
+
+How the covariance is held between steps is asked of the caller and has no
+default (:mod:`.covariance`): as the history of the steps that made it
+(:class:`ExactCovariance`), as a matrix (:class:`DenseCovariance`), or as a
+fixed background plus a departure of low rank (:class:`LowRankCovariance`),
+which with a stationary background never understates the uncertainty.
+
+For a problem that is not linear there are two filters, and neither is
+exact. An :class:`ExtendedKalmanFilter` (:mod:`.extended`) runs the Kalman
+filter's two steps with each operator replaced by its linearization about
+the expectation, so it needs the derivative of every evolution and
+observation, and takes a covariance representation as the Kalman filter
+does. An :class:`EnsembleKalmanFilter` (:mod:`.ensemble`) carries a set of
+states, evolves each on its own, and moves them toward the data with the
+Kalman operator of their own sample moments; it needs no derivative, and its
+knob is the number of members::
+
+    extended = ExtendedKalmanFilter(problem, prior, covariance=DenseCovariance())
+    ensemble = EnsembleKalmanFilter(
+        problem, prior, form="square_root", size=40, inflation=1.05, rng=rng
+    )
+    result = ensemble(data)                      # its laws are ensembles
+    result.analyses[-1].members
+
+Its two forms are the stochastic one, with perturbed observations, and the
+square-root one, the ensemble transform; a small ensemble is helped by
+inflation, and by a :class:`Localization`, which tapers the ensemble's
+covariance with a correlation function. The laws it returns are
+:class:`EnsembleMeasure` objects, and the evidence it reports is an estimate
+from the Gaussian approximation of each forecast.
+
+A :class:`ParticleFilter` (:mod:`.particle`) carries a set of states too,
+and leaves them where the system took them: an analysis gives each a weight,
+the likelihood of the data given that state, and the weighted states stand
+for the law of the state given the data whatever its shape, with several
+modes if it has them::
+
+    particle = ParticleFilter(problem, prior, size=1000, rng=rng)
+    result = particle(data)                      # its laws are weighted ensembles
+    analysis = result.analyses[-1]
+    analysis.members, analysis.weights, analysis.effective_sample_size
+
+It resamples when the weights have concentrated, and its evidence is an
+estimate, unbiased for the evidence itself unless an analysis is taken
+through a ladder. Its limit is the number
+of data: the weights of one analysis collapse onto a single state unless the
+number of states grows exponentially with the effective dimension of the
+data, so it is a method for a few data at a time, and the ensemble Kalman
+filter is the one for many. Where the noise is Gaussian and added to the
+state and the observation linear, ``proposal="optimal"`` moves each state
+toward the data before it is weighed; and a :class:`TemperedAnalysis` takes
+an analysis through a ladder of powers of the likelihood, with the moves of
+:mod:`pygeoinf.sampling` between its rungs, which is exact for a Gaussian
+forecast and an approximation, in the analysis and in the evidence, for any
+other.
+
+An ensemble asks of a system only that, given a state, it give the next
+(:mod:`.kernels`). ``problem.kernel(t, s)`` is that view of any system, a
+:class:`MarkovKernel`, and a :class:`StochasticSystem` is a system that
+offers nothing else: a simulator that draws its own noise.
+
+:mod:`.models` has stochastic systems solved exactly on symmetric spaces:
+:class:`DampedDiffusion` and :class:`DampedWave` on any of them, and
+:class:`DampedAdvection`, a field carried around a circle; each with its
+propagator, the law of its noise over an interval, and its stationary
+measure. :class:`Lorenz96` (:mod:`.lorenz`) is the standard nonlinear test
+bed, on a Euclidean space, with its tangent-linear and adjoint models.
+:func:`pygeoinf.testing.check_propagator` and
+:func:`pygeoinf.testing.check_stationary_measure` verify a system's
+composition rule and a measure's invariance under the forecast.
+"""
+
+from .covariance import (
+    BackgroundPlusLowRank,
+    CovarianceRepresentation,
+    DenseCovariance,
+    ExactCovariance,
+    LowRankCovariance,
+)
+from .ensemble import (
+    EnsembleFilterResult,
+    EnsembleKalmanFilter,
+    EnsembleMeasure,
+    Localization,
+)
+from .extended import ExtendedKalmanFilter
+from .kalman import (
+    Filter,
+    FilterResult,
+    FilterState,
+    KalmanFilter,
+    KalmanSmoother,
+    SmoothedTrajectory,
+)
+from .kernels import MarkovKernel, StochasticSystem
+from .lorenz import Lorenz96
+from .models import DampedAdvection, DampedDiffusion, DampedWave
+from .particle import ParticleFilter, ParticleFilterResult, TemperedAnalysis
+from .problem import AssimilationProblem, SimulatedTrajectory
+from .systems import (
+    AdditiveDrivenSystem,
+    AutonomousSystem,
+    DrivenSystem,
+    DynamicalSystem,
+    LinearAutonomousSystem,
+    LinearDynamicalSystem,
+)
+
+__all__ = [
+    "AdditiveDrivenSystem",
+    "AssimilationProblem",
+    "AutonomousSystem",
+    "BackgroundPlusLowRank",
+    "CovarianceRepresentation",
+    "DampedAdvection",
+    "DampedDiffusion",
+    "DampedWave",
+    "DenseCovariance",
+    "DrivenSystem",
+    "DynamicalSystem",
+    "EnsembleFilterResult",
+    "EnsembleKalmanFilter",
+    "EnsembleMeasure",
+    "ExactCovariance",
+    "ExtendedKalmanFilter",
+    "Filter",
+    "FilterResult",
+    "FilterState",
+    "KalmanFilter",
+    "KalmanSmoother",
+    "LinearAutonomousSystem",
+    "LinearDynamicalSystem",
+    "Localization",
+    "Lorenz96",
+    "LowRankCovariance",
+    "MarkovKernel",
+    "ParticleFilter",
+    "ParticleFilterResult",
+    "SimulatedTrajectory",
+    "SmoothedTrajectory",
+    "StochasticSystem",
+    "TemperedAnalysis",
+]

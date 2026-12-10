@@ -423,14 +423,16 @@ class NonlinearBackusGilbertParker(SetEstimator):
       a search did not reach.
     - **from both sides**, given a bound on how far the operator departs
       from its linearization: the caller's claim about the operator,
-      certified or estimated, and reported as such. With a ball as the
-      constraint set, the claim bounds the curvature of the data term
-      over it, and a local search's answer and multipliers give an outer
-      value at one further evaluation, which meets the attained value
-      where the problem is concave about the answer. Elsewhere, a search
-      over cells holds the feasible models of each cell between two
-      feasible sets of the linearized problem, and the cells together
-      bracket the whole.
+      certified or estimated, and reported as such. With a ball or an
+      ellipsoid as the constraint set, the claim bounds the curvature of
+      the data term over it, and a local search's answer and multipliers
+      give an outer value at one further evaluation, which meets the
+      attained value where the problem is concave about the answer. Where
+      it does not, that bound is minimized over the data multiplier, the
+      dual of the whole problem made concave inside by the curvature
+      bound. Elsewhere, a search over cells holds the feasible models of
+      each cell between two feasible sets of the linearized problem, and
+      the cells together bracket the whole.
 
     A bracket reported certified is proved in exact arithmetic: the claim
     is a theorem about the operator, and the constraint set's support
@@ -438,7 +440,11 @@ class NonlinearBackusGilbertParker(SetEstimator):
     of the floating-point computation is not bounded, there being no
     directed rounding. An outer value that rests on a support function
     computed by an optimization, as a constraint set given by a level
-    function has, is reported estimated whatever the claim.
+    function has, is reported estimated whatever the claim. Over an
+    ellipsoid, a certified value also rests on the covariance given with it
+    being the inverse of its precision, to rounding: the two are taken
+    together as one metric, and nothing checks the one against the other
+    more closely than the ellipsoid's own constructor does.
 
     .. code-block:: python
 
@@ -455,7 +461,9 @@ class NonlinearBackusGilbertParker(SetEstimator):
     Given a remainder claim, the set's probes named by no algorithm go as
     far as they must to close the bracket: a local search, its certificate
     of global optimality
-    (:class:`~pygeoinf.geometry.nonlinear.OptimalityCertificate`), and a
+    (:class:`~pygeoinf.geometry.nonlinear.OptimalityCertificate`), the dual
+    convexified over the constraint set
+    (:class:`~pygeoinf.geometry.nonlinear.ConvexifiedDual`), and a
     search over cells
     (:class:`~pygeoinf.geometry.nonlinear.BranchAndPrune`) where the
     bracket is still open; ``via=`` names any one of them.

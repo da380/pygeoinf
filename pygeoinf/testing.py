@@ -23,7 +23,7 @@ adjoint identity also probes the codomain, which takes a
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Callable
+from typing import TYPE_CHECKING, Callable, Sequence
 
 import numpy as np
 from numpy.random import Generator
@@ -38,6 +38,10 @@ from .algebra.spaces import CoordinateSpace, HilbertSpace, resolve_rng
 from .geometry.convex import ConvexSet
 from .probability.base import ProbabilityMeasure
 from .traits import Traits
+
+if TYPE_CHECKING:  # pragma: no cover
+    from .assimilation.problem import AssimilationProblem
+    from .assimilation.systems import DynamicalSystem
 
 __all__ = [
     "CheckReport",
@@ -56,6 +60,8 @@ __all__ = [
     "check_convexity",
     "check_affine",
     "check_scheme",
+    "check_propagator",
+    "check_stationary_measure",
 ]
 
 
@@ -1887,3 +1893,286 @@ def check_scheme(
                     record=defects,
                 )
     return CheckReport("check_scheme", defects)
+
+
+def check_propagator(
+    system: "DynamicalSystem",
+    times: Sequence[float],
+    /,
+    *,
+    rng: Generator | None = None,
+    measure: ProbabilityMeasure | None = None,
+    trials: int = 3,
+    rtol: float = 1e-9,
+    atol: float = 0.0,
+) -> CheckReport:
+    """Check that a system's propagators compose, and start at the identity.
+
+    The rule a deterministic evolution obeys and an implementation can
+    break: carrying a state from ``s`` to ``t`` is carrying it from ``s`` to
+    any time ``r`` between and from there to ``t``,
+    ``Phi(t, s) == Phi(t, r) Phi(r, s)``, and carrying it over no time at all
+    leaves it where it was. Both are checked on probe states, for every three
+    of the given times in order, so that a propagator which is right over
+    one step and wrong over two fails. The propagators need not be linear.
+
+    Args:
+        system: a :class:`~pygeoinf.assimilation.DynamicalSystem`, or
+            anything with a ``state_space`` and a ``propagator(t, s)``.
+        times: the times to take triples from, increasing; at least two.
+            With two, the rule is checked with the middle time at either
+            end, which holds exactly when the propagator over no time is
+            the identity.
+        rng: the generator for the probe states.
+        measure: a measure on the state space to draw the probe states
+            from, in place of its ``random`` method; see the module
+            docstring. On a function space a prior, or the system's
+            stationary measure, is the realistic source.
+        trials: how many probe states to check each identity on.
+        rtol: the agreement required, relative to the size of the states
+            compared. An exact propagator passes at the default; one that
+            integrates numerically is checked with the ``rtol`` it can meet.
+        atol: an absolute allowance added to every comparison.
+
+    Returns:
+        The report, carrying the worst defect of the composition rule and
+        of the identity at equal times.
+
+    Raises:
+        AssertionError: naming the identity that failed.
+        ValueError: if fewer than two times are given, or they are not
+            increasing.
+    """
+    rng = resolve_rng(rng)
+    defects: dict[str, float] = {}
+    times = [float(time) for time in times]
+    if len(times) < 2 or any(b <= a for a, b in zip(times[:-1], times[1:])):
+        raise ValueError("check_propagator needs at least two increasing times.")
+    space = system.state_space
+
+    for _ in range(trials):
+        state = _draw(space, rng, measure)
+        for time in times:
+            _assert_close(
+                space,
+                system.propagator(time, time)(state),
+                state,
+                "the propagator over no time is the identity",
+                rtol=rtol,
+                atol=atol,
+                record=defects,
+            )
+        for first, start in enumerate(times):
+            for last in range(first + 1, len(times)):
+                end = times[last]
+                whole = system.propagator(end, start)(state)
+                # With only two times the middle one sits at either end.
+                between = times[first + 1 : last] or [start, end]
+                for middle in between:
+                    halfway = system.propagator(middle, start)(state)
+                    _assert_close(
+                        space,
+                        system.propagator(end, middle)(halfway),
+                        whole,
+                        "the propagators compose, Phi(t, s) == Phi(t, r) Phi(r, s)",
+                        rtol=rtol,
+                        atol=atol,
+                        record=defects,
+                    )
+    return CheckReport("check_propagator", defects)
+
+
+def check_stationary_measure(
+    problem: "AssimilationProblem",
+    stationary: ProbabilityMeasure,
+    t: float,
+    s: float,
+    /,
+    *,
+    rng: Generator | None = None,
+    measure: ProbabilityMeasure | None = None,
+    directions: int = 3,
+    rtol: float = 1e-9,
+    samples: int = 4000,
+    sample_rtol: float = 0.1,
+    atol: float = 0.0,
+) -> CheckReport:
+    """Check that a measure is left unchanged by a problem's forecast.
+
+    A stationary measure of a stochastic system is one the evolution maps to
+    itself: the forecast of it from ``s`` to ``t`` is the same measure,
+    whatever the interval. For a linear system with covariance ``B``,
+    propagator ``Phi`` and interval noise covariance ``Q`` that is
+    ``Phi B Phi* + Q == B``, the identity that fixes the interval noise once
+    the propagator and the stationary measure are known.
+
+    The two measures are compared through their expectations and their
+    covariances along probe directions. When both declare those moments the
+    comparison is of the operators themselves and is held to *rtol*: it is
+    exact algebra. When the forecast can only be sampled, as under a
+    nonlinear evolution, its sample moments are compared with the
+    stationary measure's, which are its declared ones or, failing those,
+    its own sample moments; the agreement is then statistical, the mean
+    within six standard errors and the covariance within *sample_rtol*, as
+    for :func:`check_measure`.
+
+    **The probes are not draws of the measure under test.** Such a draw has
+    nothing outside that measure's support, and a claimed measure that is
+    missing variance there, a stationary measure with its short scales cut
+    off for one, would be compared with its forecast only where the two
+    agree. The probes are of two kinds, *directions* of each:
+
+    * the space's ``random`` vectors, which weight every direction alike, so
+      that a covariance wrong in a direction of small variance is seen at
+      its full size relative to the largest. A covariance is trace class,
+      and takes even so rough a probe to a smooth image;
+    * draws of the forecast, when it can be drawn from. Its support holds
+      the claimed measure's and the interval noise's, and its draws weight
+      the directions as the state itself does.
+
+    A draw weights a direction by the root of its variance there, so the
+    second kind alone sees a defect in a direction of relative variance
+    ``w`` at ``w^(3/2)``, and misses one below about ``rtol^(2/3)``; the
+    first kind sees it at ``w``.
+
+    Args:
+        problem: an :class:`~pygeoinf.assimilation.AssimilationProblem`, or
+            anything with a ``state_space`` and a ``forecast(measure, t, s)``.
+        stationary: the measure claimed to be stationary.
+        t: the time forecast to.
+        s: the time forecast from.
+        rng: the generator, for the probes and for any draws. Seed it.
+        measure: a measure on the state space to draw every probe from, in
+            place of the two kinds above. Give one whose support holds the
+            forecast's: a draw sees nothing outside the support of the
+            measure it came from.
+        directions: how many probe directions of each kind the moments are
+            compared along.
+        rtol: the agreement required of declared moments, relative to the
+            size of what is compared.
+        samples: how many draws a sampled comparison takes.
+        sample_rtol: the agreement required of a sampled covariance, as a
+            fraction of the geometric mean of the two variances involved.
+        atol: an absolute allowance added to every comparison. Zero by
+            default, and nothing else in the check is absolute: the same
+            system in other units of the state passes or fails alike.
+
+    Returns:
+        The report: the worst relative defect of the expectation and of the
+        covariance when they are declared, and otherwise the mean's worst
+        deviation in standard errors and the covariance's as the fraction
+        *sample_rtol* bounds.
+
+    Raises:
+        AssertionError: if the forecast differs from the measure.
+        ValueError: if *stationary*, or *measure*, lives on another space.
+    """
+    rng = resolve_rng(rng)
+    defects: dict[str, float] = {}
+    space = problem.state_space
+    if stationary.domain != space:
+        raise ValueError(
+            f"The measure lives on {stationary.domain!r}, and the problem's "
+            f"state space is {space!r}."
+        )
+    forecast = problem.forecast(stationary, t, s)
+    count = min(space.dim, directions)
+    probes = [_draw(space, rng, measure) for _ in range(count)]
+    if measure is None and forecast.can_sample:
+        probes += [forecast.sample(rng=rng) for _ in range(count)]
+
+    declared = stationary.has_expectation and stationary.has_covariance
+    if declared and forecast.has_expectation and forecast.has_covariance:
+        _assert_close(
+            space,
+            forecast.expectation,
+            stationary.expectation,
+            "the expectation is unchanged by the forecast",
+            rtol=rtol,
+            atol=atol,
+            record=defects,
+        )
+        for probe in probes:
+            _assert_close(
+                space,
+                forecast.covariance(probe),
+                stationary.covariance(probe),
+                "the covariance is unchanged by the forecast",
+                rtol=rtol,
+                atol=atol,
+                record=defects,
+            )
+        return CheckReport("check_stationary_measure", defects)
+
+    lengths = np.array([space.norm(probe) for probe in probes])
+
+    def projections(drawn: ProbabilityMeasure) -> tuple[np.ndarray, float]:
+        """The draws' inner products with the probes, and their
+        root-mean-square norm."""
+        draws = drawn.samples(samples, rng=rng)
+        table = np.array(
+            [[space.inner_product(x, probe) for probe in probes] for x in draws]
+        )
+        size = np.sqrt(np.mean([space.squared_norm(x) for x in draws]))
+        return table, float(size)
+
+    def moments(table: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        centered = table - table.mean(axis=0, keepdims=True)
+        return table.mean(axis=0), centered.T @ centered / (samples - 1)
+
+    table, size = projections(forecast)
+    observed_mean, observed_covariance = moments(table)
+    if declared:
+        mean = stationary.expectation
+        expected_mean = np.array([space.inner_product(mean, u) for u in probes])
+        images = [stationary.covariance(u) for u in probes]
+        expected_covariance = np.array(
+            [[space.inner_product(image, v) for v in probes] for image in images]
+        )
+        # One sample mean is uncertain, the other exact.
+        inflation = 1.0
+    else:
+        table, other = projections(stationary)
+        expected_mean, expected_covariance = moments(table)
+        size = max(size, other)
+        # Both are sample moments, and their errors add in quadrature.
+        inflation = float(np.sqrt(2.0))
+
+    # Every allowance scales with the state: the statistical ones with the
+    # variances compared, and the rounding of an inner product with the
+    # norms of the two vectors in it, which is all that is left to allow
+    # for in a direction the measure gives no variance.
+    sizes = size * lengths
+    variances = np.clip(np.diag(expected_covariance), 0.0, None)
+    for i in range(len(probes)):
+        standard_error = float(np.sqrt(variances[i] / samples)) * inflation
+        residual = abs(observed_mean[i] - expected_mean[i])
+        if residual > atol + 6.0 * standard_error + _ROUNDING * sizes[i]:
+            _fail(
+                "the expectation is unchanged by the forecast",
+                f"a projection's mean is {observed_mean[i]:g} after the "
+                f"forecast and {expected_mean[i]:g} before, beyond six "
+                f"standard errors of {standard_error:g}",
+            )
+        _record(
+            defects,
+            "the expectation is unchanged by the forecast",
+            residual / standard_error if standard_error > 0.0 else residual,
+        )
+        for j in range(len(probes)):
+            scale = float(np.sqrt(variances[i] * variances[j]))
+            residual = abs(observed_covariance[i, j] - expected_covariance[i, j])
+            allowance = inflation * sample_rtol * scale
+            if residual > atol + allowance + _ROUNDING * sizes[i] * sizes[j]:
+                _fail(
+                    "the covariance is unchanged by the forecast",
+                    f"entry ({i}, {j}) is {observed_covariance[i, j]:g} after "
+                    f"the forecast and {expected_covariance[i, j]:g} before, "
+                    f"beyond {allowance:g}",
+                )
+            _record(
+                defects,
+                "the covariance is unchanged by the forecast",
+                residual / scale if scale > 0.0 else residual,
+            )
+    return CheckReport("check_stationary_measure", defects)

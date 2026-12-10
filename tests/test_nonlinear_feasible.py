@@ -24,14 +24,20 @@ from pygeoinf import (
     Operator,
 )
 from pygeoinf.algebra.operators import EvaluationError, LinearFunctional
-from pygeoinf.geometry.convex import Ball, HalfSpace, Polytope, Zonotope
-from pygeoinf.geometry.feasible import FeasiblePropertySet, FeasibleStructure
+from pygeoinf.geometry.convex import Ball, Ellipsoid, HalfSpace, Polytope, Zonotope
+from pygeoinf.geometry.feasible import (
+    FeasiblePropertySet,
+    FeasibleStructure,
+    SupportResult,
+)
 from pygeoinf.inference import NonlinearBackusGilbertParker
 from pygeoinf.geometry.nonlinear import (
     BranchAndPrune,
     BranchSupportResult,
     Cell,
     ComponentwiseRemainder,
+    ConvexifiedDual,
+    ConvexifiedSupportResult,
     CurvatureBound,
     LocalSearch,
     NonlinearFeasiblePropertySet,
@@ -40,11 +46,14 @@ from pygeoinf.geometry.nonlinear import (
     OptimalitySupportResult,
     RemainderBound,
     SampledRemainder,
+    _independent,
 )
+from pygeoinf.numerics import lanczos_trust_region, truncated_cg
 from pygeoinf.symmetric_space import line, plane
 from pygeoinf.testing import check_derivative, check_second_derivative
+from pygeoinf.traits import Traits
 
-from .conftest import make_dense_metric_space
+from .conftest import DenseMetricSpace, make_dense_metric_space
 
 # --------------------------------------------------------------------- #
 #                               Fixtures                                 #
@@ -2318,7 +2327,7 @@ class TestACellsReachAcrossItsSlabs:
 # --------------------------------------------------------------------- #
 
 
-def dense_exponential_problem(*, refuse_overflow=True):
+def dense_exponential_problem(*, refuse_overflow=True, twice=False):
     """``F(m) = W exp(−B m)`` on dense model and data metrics, with sets, data and a claim.
 
     Two parameters, so that a grid over the model's components, measured in
@@ -2327,7 +2336,8 @@ def dense_exponential_problem(*, refuse_overflow=True):
     row of its matrix, and the data metric is not diagonal, so a box read in
     components where the metric was meant would show. Without
     ``refuse_overflow`` the map returns what the exponential gives far from
-    the prior, infinities among it.
+    the prior, infinities among it. With ``twice`` the map carries its
+    second derivative as well.
 
     Returns the set, the certified claim, ``B`` and ``W`` as matrices.
     """
@@ -2350,7 +2360,19 @@ def dense_exponential_problem(*, refuse_overflow=True):
                 model, data_space, -mixing @ scaled, form="components"
             )
 
-    forward = Operator.from_callables(model, data_space, value, derivative=derivative)
+    def second_derivative(m, dx):
+        scaled = (np.exp(-(weights @ m)) * (weights @ dx))[:, None] * weights
+        return LinearOperator.from_matrix(
+            model, data_space, mixing @ scaled, form="components"
+        )
+
+    forward = Operator.from_callables(
+        model,
+        data_space,
+        value,
+        derivative=derivative,
+        second_derivative=second_derivative if twice else None,
+    )
     nodes = EuclideanSpace(3)
     claim = ComponentwiseRemainder(
         data_space,
@@ -3874,7 +3896,8 @@ class TestTheBracketAsFarAsItNeeds:
             assert result.converged and result.certified and not result.refuted
             assert result.searches == 1
 
-    def test_the_smooth_space_s_open_end_falls_through_to_cells(self):
+    def test_the_smooth_space_s_open_end_is_closed_by_the_convexified_dual(self):
+        """Where the certificate leaves the bracket open the dual is minimized, and here it closes it before any cell is cut."""
         reference, claim, _ = ray_feasible(3.0, 0.3)
         space, evaluation, integrate, _, _ = ray_problem()
         branch = BranchAndPrune(
@@ -3888,12 +3911,50 @@ class TestTheBracketAsFarAsItNeeds:
         certificate = OptimalityCertificate(claim).support(reference, direction, None)
         assert not certificate.converged
         result = feasible.support_result(direction)
-        assert isinstance(result, BranchSupportResult)
-        assert result.certified and not result.refuted
+        assert isinstance(result, ConvexifiedSupportResult)
+        assert result.algorithm == "convexified"
+        assert result.converged and result.certified and not result.refuted
+        assert result.iterations >= 1 and result.dual_evaluations >= 1
+        assert result.first_value == pytest.approx(certificate.value, abs=1e-9)
         assert result.inner >= certificate.inner - 1e-12
-        assert result.inner <= result.value <= certificate.value
-        assert "held at or below" in result.message
-        assert result.searches >= 1
+        assert result.inner <= result.value < certificate.value
+        # The control: the search over cells alone, at this budget, does not.
+        alone = reference.support_result(direction, via=branch)
+        assert not alone.converged and alone.value > result.value
+
+    def test_a_search_over_cells_that_runs_out_is_capped_by_the_dual(self):
+        """A quadratic map on dense metrics: the dual stays open, and its bound caps the search that follows."""
+        feasible, claim = quadratic_feasible(0, 1.0)
+        model = feasible.model_space
+        direction = np.array([1.0])
+        branch = BranchAndPrune(
+            claim,
+            directions=[model.basis_vector(i) for i in range(model.dim)],
+            max_cells=3,
+        )
+        dual = feasible.support_result(direction, via=ConvexifiedDual(claim))
+        certificate = feasible.support_result(
+            direction, via=OptimalityCertificate(claim)
+        )
+        assert not dual.converged and dual.value < certificate.value - 1e-2
+        result = self.holding(feasible, claim, branch=branch).support_result(direction)
+        assert isinstance(result, BranchSupportResult)
+        assert result.certified and not result.refuted and not result.converged
+        assert brute_support(feasible) <= result.value <= dual.value + 1e-12
+        alone = feasible.support_result(direction, via=branch)
+        assert alone.value > dual.value + 1e-2
+
+    def test_without_a_second_derivative_the_dual_is_passed_over(self):
+        feasible, claim, _, _ = dense_exponential_problem()
+        assert not feasible.forward_operator.has_second_derivative
+        assert OptimalityCertificate(claim).accepts(feasible)
+        assert not ConvexifiedDual(claim).accepts(feasible)
+        with pytest.raises(TypeError, match="second derivative"):
+            feasible.support_result(np.array([1.0]), via=ConvexifiedDual(claim))
+        held = self.holding(feasible, claim, branch=BranchAndPrune(claim, max_cells=1))
+        result = held.support_result(np.array([1.0]))
+        assert not isinstance(result, ConvexifiedSupportResult)
+        assert result.value >= dense_truth(1.0) - 1e-9
 
     def test_a_set_in_parts_falls_through_to_cells(self):
         """Values and squares: the certificate cannot see another part; the search over cells finds it."""
@@ -4015,12 +4076,18 @@ def example_ray_set(order, scale):
             raise EvaluationError("The exponential overflows at this model.")
         return np.exp(samples)
 
+    def diagonal(entries):
+        return LinearOperator.from_matrix(
+            values, values, np.diag(entries), form="components"
+        )
+
     pointwise = Operator.from_callables(
         values,
         values,
         exponential,
-        derivative=lambda samples: LinearOperator.from_matrix(
-            values, values, np.diag(np.exp(np.asarray(samples))), form="components"
+        derivative=lambda samples: diagonal(np.exp(np.asarray(samples))),
+        second_derivative=lambda samples, step: diagonal(
+            np.exp(np.asarray(samples)) * np.asarray(step)
         ),
     )
     forward = integrate @ pointwise @ evaluation
@@ -4072,3 +4139,1577 @@ class TestTheRayExampleOnThreeSpaces:
                 # the whole ball: below the prior's own, above the attained.
                 alone = 0.5 * prior_width(feasible, direction)
                 assert result.inner + 1e-2 < result.value < 0.5 * alone
+
+    @pytest.mark.slow
+    def test_the_convexified_dual_agrees_where_it_closes_and_narrows_the_open_end(
+        self,
+    ):
+        """The example's problem: the dual minimized from nothing meets the closed brackets, and the open end's bound is its minimum."""
+        for order, scale in ((3.0, 0.25), (2.0, 0.2), (2.0, 0.1)):
+            feasible, claim = example_ray_set(order, scale)
+            for sign in (1.0, -1.0):
+                direction = np.array([sign])
+                width = prior_width(feasible, direction)
+                certificate = feasible.support_result(
+                    direction, via=OptimalityCertificate(claim)
+                )
+                result = feasible.support_result(
+                    direction, via=ConvexifiedDual(claim, rtol=1e-5)
+                )
+                assert isinstance(result, ConvexifiedSupportResult)
+                assert result.certified and not result.refuted
+                assert result.inner <= result.value <= certificate.value + 1e-12
+                # The other route: no search, no certificate, the multiplier
+                # from zero and the model from the center.
+                cold = ConvexifiedDual(
+                    claim, tolerance=1e-7, max_iterations=200
+                ).minimize(feasible, direction)
+                assert cold.certified and not cold.refuted
+                assert cold.value >= result.inner - 1e-9 * width
+                if certificate.converged:
+                    assert result.iterations == 0
+                    assert abs(cold.value - certificate.value) <= 2e-5 * width
+                    continue
+                # The open end, the lower one on the smooth space: 0.0048
+                # attained, -0.0164 at one evaluation, 0.0032 at the dual's
+                # minimum, where the curvature bound is 1.21.
+                assert (order, sign) == (3.0, -1.0)
+                assert result.iterations > 1 and result.searches == 2
+                assert result.first_value == pytest.approx(0.0164, abs=1e-4)
+                assert result.value == pytest.approx(-0.0032, abs=5e-5)
+                assert result.inner == pytest.approx(-0.0048, abs=1e-4)
+                assert result.dual_curvature == pytest.approx(1.21, abs=1e-2)
+                assert not result.converged
+                assert "search over cells" in result.message
+                assert abs(cold.value - result.value) <= 2e-5 * width
+                assert result.hessian_applications > result.inner_iterations
+
+
+# --------------------------------------------------------------------- #
+#                  A quadratic over a ball, matrix-free                  #
+# --------------------------------------------------------------------- #
+
+
+def dense_ball_quadratic(galerkin, gram, rhs, radius):
+    """The minimizer of ``(p, H p) / 2 − (b, p)`` over a ball by a dense eigen-solve in the metric.
+
+    ``galerkin`` is the symmetric matrix of ``H`` against components and
+    ``rhs`` the components of ``b``. Returns the minimizer's components and
+    the ball's multiplier.
+    """
+    from scipy.linalg import eigh
+    from scipy.optimize import brentq
+
+    values, vectors = eigh(galerkin, gram)
+    weights = vectors.T @ (gram @ rhs)
+
+    def length(shift):
+        return np.linalg.norm(weights / (values + shift))
+
+    low = max(0.0, -values[0]) + 1e-13 * max(1.0, np.abs(values).max())
+    if values[0] > 0.0 and length(0.0) <= radius:
+        shift = 0.0
+    elif length(low) <= radius:
+        # No part of the right-hand side along the lowest eigenvector:
+        # the least admissible shift already gives a point of the ball,
+        # and moving along that eigenvector changes nothing in the value.
+        shift = low
+    else:
+        high = low + np.linalg.norm(weights) / radius + 1.0
+        shift = brentq(lambda mu: length(mu) - radius, low, high, xtol=1e-15)
+    return vectors @ (weights / (values + shift)), shift
+
+
+class TestAQuadraticOverABall:
+    """``lanczos_trust_region``: the trust-region subproblem on a Krylov space, in the space's metric."""
+
+    def setting(self, rng, dim, shift):
+        space = make_dense_metric_space(dim)
+        gram = space.gram_matrix()
+        root = rng.normal(size=(dim, dim))
+        galerkin = root @ root.T / dim + shift * gram
+        components = np.linalg.solve(gram, galerkin)
+        operator = LinearOperator.self_adjoint(space, lambda v: components @ v)
+        return space, gram, galerkin, operator, rng.normal(size=dim)
+
+    @pytest.mark.parametrize(
+        "dim, shift, radius",
+        [
+            (6, 0.5, 0.3),
+            (6, 0.5, 30.0),
+            (6, -1.0, 0.7),
+            (40, -0.3, 1.0),
+            (40, 0.0, 5.0),
+        ],
+    )
+    def test_it_is_the_dense_solution_in_the_metric(self, rng, dim, shift, radius):
+        """Inside the ball, on its boundary, and for an indefinite operator, against a dense eigen-solve."""
+        space, gram, galerkin, operator, rhs = self.setting(rng, dim, shift)
+        solved = lanczos_trust_region(operator, rhs, radius, rtol=1e-12)
+        exact, multiplier = dense_ball_quadratic(galerkin, gram, rhs, radius)
+        assert solved.converged
+        assert space.norm(solved.step - exact) <= 1e-9 * radius
+        assert solved.multiplier == pytest.approx(multiplier, rel=1e-8, abs=1e-10)
+        assert space.norm(solved.step) <= radius * (1.0 + 1e-12)
+        lowest = np.linalg.eigvalsh(
+            np.linalg.solve(np.linalg.cholesky(gram), galerkin)
+            @ np.linalg.inv(np.linalg.cholesky(gram)).T
+        )[0]
+        assert solved.lowest_curvature >= lowest - 1e-10
+        if shift < 0.0:
+            assert solved.lowest_curvature < 0.0
+
+    def test_the_components_as_a_euclidean_problem_are_another_answer(self, rng):
+        """The control on the metric: the same matrices with the Gram matrix left out."""
+        space, gram, galerkin, operator, rhs = self.setting(rng, 6, 0.5)
+        solved = lanczos_trust_region(operator, rhs, 0.3, rtol=1e-12)
+        wrong, _ = dense_ball_quadratic(galerkin, np.eye(6), rhs, 0.3)
+        assert space.norm(solved.step - wrong) > 1e-2 * 0.3
+
+    def test_truncated_conjugate_gradients_stop_short_of_it(self, rng):
+        """The control on the method: Steihaug's path leaves the ball before the boundary's minimizer."""
+        space, _, _, operator, rhs = self.setting(rng, 40, 0.05)
+
+        def model(step):
+            return 0.5 * space.inner_product(
+                step, operator(step)
+            ) - space.inner_product(rhs, step)
+
+        solved = lanczos_trust_region(operator, rhs, 1.0, rtol=1e-10)
+        steihaug, reason = truncated_cg(operator, rhs, rtol=1e-10, radius=1.0)
+        assert reason == "boundary"
+        assert model(solved.step) < model(steihaug) - 1e-3 * abs(model(steihaug))
+
+    def test_a_loose_tolerance_takes_fewer_steps_and_stays_in_the_ball(self, rng):
+        space, _, _, operator, rhs = self.setting(rng, 40, 2.0)
+        tight = lanczos_trust_region(operator, rhs, 0.1, rtol=1e-12)
+        loose = lanczos_trust_region(operator, rhs, 0.1, rtol=1e-3)
+        capped = lanczos_trust_region(operator, rhs, 0.1, max_iterations=2)
+        assert loose.iterations < tight.iterations
+        assert capped.iterations == 2 and not capped.converged
+        for found in (loose, capped):
+            assert space.norm(found.step) <= 0.1 * (1.0 + 1e-12)
+        assert space.norm(loose.step - tight.step) <= 1e-2 * 0.1
+
+    def test_a_zero_right_hand_side_and_a_bad_radius(self, rng):
+        space, _, _, operator, _ = self.setting(rng, 6, 0.5)
+        still = lanczos_trust_region(operator, space.zero(), 1.0)
+        assert space.norm(still.step) == 0.0 and still.converged
+        with pytest.raises(ValueError, match="radius"):
+            lanczos_trust_region(operator, space.random(rng=rng), 0.0)
+
+
+# --------------------------------------------------------------------- #
+#              The dual convexified over the constraint set              #
+# --------------------------------------------------------------------- #
+
+
+def quadratic_pieces(feasible, forms):
+    """The quadratic map's set in components: what the exact convexified dual is worked out from."""
+    model, data = feasible.model_space, feasible.data_space
+    origin = model.zero()
+    return {
+        "gram": model.gram_matrix(),
+        "metric": data.gram_matrix(),
+        "linear": np.asarray(
+            feasible.forward_operator.derivative(origin).matrix(form="components")
+        ),
+        "forms": forms,
+        "pulled": model.to_components(
+            feasible.property_operator.adjoint(np.array([1.0]))
+        ),
+        "data": data.to_components(feasible.data),
+        "radius": float(feasible.prior.radius),
+        "sigma": float(feasible.noise.radius),
+    }
+
+
+def exact_convexified_dual(pieces, multiplier):
+    """``D(λ)`` of a quadratic map over the ball about the origin, by a dense eigen-solve.
+
+    The function made concave is itself a quadratic, with the exact
+    ``κ(λ)``, so its supremum over the ball is a trust-region problem,
+    solved in components with the Gram matrices written in.
+    """
+    from scipy.linalg import eigh
+
+    gram, metric = pieces["gram"], pieces["metric"]
+    radius, sigma = pieces["radius"], pieces["sigma"]
+    weights = metric @ multiplier
+    curved = sum(weight * form for weight, form in zip(weights, pieces["forms"]))
+    kappa = max(0.0, eigh(-curved, gram, eigvals_only=True)[-1])
+    slope = gram @ pieces["pulled"] - pieces["linear"].T @ weights
+    point, _ = dense_ball_quadratic(
+        curved + kappa * gram, gram, np.linalg.solve(gram, slope), radius
+    )
+    supremum = (
+        slope @ point
+        - 0.5 * point @ curved @ point
+        + 0.5 * kappa * (radius**2 - point @ gram @ point)
+    )
+    return (
+        multiplier @ metric @ pieces["data"]
+        + sigma * np.sqrt(multiplier @ metric @ multiplier)
+        + supremum
+    )
+
+
+def least_exact_dual(pieces, starts):
+    """The least ``D(λ)`` a direct search in components finds from several starts."""
+    from scipy.optimize import minimize
+
+    best = np.inf
+    for start in starts:
+        found = start
+        for _ in range(4):
+            found = minimize(
+                lambda multiplier: exact_convexified_dual(pieces, multiplier),
+                found,
+                method="Nelder-Mead",
+                options={"xatol": 1e-10, "fatol": 1e-13, "maxiter": 4000},
+            ).x
+        best = min(best, exact_convexified_dual(pieces, found))
+    return best
+
+
+def quadratic_forms(seed, strength):
+    """The forms of the quadratic fixture, drawn as :func:`quadratic_feasible` draws them."""
+    rng = np.random.default_rng(seed)
+    model, data = make_dense_metric_space(4), make_dense_metric_space(3)
+    return quadratic_map(model, data, rng, strength=strength)[1]
+
+
+class TestTheSubgradientOfACurvatureBound:
+    """``κ`` is convex and its subgradient is a vector of the data space, in the data metric."""
+
+    def bounds(self, rng):
+        feasible, claim = quadratic_feasible(1, 1.0)
+        ball = feasible.prior
+        structured = claim.curvature_bound(ball)
+        generic = CurvatureBound.from_curvature_set(
+            ball, claim.curvature_set(ball), certified=True
+        )
+        norm = NormRemainder(feasible.data_space, 2.5).curvature_bound(ball)
+        model = feasible.model_space
+        sampled = SampledRemainder(
+            feasible.forward_operator,
+            samples=3,
+            rng=rng,
+            across=lambda: model.random(rng=rng),
+        ).curvature_bound(ball)
+        return feasible.data_space, [structured, generic, norm, sampled]
+
+    def test_it_lies_under_the_bound_everywhere(self, rng):
+        data, bounds = self.bounds(rng)
+        for bound in bounds:
+            for _ in range(5):
+                at = data.random(rng=rng)
+                slope = bound.subgradient(at)
+                for _ in range(8):
+                    other = data.random(rng=rng)
+                    tangent = bound(at) + data.inner_product(slope, other - at)
+                    assert bound(other) >= tangent - 1e-9 * (1.0 + abs(tangent))
+
+    def test_it_is_the_derivative_where_the_bound_is_smooth(self, rng):
+        """Against a difference quotient; the control reads the subgradient's components as the weights."""
+        data, bounds = self.bounds(rng)
+        defects, wrong = [], []
+        for bound in bounds:
+            for _ in range(4):
+                at, along = data.random(rng=rng), data.random(rng=rng)
+                if bound(at) == 0.0:
+                    continue
+                slope = bound.subgradient(at)
+                step = 1e-6
+                quotient = (
+                    bound(data.axpy(step, along, data.copy(at)))
+                    - bound(data.axpy(-step, along, data.copy(at)))
+                ) / (2.0 * step)
+                scale = data.norm(slope) * data.norm(along)
+                defects.append(abs(quotient - data.inner_product(slope, along)) / scale)
+                wrong.append(abs(quotient - float(slope @ along)) / scale)
+        assert len(defects) >= 8
+        assert max(defects) <= 1e-5
+        assert max(wrong) > 1e-2
+
+    def test_it_is_the_same_along_a_ray_and_zero_where_the_bound_is(self, rng):
+        data, bounds = self.bounds(rng)
+        for bound in bounds:
+            at = data.random(rng=rng)
+            assert data.norm(
+                bound.subgradient(data.scale(3.0, at)) - bound.subgradient(at)
+            ) <= 1e-9 * (1.0 + data.norm(bound.subgradient(at)))
+            assert data.norm(bound.subgradient(data.zero())) == 0.0
+        # A multiplier whose curvature is all upward is bounded by zero.
+        feasible, claim, _, _ = dense_exponential_problem()
+        bound = claim.curvature_bound(feasible.prior)
+        for _ in range(20):
+            at = feasible.data_space.random(rng=rng)
+            if bound(at) == 0.0:
+                assert feasible.data_space.norm(bound.subgradient(at)) == 0.0
+                break
+        else:
+            raise AssertionError("no multiplier with a zero bound was drawn")
+
+    def test_a_bound_without_one_refuses_by_name(self):
+        class Flat(CurvatureBound):
+            def _unit_value(self, unit):
+                return 1.0
+
+        feasible, _ = quadratic_feasible(0, 0.1)
+        bound = Flat(feasible.prior, feasible.data_space, certified=False)
+        with pytest.raises(TypeError, match="subgradient"):
+            bound.subgradient(feasible.data_space.basis_vector(0))
+
+
+class TestTheConvexifiedDual:
+    """The dual with its inner supremum made concave, minimized over the data multiplier: an outer value at every iterate."""
+
+    @pytest.mark.parametrize("seed, strength", [(0, 1.0), (1, 1.0), (2, 3.0)])
+    def test_one_concave_maximization_is_the_dense_one(self, rng, seed, strength):
+        """A quadratic map on dense metrics, at multipliers of both kinds: the matrix-free solve against a dense eigen-solve of the same problem."""
+        feasible, claim = quadratic_feasible(seed, strength)
+        pieces = quadratic_pieces(feasible, quadratic_forms(seed, strength))
+        data = feasible.data_space
+        direction = np.array([1.0])
+        width = prior_width(feasible, direction)
+        least = ConvexifiedDual(claim).minimize(feasible, direction).certificate
+        once = ConvexifiedDual(claim, max_iterations=1, tolerance=1e-9)
+        below = 0
+        for share in (0.0, 0.05, 0.1, 0.2, 0.4):
+            noise = data.random(rng=rng)
+            noise = data.scale(share * data.norm(least) / data.norm(noise), noise)
+            multiplier = data.add(least, noise)
+            result = once.minimize(feasible, direction, multiplier=multiplier)
+            exact = exact_convexified_dual(pieces, data.to_components(multiplier))
+            # The value reported is never above the constraint set's own.
+            below += exact < 0.5 * width
+            exact = min(exact, 0.5 * width)
+            assert result.iterations == 1
+            assert result.certified and not result.refuted
+            assert result.value >= exact - 1e-9 * width
+            assert result.value <= exact + 1e-7 * width
+            assert result.upward_curvature <= 1e-10
+            assert result.hessian_applications >= 1
+            assert result.derivative_applications >= result.inner_iterations
+        assert below >= 3
+
+    @pytest.mark.parametrize("seed, strength", [(0, 1.0), (1, 1.0), (2, 3.0)])
+    def test_the_minimum_is_the_one_a_direct_search_finds(self, rng, seed, strength):
+        """Two routes to the outer value on dense metrics, and brute force below both."""
+        feasible, claim = quadratic_feasible(seed, strength)
+        pieces = quadratic_pieces(feasible, quadratic_forms(seed, strength))
+        direction = np.array([1.0])
+        width = prior_width(feasible, direction)
+        data = feasible.data_space
+        result = ConvexifiedDual(claim, tolerance=1e-8, max_iterations=200).minimize(
+            feasible, direction
+        )
+        starts = [np.zeros(3), data.to_components(result.certificate)]
+        starts += [0.3 * rng.normal(size=3) for _ in range(3)]
+        least = least_exact_dual(pieces, starts)
+        brute = brute_support(feasible)
+        assert least >= brute - 1e-9
+        # Every value the method reports is the dual somewhere, so at least
+        # its minimum; and it reaches that minimum.
+        assert least - 1e-6 * width <= result.value <= least + 1e-4 * width
+        own = exact_convexified_dual(pieces, data.to_components(result.certificate))
+        assert result.value >= own - 1e-9 * width
+        assert result.dual_curvature == pytest.approx(
+            weighted_curvature(
+                feasible.model_space,
+                data,
+                quadratic_forms(seed, strength),
+                result.certificate,
+            ),
+            rel=1e-9,
+            abs=1e-12,
+        )
+        # From a local search and its certificate the same minimum.
+        warm = feasible.support_result(
+            direction, via=ConvexifiedDual(claim, rtol=1e-9, tolerance=1e-8)
+        )
+        assert warm.value >= brute - 1e-9
+        assert warm.value <= least + 1e-4 * width
+        assert warm.value <= warm.first_value
+
+    def test_a_search_from_the_dual_s_model_overtakes_a_local_maximum(self):
+        """Strong curvature: the first search stops at a local maximum, and the dual's bound is met from where its concave maximization ended."""
+        feasible, claim = quadratic_feasible(1, 3.0)
+        direction = np.array([1.0])
+        first = feasible.support_result(direction)
+        certificate = feasible.support_result(
+            direction, via=OptimalityCertificate(claim)
+        )
+        brute = brute_support(feasible)
+        assert first.inner < brute - 0.5 and not certificate.converged
+        result = feasible.support_result(direction, via=ConvexifiedDual(claim))
+        assert isinstance(result, ConvexifiedSupportResult)
+        assert result.converged and result.certified and not result.refuted
+        assert result.searches == 2
+        assert result.inner == pytest.approx(brute, abs=1e-4)
+        assert feasible.is_feasible(result.extremal_model)
+        assert (
+            brute - 1e-9
+            <= result.value
+            <= brute + 1e-3 * prior_width(feasible, direction)
+        )
+        assert result.first_value == pytest.approx(certificate.value, abs=1e-9)
+        assert result.evaluations > result.dual_evaluations > 0
+
+    @pytest.mark.parametrize(
+        "count, radius, sigma, expected",
+        [(1, 1.0, 0.2, None), (3, 0.5, 0.05, 0.336), (3, 1.0, 0.05, None)],
+    )
+    def test_the_two_parameter_problem_is_bounded_as_far_as_the_dual_goes(
+        self, count, radius, sigma, expected
+    ):
+        """Against the known support, and against the dual with its supremum taken on a grid, which no convexification can beat."""
+        feasible = two_parameter_set(count, radius, sigma)
+        _, forward, weights, data = two_parameter_problem(count)
+        claim = attenuation_remainder(forward, weights)
+        direction = np.array([1.0])
+        result = feasible.support_result(direction, via=ConvexifiedDual(claim))
+        truth = known_support(count, radius, sigma)
+        alone = radius * np.linalg.norm(COST)
+        assert result.certified and not result.refuted and not result.converged
+        assert result.inner == pytest.approx(truth, abs=1e-4)
+        assert truth - 1e-9 <= result.value <= alone * (1.0 + 1e-12)
+        assert result.value <= result.first_value
+        assert "search over cells" in result.message
+        # The dual at the multiplier found, its supremum over the disc
+        # taken on a grid without the added term: below the bound.
+        multiplier = result.certificate
+        axis = np.linspace(-radius, radius, 801)
+        grid = np.stack(np.meshgrid(axis, axis), -1).reshape(-1, 2)
+        grid = grid[np.linalg.norm(grid, axis=1) <= radius]
+        lagrangian = grid @ COST - np.exp(-(grid @ weights.T)) @ multiplier
+        exact = (
+            multiplier @ data + sigma * np.linalg.norm(multiplier) + lagrangian.max()
+        )
+        assert result.value >= exact - 1e-9
+        assert exact >= truth - 1e-4
+        if expected is not None:
+            assert result.value == pytest.approx(expected, abs=1e-3)
+        if (count, radius, sigma) == (1, 1.0, 0.2):
+            # The gap is the dual's own: with the supremum exact the least
+            # is 1.041, against a support of 0.620 and a constraint set
+            # that alone gives 1.077.
+            assert 1.041 - 1e-3 <= result.value <= 1.0771
+
+    def test_any_stop_is_a_bound(self, rng):
+        """The smallest budgets, and multipliers and models of no merit: against brute force and the known support."""
+        cases = []
+        for seed, strength in ((0, 1.0), (1, 3.0)):
+            feasible, claim = quadratic_feasible(seed, strength)
+            cases.append((feasible, claim, brute_support(feasible)))
+        one = two_parameter_set(3, 0.5, 0.05)
+        _, forward, weights, _ = two_parameter_problem(3)
+        cases.append(
+            (one, attenuation_remainder(forward, weights), known_support(3, 0.5, 0.05))
+        )
+        direction = np.array([1.0])
+        for feasible, claim, truth in cases:
+            data, model = feasible.data_space, feasible.model_space
+            found = feasible.support_result(direction)
+            for outer, inner in ((1, 1), (2, 1), (3, 2)):
+                dual = ConvexifiedDual(
+                    claim, max_iterations=outer, inner_iterations=inner
+                )
+                result = dual.certify(feasible, direction, found)
+                assert result.value >= truth - 1e-9
+                assert result.iterations <= outer
+                assert result.inner_iterations <= outer * inner
+                for _ in range(3):
+                    multiplier = data.scale(rng.uniform(0.1, 3.0), data.random(rng=rng))
+                    start = model.scale(
+                        rng.uniform(0.0, 1.5) * feasible.prior.radius,
+                        model.random(rng=rng),
+                    )
+                    start = model.scale(1.0 / model.norm(start), start)
+                    stopped = dual.minimize(
+                        feasible, direction, multiplier=multiplier, model=start
+                    )
+                    assert stopped.value >= truth - 1e-9
+                    assert stopped.iterations <= outer
+
+    def test_an_understated_curvature_is_caught_as_the_function_curves_upward(self):
+        """An estimated claim with a fifth of the curvature: a concave maximization meets the direction that contradicts it."""
+        feasible, claim = quadratic_feasible(0, 1.0)
+        forms = quadratic_forms(0, 1.0)
+        model, data = feasible.model_space, feasible.data_space
+        understated = quadratic_claim(model, data, [0.2 * form for form in forms])
+        understated = ComponentwiseRemainder(
+            data,
+            understated._rows,
+            understated._curvature,
+            then=understated._then,
+            certified=False,
+        )
+        direction = np.array([1.0])
+        result = feasible.support_result(
+            direction, via=ConvexifiedDual(understated, agreement=1)
+        )
+        assert not result.certified
+        assert result.refuted and not result.converged
+        assert result.upward_curvature > 1e-3
+        assert "curved upward" in result.message
+        # The control: on the true claim nothing curves upward.
+        sound = feasible.support_result(direction, via=ConvexifiedDual(claim))
+        assert not sound.refuted and sound.upward_curvature <= 1e-10
+
+    def test_on_an_estimated_claim_searches_must_agree_before_it_closes(self, rng):
+        """A sampled claim on the quadratic map: estimated, bounded above brute force, and not closed on one search."""
+        feasible, _ = quadratic_feasible(1, 3.0)
+        model = feasible.model_space
+        sampled = SampledRemainder(
+            feasible.forward_operator,
+            samples=4,
+            rng=rng,
+            across=lambda: model.random(rng=rng),
+        )
+        direction = np.array([1.0])
+        brute = brute_support(feasible)
+        dual = ConvexifiedDual(sampled)
+        alone = dual.certify(feasible, direction, feasible.support_result(direction))
+        assert not alone.certified and not alone.converged and not alone.refuted
+        assert alone.value >= brute - 1e-9
+        assert alone.hessian_applications > 0
+        agreed = feasible.support_result(direction, via=dual)
+        assert agreed.searches >= 3
+        assert not agreed.certified and not agreed.refuted
+        assert agreed.value >= brute - 1e-9
+        # The searches reach different maxima here, so the rule holds the
+        # bracket open even where the bound has met the best of them.
+        assert not agreed.converged
+
+    @pytest.mark.parametrize("sign", [1.0, -1.0])
+    def test_on_mixed_exponentials_on_dense_metrics_it_bounds_the_grid_s_support(
+        self, sign
+    ):
+        feasible, claim, _, _ = dense_exponential_problem(twice=True)
+        direction = np.array([sign])
+        certificate = feasible.support_result(
+            direction, via=OptimalityCertificate(claim)
+        )
+        result = feasible.support_result(direction, via=ConvexifiedDual(claim))
+        truth = dense_truth(sign)
+        assert result.certified and not result.refuted
+        assert result.inner <= truth + 1e-6
+        assert truth - 1e-9 <= result.value <= certificate.value + 1e-12
+
+    def test_several_starts_share_one_minimization_and_a_sweep_runs_it(self):
+        feasible, claim = quadratic_feasible(0, 1.0)
+        direction = np.array([1.0])
+        dual = ConvexifiedDual(claim)
+        starts = [feasible.fitting_model(), feasible.prior.center]
+        results = feasible.support_results(direction, starts, via=dual)
+        own = feasible.support_results(
+            direction, starts, via=OptimalityCertificate(claim)
+        )
+        assert len(results) == 2
+        assert all(isinstance(result, ConvexifiedSupportResult) for result in results)
+        brute = brute_support(feasible)
+        for result, before in zip(results, own):
+            assert result.inner == pytest.approx(before.inner, abs=1e-12)
+            assert brute - 1e-9 <= result.value <= before.value
+            assert result.iterations == results[0].iterations >= 1
+        sweep = feasible.support_sweep([direction, -direction], via=dual)
+        assert all(result.algorithm == "convexified" for result in sweep.results)
+        assert sweep.results[0].value >= brute - 1e-9
+
+    def test_refusals(self):
+        feasible, claim = quadratic_feasible(0, 0.1)
+        with pytest.raises(ValueError, match="budget"):
+            ConvexifiedDual(claim, max_iterations=0)
+        with pytest.raises(ValueError, match="budget"):
+            ConvexifiedDual(claim, inner_iterations=0)
+        with pytest.raises(ValueError, match="agree"):
+            ConvexifiedDual(claim, agreement=0)
+        annihilated = NonlinearFeasiblePropertySet(
+            feasible.forward_operator,
+            LinearOperator.from_matrix(
+                feasible.model_space,
+                EuclideanSpace(1),
+                np.zeros((1, 4)),
+                form="components",
+            ),
+            feasible.prior,
+            feasible.data,
+            noise=feasible.noise,
+        )
+        with pytest.raises(ValueError, match="annihilated"):
+            ConvexifiedDual(claim).minimize(annihilated, np.array([1.0]))
+
+
+# --------------------------------------------------------------------- #
+#                   An ellipsoid as the constraint set                   #
+# --------------------------------------------------------------------- #
+
+
+def ellipsoid_setting(seed, strength):
+    """A quadratic map over an ellipsoid, and the same problem on the space whose metric is the precision.
+
+    The second is the first with nothing changed but the description: the
+    same components, the same function of them, the same property, and a
+    ball of radius one in the Gram matrix that the precision has against
+    components. Returns both sets with their claims, and the precision's
+    Galerkin matrix.
+    """
+    rng = np.random.default_rng(seed)
+    model, data = make_dense_metric_space(4), make_dense_metric_space(3)
+    gram = model.gram_matrix()
+    state = rng.bit_generator.state
+    forward, forms = quadratic_map(model, data, rng, strength=strength)
+    root = rng.normal(size=(4, 4))
+    shape = root @ root.T + 0.5 * np.eye(4)
+    precision = np.linalg.solve(gram, shape)
+    covariance = np.linalg.inv(precision)
+    definite = Traits.POSITIVE_DEFINITE
+    ellipsoid = Ellipsoid(
+        model,
+        LinearOperator.self_adjoint(model, lambda v: precision @ v, traits=definite),
+        covariance=LinearOperator.self_adjoint(
+            model, lambda v: covariance @ v, traits=definite
+        ),
+    )
+    truth = model.random(rng=rng)
+    truth = 0.5 * truth / np.sqrt(truth @ shape @ truth)
+    representer = model.random(rng=rng)
+    functional = (gram @ representer)[None, :]
+    sets = []
+    for space, prior, map_, shapes in (
+        (model, ellipsoid, forward, forms),
+        (None, None, None, None),
+    ):
+        if space is None:
+            space = DenseMetricSpace(shape)
+            again = np.random.default_rng(seed)
+            again.bit_generator.state = state
+            map_, shapes = quadratic_map(space, data, again, strength=strength)
+            prior = Ball(space, radius=1.0)
+        feasible = NonlinearFeasiblePropertySet(
+            map_,
+            LinearOperator.from_matrix(
+                space, EuclideanSpace(1), functional, form="components"
+            ),
+            prior,
+            map_(truth),
+            noise=Ball(data, radius=0.1),
+        )
+        sets.append((feasible, quadratic_claim(space, data, shapes)))
+    return sets, forms, shape
+
+
+class TestAnEllipsoidAsTheConstraintSet:
+    """The certificate and the convexified dual over an ellipsoid: the ball it is in the metric of its precision."""
+
+    @pytest.mark.parametrize("seed, strength", [(0, 0.1), (0, 1.0), (1, 3.0), (3, 0.3)])
+    def test_it_is_the_same_problem_posed_on_the_precision_s_metric(
+        self, seed, strength
+    ):
+        """Two routes to every number: the ellipsoid on the model space, and a ball on the space with the precision's Gram matrix."""
+        (ellipsoid, claim), (ball, other) = ellipsoid_setting(seed, strength)[0]
+        direction = np.array([1.0])
+        brute = brute_support(ball)
+        for algorithm in (OptimalityCertificate, ConvexifiedDual):
+            first = ellipsoid.support_result(direction, via=algorithm(claim))
+            second = ball.support_result(direction, via=algorithm(other))
+            assert first.certified and not first.refuted
+            assert first.value == pytest.approx(second.value, rel=1e-6, abs=1e-8)
+            assert first.inner == pytest.approx(second.inner, rel=1e-6, abs=1e-8)
+            assert first.converged == second.converged
+            assert first.prior_multiplier == pytest.approx(
+                second.prior_multiplier, rel=1e-4
+            )
+            assert first.curvature == pytest.approx(second.curvature, rel=1e-3)
+            assert first.value >= brute - 1e-9
+            assert ellipsoid.is_feasible(first.extremal_model)
+        cold = ConvexifiedDual(claim, tolerance=1e-8).minimize(ellipsoid, direction)
+        again = ConvexifiedDual(other, tolerance=1e-8).minimize(ball, direction)
+        assert cold.value == pytest.approx(again.value, rel=1e-6, abs=1e-8)
+        assert cold.value >= brute - 1e-9
+
+    def test_the_curvature_is_the_eigenvalue_relative_to_the_precision(self, rng):
+        """Exact for a quadratic map; the control is the eigenvalue in the model space's own metric."""
+        from scipy.linalg import eigh
+
+        sets, forms, shape = ellipsoid_setting(0, 1.0)
+        feasible, claim = sets[0]
+        model, data = feasible.model_space, feasible.data_space
+        bound = claim.curvature_bound(feasible.prior)
+        assert bound.certified and bound.ball is feasible.prior
+        sampled = SampledRemainder(
+            feasible.forward_operator,
+            samples=3,
+            safety=1.5,
+            rng=rng,
+            across=lambda: model.random(rng=rng),
+        ).curvature_bound(feasible.prior)
+        differs = []
+        for _ in range(6):
+            multiplier = data.random(rng=rng)
+            weights = data.gram_matrix() @ multiplier
+            curved = -sum(weight * form for weight, form in zip(weights, forms))
+            exact = max(0.0, eigh(curved, shape, eigvals_only=True)[-1])
+            own = max(0.0, eigh(curved, model.gram_matrix(), eigvals_only=True)[-1])
+            assert bound(multiplier) == pytest.approx(exact, rel=1e-9, abs=1e-12)
+            # Lanczos over the whole space, on a constant curvature.
+            assert sampled(multiplier) == pytest.approx(
+                1.5 * exact, rel=1e-8, abs=1e-12
+            )
+            differs.append(abs(exact - own) / max(exact, own, 1e-300))
+            slope = bound.subgradient(multiplier)
+            other = data.random(rng=rng)
+            assert (
+                bound(other)
+                >= bound(multiplier)
+                + data.inner_product(slope, other - multiplier)
+                - 1e-9
+            )
+        assert max(differs) > 1e-1
+
+    def test_the_default_order_takes_an_ellipsoid(self):
+        (ellipsoid, claim), _ = ellipsoid_setting(1, 3.0)[0]
+        held = NonlinearFeasiblePropertySet(
+            ellipsoid.forward_operator,
+            ellipsoid.property_operator,
+            ellipsoid.prior,
+            ellipsoid.data,
+            noise=ellipsoid.noise,
+            remainder=claim,
+        )
+        result = held.support_result(np.array([1.0]))
+        assert isinstance(result, ConvexifiedSupportResult)
+        assert result.converged and result.certified
+
+    def test_what_cannot_be_posed_on_a_ball_is_declined_by_name(self):
+        (ellipsoid, claim), _ = ellipsoid_setting(0, 0.1)[0]
+        model = ellipsoid.model_space
+        direction = np.array([1.0])
+        # A norm bound is a constant in the model space's own metric.
+        constant = NormRemainder(ellipsoid.data_space, 1.0)
+        assert constant.curvature_bound(ellipsoid.prior) is None
+        with pytest.raises(TypeError, match="no bound on the curvature"):
+            ellipsoid.support_result(direction, via=ConvexifiedDual(constant))
+        # An ellipsoid without its covariance has no closed-form support.
+        bare = NonlinearFeasiblePropertySet(
+            ellipsoid.forward_operator,
+            ellipsoid.property_operator,
+            Ellipsoid(model, ellipsoid.prior.precision),
+            ellipsoid.data,
+            noise=ellipsoid.noise,
+        )
+        assert claim.curvature_bound(bare.prior) is None
+        assert not OptimalityCertificate(claim).accepts(bare)
+        with pytest.raises(TypeError, match="covariance"):
+            bare.support_result(direction, via=OptimalityCertificate(claim))
+
+
+# --------------------------------------------------------------------- #
+#          What one step of the default order hands to the next           #
+# --------------------------------------------------------------------- #
+
+
+def banded_problem(slope=-1.0, *, remainder=None, branch=None):
+    """A cubic of one coordinate over the unit disc: a feasible set in three bands.
+
+    ``F(m) = p(m_2)`` with ``p(t) = (t + 0.9)(t − 0.2)(t − 0.6)``, data zero
+    and a noise ball of radius 0.02, so that a model fits where its second
+    coordinate is near a root of ``p``. The property is ``m_1 + slope m_2``.
+    A local search finds the band it starts near, and the support is on
+    the band at −0.9 for a negative slope.
+
+    Returns the set, the forward operator, and the support, attained on
+    the circle and found by a scan of it.
+    """
+    model, data = EuclideanSpace(2), EuclideanSpace(1)
+
+    def cubic(t):
+        return (t + 0.9) * (t - 0.2) * (t - 0.6)
+
+    def matrix(entry):
+        return LinearOperator.from_matrix(
+            model, data, np.array([[0.0, entry]]), form="components"
+        )
+
+    forward = Operator.from_callables(
+        model,
+        data,
+        lambda m: np.array([cubic(m[1])]),
+        derivative=lambda m: matrix(3.0 * m[1] ** 2 + 0.2 * m[1] - 0.6),
+        second_derivative=lambda m, dx: matrix((6.0 * m[1] + 0.2) * dx[1]),
+    )
+    cost = np.array([1.0, slope])
+    feasible = NonlinearFeasiblePropertySet(
+        forward,
+        LinearOperator.from_matrix(
+            model, EuclideanSpace(1), cost[None, :], form="components"
+        ),
+        Ball(model, radius=1.0),
+        np.array([0.0]),
+        noise=Ball(data, radius=0.02),
+        remainder=remainder,
+        branch=branch,
+    )
+    heights = np.linspace(-1.0, 1.0, 400001)
+    fits = np.abs(cubic(heights)) <= 0.02
+    truth = float(np.max((np.sqrt(1.0 - heights**2) + slope * heights)[fits]))
+    return feasible, forward, truth
+
+
+def banded_estimate(forward, seed):
+    """A sampled claim that sees little of the curved coordinate: six samples, no widening."""
+    rng = np.random.default_rng(seed)
+    return SampledRemainder(
+        forward,
+        samples=6,
+        safety=1.0,
+        rng=np.random.default_rng(seed + 1),
+        across=lambda: np.array([rng.normal(), 0.03 * rng.normal()]),
+    )
+
+
+def banded_understatement(forward, factor):
+    """The cubic's second derivative, ``6 t + 0.2``, with its range over a slab shrunk about its middle: false, and labeled certified."""
+
+    def curvature(low, high):
+        below, above = 6.0 * low + 0.2, 6.0 * high + 0.2
+        middle, half = 0.5 * (below + above), 0.5 * (above - below)
+        return middle - factor * half, middle + factor * half
+
+    return ComponentwiseRemainder(forward.codomain, [np.array([0.0, 1.0])], curvature)
+
+
+class TestWhatTheDefaultOrderHandsOn:
+    """An outer value caps the search over cells only where it could have stood, and a contradiction is not lost."""
+
+    DIRECTION = np.array([1.0])
+    CURVED = [np.array([0.0, 1.0])]
+    START = np.array([0.1, 0.6])
+
+    def held(self, slope, claim):
+        return banded_problem(
+            slope, remainder=claim, branch=BranchAndPrune(claim, directions=self.CURVED)
+        )[0]
+
+    def test_an_outer_value_the_searches_disagree_on_does_not_stand(self):
+        """The certificate meets a value below the support and withholds it; as a cap it would close the bracket there."""
+        feasible, forward, truth = banded_problem(-0.7)
+        width = prior_width(feasible, self.DIRECTION)
+        claim = banded_estimate(forward, 0)
+        first, stands, against = ConvexifiedDual(claim)._supported(
+            feasible, self.DIRECTION, None
+        )
+        assert first.value - first.inner <= 1e-3 * width
+        assert first.value < truth - 0.1
+        assert not first.converged and not first.refuted and "agree" in first.message
+        assert not stands and against == []
+        # The control: capped by that value, the search over cells closes on it.
+        branch = BranchAndPrune(claim, directions=self.CURVED)
+        capped = branch._support(
+            feasible,
+            self.DIRECTION,
+            first.extremal_model,
+            cap=first.value,
+            incumbent=first.extremal_model,
+        )
+        assert capped.converged and capped.value < truth - 0.1
+        # The default order does not pass it on.
+        result = self.held(-0.7, banded_estimate(forward, 0)).support_result(
+            self.DIRECTION
+        )
+        assert result.algorithm == "branch" and "held at or below" not in result.message
+        assert result.converged and not result.refuted
+        assert result.inner <= truth + 1e-4 <= result.value + 1e-3 * width
+
+    def test_no_closed_bracket_below_the_support_over_ten_estimates(self):
+        """Ten sampled claims: wherever the dual alone withholds its bracket, the default order reports none that is closed, unrefuted and too low."""
+        feasible, forward, truth = banded_problem()
+        withheld = 0
+        for seed in range(10):
+            alone = feasible.support_result(
+                self.DIRECTION,
+                start=self.START,
+                via=ConvexifiedDual(banded_estimate(forward, seed)),
+            )
+            result = self.held(-1.0, banded_estimate(forward, seed)).support_result(
+                self.DIRECTION, start=self.START
+            )
+            assert result.inner <= truth + 1e-4
+            if alone.converged:
+                continue
+            withheld += 1
+            assert not (
+                result.converged and not result.refuted and result.value < truth - 1e-3
+            )
+        assert withheld >= 5
+
+    @pytest.mark.parametrize("factor", [0.7, 0.5, 0.3])
+    def test_a_contradiction_met_by_the_dual_is_carried_to_the_result(self, factor):
+        """A false claim labeled certified cannot be enlarged: the search over cells runs, and its result is refuted."""
+        feasible, forward, truth = banded_problem()
+        claim = banded_understatement(forward, factor)
+        alone = feasible.support_result(
+            self.DIRECTION, start=self.START, via=ConvexifiedDual(claim)
+        )
+        assert alone.refuted and "curved upward" in alone.message
+        result = banded_problem(remainder=claim)[0].support_result(
+            self.DIRECTION, start=self.START
+        )
+        assert result.algorithm == "branch" and result.certified
+        assert result.refuted and not result.converged
+        assert result.repairs == 0 and result.remainder is claim
+        assert "contradicted before the search over cells" in result.message
+        assert alone.inner <= result.inner <= truth + 1e-4
+
+    def test_a_sampled_claim_contradicted_on_the_way_is_repaired(self):
+        """An estimate a checked model lies beyond takes the model in before the first cell is bounded."""
+        feasible, forward, truth = banded_problem()
+        claim = banded_estimate(forward, 0)
+        first, stands, against = ConvexifiedDual(claim)._supported(
+            feasible, self.DIRECTION, self.START
+        )
+        assert first.refuted and not first.converged and not stands
+        assert len(against) == 1 and feasible.is_feasible(against[0])
+        result = self.held(-1.0, claim).support_result(self.DIRECTION, start=self.START)
+        assert result.repairs >= 1 and "enlarged" in result.message
+        assert result.remainder is not claim and claim.kept == ()
+        assert any(np.array_equal(model, against[0]) for model in result.remainder.kept)
+        assert result.converged and not result.refuted and not result.certified
+        width = prior_width(feasible, self.DIRECTION)
+        assert result.inner <= truth + 1e-4 <= result.value + 1e-3 * width
+
+    def test_a_contradiction_with_no_model_to_take_in_stands(self):
+        """Told of a contradiction and given no model, the search over cells reports it, whatever its own audit finds."""
+        feasible, forward, truth = banded_problem()
+        claim = banded_estimate(forward, 3)
+        branch = BranchAndPrune(claim, directions=self.CURVED)
+        plain = branch.support(feasible, self.DIRECTION, self.START)
+        assert plain.converged and not plain.refuted
+        told = branch._support(
+            feasible, self.DIRECTION, self.START, cap=0.5, contradicted=True
+        )
+        assert told.refuted and not told.converged and told.repairs == 0
+        # The cap went with the claim it rested on.
+        assert told.value == pytest.approx(plain.value) and told.value > 0.5
+        assert "held at or below" not in told.message
+
+    @pytest.mark.parametrize("tighten", ["auto", 0])
+    def test_a_search_over_cells_that_is_contradicted_has_not_converged(self, tighten):
+        """A fifth of the curvature's range, labeled certified: the two values meet, below a checked model or not, and the claim is false."""
+        feasible, forward, _ = banded_problem()
+
+        def curvature(low, high):
+            return 0.2 * (6.0 * low + 0.2), 0.2 * (6.0 * high + 0.2)
+
+        claim = ComponentwiseRemainder(forward.codomain, self.CURVED, curvature)
+        result = feasible.support_result(
+            self.DIRECTION, start=self.START, via=BranchAndPrune(claim, tighten=tighten)
+        )
+        assert result.refuted and not result.converged
+        assert result.message.startswith("a checked model contradicts")
+        width = prior_width(feasible, self.DIRECTION)
+        # The values had met: what withholds convergence is the contradiction.
+        assert abs(result.value - result.inner) <= 2e-3 * width
+
+
+# --------------------------------------------------------------------- #
+#              The starts an estimated claim's searches take              #
+# --------------------------------------------------------------------- #
+
+
+class TestTheStartsOfTheSearches:
+    """The agreement asked of an estimated claim rests on searches from different starts, each counted once."""
+
+    DIRECTION = np.array([1.0])
+
+    @pytest.mark.parametrize("count", [1, 3, 5, 12])
+    def test_the_starts_are_different_models_of_the_constraint_set(self, rng, count):
+        """On a dense metric: whatever is given, as many starts as asked, no two within the tolerance of the radius."""
+        feasible, claim = quadratic_feasible(0, 1.0)
+        model, prior = feasible.model_space, feasible.prior
+        pulled = feasible.property_operator.adjoint(self.DIRECTION)
+        inside = model.scale(0.3 / model.norm(pulled), model.random(rng=rng))
+        nudged = model.axpy(1e-5, model.random(rng=rng), model.copy(inside))
+        for start, given in (
+            (prior.center, None),
+            (None, None),
+            (prior.center, [prior.center, prior.center]),
+            (inside, [nudged, prior.center]),
+        ):
+            certificate = OptimalityCertificate(claim, agreement=count, starts=given)
+            origins = certificate._origins(feasible, pulled, start, count)
+            assert len(origins) == count
+            first = feasible.fitting_model() if start is None else start
+            assert origins[0] is first
+            for index, origin in enumerate(origins):
+                assert prior.contains(origin)
+                for other in origins[:index]:
+                    apart = model.norm(model.subtract(origin, other))
+                    assert apart > 1e-3 * prior.radius
+
+    def test_the_starts_made_up_are_spread_along_against_and_across(self):
+        """From the center: three quarters of the way out along the direction, against it, then across it, in the space's metric."""
+        feasible, claim = quadratic_feasible(0, 1.0)
+        model, prior = feasible.model_space, feasible.prior
+        pulled = feasible.property_operator.adjoint(self.DIRECTION)
+        unit = model.scale(1.0 / model.norm(pulled), pulled)
+        origins = OptimalityCertificate(claim, agreement=6)._origins(
+            feasible, pulled, prior.center, 6
+        )
+        steps = [model.subtract(origin, prior.center) for origin in origins[1:]]
+        assert all(
+            model.norm(step) == pytest.approx(0.75 * prior.radius) for step in steps
+        )
+        along = [
+            model.inner_product(unit, step) / (0.75 * prior.radius) for step in steps
+        ]
+        assert along[:2] == pytest.approx([1.0, -1.0])
+        assert along[2:] == pytest.approx([0.0, 0.0, 0.0], abs=1e-12)
+        assert model.norm(model.add(steps[2], steps[3])) <= 1e-12
+        # A given start that is one of them is not taken twice.
+        again = OptimalityCertificate(claim, agreement=3)._origins(
+            feasible, pulled, origins[1], 3
+        )
+        assert again[0] is origins[1]
+        assert model.norm(model.subtract(again[1], origins[2])) <= 1e-12
+        assert model.norm(model.subtract(again[2], origins[3])) <= 1e-12
+
+    def test_a_start_given_twice_is_one_search(self):
+        """Two searches from the center and one from halfway out agree on a value below the support: two starts, and no agreement of three."""
+        feasible, forward, truth = banded_problem(-0.6)
+        model, center = feasible.model_space, feasible.prior.center
+        pulled = feasible.property_operator.adjoint(self.DIRECTION)
+        halfway = model.scale(0.5 / model.norm(pulled), pulled)
+        claim = banded_estimate(forward, 0)
+        certificate = OptimalityCertificate(claim)
+        results = feasible.support_results(
+            self.DIRECTION, [center, model.copy(center), halfway], via=certificate
+        )
+        width = prior_width(feasible, self.DIRECTION)
+        assert len(results) == 3
+        for result in results:
+            # All three found the same value, and the bound meets it.
+            assert result.value - result.inner <= 1e-3 * width
+            assert result.value < truth - 0.05
+            assert result.searches == 2
+            assert not result.converged and not result.refuted
+            assert "2 of 2" in result.message
+        # The control: one more start, and the same certificate would close.
+        loose = OptimalityCertificate(claim, agreement=2)
+        closed = feasible.support_results(
+            self.DIRECTION, [center, model.copy(center), halfway], via=loose
+        )
+        assert all(result.converged for result in closed)
+
+    def test_the_searches_of_a_probe_given_the_center_are_three(self):
+        """The same claim and direction through the certificate's own starts: three different ones, which do not agree."""
+        feasible, forward, truth = banded_problem(-0.6)
+        for via in (OptimalityCertificate, ConvexifiedDual):
+            result = feasible.support_result(
+                self.DIRECTION,
+                start=feasible.prior.center,
+                via=via(banded_estimate(forward, 0)),
+            )
+            assert result.searches == 3
+            assert not result.converged
+            assert result.inner == pytest.approx(truth, abs=1e-4)
+
+    def test_a_result_given_twice_is_counted_once(self, rng):
+        """The rough ray space under a sampled claim: three copies of one search are one search."""
+        feasible, _, belief = ray_feasible(2.0, 0.2)
+        sampled = SampledRemainder(
+            feasible.forward_operator,
+            samples=8,
+            rng=rng,
+            across=lambda: belief.sample(rng=rng),
+        )
+        certificate = OptimalityCertificate(sampled)
+        found = feasible.support_result(self.DIRECTION)
+        thrice = certificate.certify(feasible, self.DIRECTION, [found, found, found])
+        assert thrice.searches == 1 and not thrice.converged
+        assert "1 of 1" in thrice.message
+        once = certificate.certify(feasible, self.DIRECTION, found)
+        assert thrice.value == once.value and thrice.inner == once.inner
+
+
+# --------------------------------------------------------------------- #
+#                Slab directions that are not independent                 #
+# --------------------------------------------------------------------- #
+
+
+class TestSlabDirectionsThatAreDependent:
+    """More functionals than dimensions: the subset a cell is cut along is one the cell accepts."""
+
+    @pytest.mark.parametrize("dense", [False, True])
+    @pytest.mark.parametrize("dim", [2, 3, 5, 8])
+    def test_the_subset_chosen_spans_and_a_cell_takes_it(self, dense, dim):
+        rng = np.random.default_rng(dim)
+        for _ in range(40):
+            if dense:
+                root = rng.normal(size=(dim, dim))
+                space = DenseMetricSpace(root @ root.T / dim + 0.6 * np.eye(dim))
+            else:
+                space = EuclideanSpace(dim)
+            count = dim + int(rng.integers(1, dim + 1))
+            vectors = [rng.normal(size=dim) for _ in range(count)]
+            # A repeat, a multiple, a combination and a zero among them.
+            vectors += [
+                vectors[0].copy(),
+                -3.0 * vectors[1],
+                vectors[0] + vectors[1],
+                np.zeros(dim),
+            ]
+            chosen = _independent(space, vectors)
+            assert len(chosen) == dim
+            assert all(any(pick is vector for vector in vectors) for pick in chosen)
+            cell = Cell(
+                space, space.zero(), directions=chosen, half_widths=np.ones(dim)
+            )
+            assert len(cell.directions) == dim
+
+    def test_vectors_dependent_to_rounding_are_left_out(self):
+        """A vector in the span of two others up to the rounding of its components is not a third direction."""
+        space = make_dense_metric_space(4)
+        rng = np.random.default_rng(2)
+        first, second = space.random(rng=rng), space.random(rng=rng)
+        third = (0.3 * first + 0.7 * second) * (1.0 + 1e-13)
+        nearly = first + 1e-7 * second
+        assert len(_independent(space, [first, second, third])) == 2
+        assert len(_independent(space, [first, nearly])) == 1
+        # Apart by more than a ten-thousandth of its norm, it counts.
+        apart = first + 1e-2 * second
+        assert len(_independent(space, [first, apart])) == 2
+        with pytest.raises(ValueError, match="independent"):
+            Cell(
+                space, space.zero(), directions=[first, nearly], half_widths=[1.0, 1.0]
+            )
+        with pytest.raises(ValueError, match="independent"):
+            Cell(
+                space,
+                space.zero(),
+                directions=[first, space.zero()],
+                half_widths=[1.0, 1.0],
+            )
+
+    def test_a_search_over_cells_on_three_functionals_of_the_plane(self):
+        """Three paths across the plane, any two of which span it: the search brackets the support found on a grid."""
+        model = EuclideanSpace(2)
+        paths = np.array([[1.0, 0.3], [0.2, 1.0], [0.7, -0.4]])
+        forward = attenuation(model, list(paths))
+        data = forward(TRUE_MODEL)
+        feasible = NonlinearFeasiblePropertySet(
+            forward,
+            LinearOperator.from_matrix(
+                model, EuclideanSpace(1), COST[None, :], form="components"
+            ),
+            Ball(model, radius=0.5),
+            data,
+            noise=Ball(forward.codomain, radius=0.05),
+        )
+        method = BranchAndPrune(attenuation_remainder(forward, list(paths)))
+        assert len(method.root(feasible).directions) == 2
+        result = feasible.support_result(np.array([1.0]), via=method)
+        truth, _ = searched_support(paths, data, 0.5, 0.05)
+        assert result.converged and result.certified and not result.refuted
+        assert result.inner <= truth + 1e-6 <= result.value + 2e-6
+
+
+# --------------------------------------------------------------------- #
+#            A quadratic over a ball, as far as a Krylov space            #
+# --------------------------------------------------------------------- #
+
+
+class TestWhatAKrylovSpaceHoldsOfABall:
+    """``lanczos_trust_region`` claims the minimizer within its Krylov space, and searches from a probe when given no right-hand side."""
+
+    @staticmethod
+    def quadratic(space, operator, rhs, step):
+        return 0.5 * space.inner_product(step, operator(step)) - space.inner_product(
+            rhs, step
+        )
+
+    def test_the_hard_case_is_solved_within_the_right_hand_sides_space(self):
+        """``diag(−1, 1)`` with a right-hand side along the second axis: the first axis is not seen."""
+        space = EuclideanSpace(2)
+        matrix = np.diag([-1.0, 1.0])
+        operator = LinearOperator.self_adjoint(space, lambda v: matrix @ v)
+        rhs = np.array([0.0, 1.0])
+        solved = lanczos_trust_region(operator, rhs, 2.0)
+        # The minimizer over the ball along the right-hand side, exactly.
+        assert solved.converged and solved.iterations == 1
+        assert solved.step == pytest.approx([0.0, 1.0])
+        assert self.quadratic(space, operator, rhs, solved.step) == pytest.approx(-0.5)
+        assert solved.multiplier == 0.0
+        # A Ritz value of the space, above the operator's lowest eigenvalue.
+        assert solved.lowest_curvature == pytest.approx(1.0)
+        # The least over the whole ball lies outside that space.
+        best = np.array([np.sqrt(3.75), 0.5])
+        assert np.linalg.norm(best) == pytest.approx(2.0)
+        assert self.quadratic(space, operator, rhs, best) == pytest.approx(-2.25)
+
+    @pytest.mark.parametrize("definite", [True, False])
+    def test_the_hard_case_on_a_dense_metric(self, rng, definite):
+        """An eigenvector of negative curvature orthogonal to the right-hand side, exactly: the minimizer over the rest of the space, in its metric."""
+        dim, radius = 6, 2.0 if definite else 0.8
+        root = rng.normal(size=(dim - 1, dim - 1))
+        gram = np.zeros((dim, dim))
+        gram[0, 0] = 1.7
+        gram[1:, 1:] = root @ root.T / dim + 0.6 * np.eye(dim - 1)
+        space = DenseMetricSpace(gram)
+        root = rng.normal(size=(dim - 1, dim - 1))
+        block = 0.5 * (root + root.T) / dim
+        if definite:
+            block = root @ root.T / dim + 2.0 * gram[1:, 1:]
+        galerkin = np.zeros((dim, dim))
+        galerkin[0, 0] = -3.0 * gram[0, 0]
+        galerkin[1:, 1:] = block
+        components = np.linalg.solve(gram, galerkin)
+        components[0, 1:], components[1:, 0] = 0.0, 0.0
+        operator = LinearOperator.self_adjoint(space, lambda v: components @ v)
+        rhs = np.concatenate([[0.0], rng.normal(size=dim - 1)])
+        solved = lanczos_trust_region(operator, rhs, radius, rtol=1e-12)
+        assert solved.converged
+        # Nothing of the first axis, whose curvature of −3 is not seen.
+        assert solved.step[0] == 0.0
+        assert solved.lowest_curvature > -3.0 + 0.5
+        inside, multiplier = dense_ball_quadratic(block, gram[1:, 1:], rhs[1:], radius)
+        assert np.linalg.norm(solved.step[1:] - inside) <= 1e-8 * radius
+        assert solved.multiplier == pytest.approx(multiplier, rel=1e-8, abs=1e-10)
+        if definite:
+            # Inside the ball, with every Ritz value positive, and a lower
+            # value a step along the first axis away.
+            assert solved.multiplier == 0.0 and solved.lowest_curvature > 0.0
+            short = radius**2 - space.squared_norm(solved.step)
+            assert short > 0.1
+            further = solved.step.copy()
+            further[0] = np.sqrt(short / gram[0, 0])
+            assert space.norm(further) == pytest.approx(radius)
+            found = self.quadratic(space, operator, rhs, solved.step)
+            lower = self.quadratic(space, operator, rhs, further)
+            assert lower == pytest.approx(found - 1.5 * short)
+
+    @pytest.mark.parametrize("dim", [2, 5, 9])
+    def test_no_right_hand_side_and_an_indefinite_operator(self, rng, dim):
+        """The least of ``(p, H p) / 2`` over the ball is half the lowest eigenvalue times the radius squared, along its eigenvector."""
+        from scipy.linalg import eigh
+
+        space = make_dense_metric_space(dim)
+        gram = space.gram_matrix()
+        root = rng.normal(size=(dim, dim))
+        galerkin = 0.5 * (root + root.T) - 0.5 * gram
+        values, vectors = eigh(galerkin, gram)
+        assert values[0] < 0.0
+        components = np.linalg.solve(gram, galerkin)
+        operator = LinearOperator.self_adjoint(space, lambda v: components @ v)
+        radius = 1.7
+        solved = lanczos_trust_region(operator, space.zero(), radius, rtol=1e-12)
+        assert solved.converged
+        assert space.norm(solved.step) == pytest.approx(radius)
+        assert solved.lowest_curvature == pytest.approx(values[0])
+        assert solved.highest_curvature == pytest.approx(values[-1])
+        assert solved.multiplier == pytest.approx(-values[0])
+        found = self.quadratic(space, operator, space.zero(), solved.step)
+        assert found == pytest.approx(0.5 * values[0] * radius**2)
+        # The same step on a second call: the probe is fixed.
+        again = lanczos_trust_region(operator, space.zero(), radius, rtol=1e-12)
+        assert space.norm(again.step - solved.step) == 0.0
+
+    def test_no_right_hand_side_and_a_definite_operator(self, rng):
+        space = make_dense_metric_space(6)
+        gram = space.gram_matrix()
+        root = rng.normal(size=(6, 6))
+        components = np.linalg.solve(gram, root @ root.T + 0.5 * gram)
+        operator = LinearOperator.self_adjoint(space, lambda v: components @ v)
+        solved = lanczos_trust_region(operator, space.zero(), 1.0)
+        assert solved.converged and space.norm(solved.step) == 0.0
+        assert solved.multiplier == 0.0 and solved.lowest_curvature > 0.0
+        # Capped short of the space, it does not claim the minimizer.
+        capped = lanczos_trust_region(operator, space.zero(), 1.0, max_iterations=2)
+        assert capped.iterations == 2 and not capped.converged
+
+
+# --------------------------------------------------------------------- #
+#              A curvature bound asked at a changed multiplier            #
+# --------------------------------------------------------------------- #
+
+
+class TestACurvatureBoundKeepsNoStaleAnswer:
+    """The bound kept from the last call is for that multiplier's value, not for the array that held it."""
+
+    def test_a_multiplier_changed_in_place_is_another_multiplier(self, rng):
+        model, data = make_dense_metric_space(4), make_dense_metric_space(3)
+        _, forms = quadratic_map(model, data, rng)
+        ball = Ball(model, radius=0.7)
+        claim = quadratic_claim(model, data, forms)
+        for build in (
+            lambda: claim.curvature_bound(ball),
+            lambda: CurvatureBound.from_curvature_set(
+                ball, claim.curvature_set(ball), certified=True
+            ),
+        ):
+            first, second = data.random(rng=rng), -2.0 * data.random(rng=rng)
+            fresh = build()
+            expected = fresh(first.copy()), fresh(second.copy())
+            slope = build().subgradient(second.copy())
+            assert expected[0] != pytest.approx(expected[1], rel=1e-3)
+            kept = build()
+            multiplier = first.copy()
+            assert kept(multiplier) == expected[0]
+            multiplier[:] = second
+            assert kept(multiplier) == expected[1]
+            assert np.array_equal(kept.subgradient(multiplier), slope)
+            multiplier[:] = first
+            assert kept(multiplier) == expected[0]
+
+
+# --------------------------------------------------------------------- #
+#                 A claimed range that is not finite                      #
+# --------------------------------------------------------------------- #
+
+
+class TestAClaimThatIsNotFinite:
+    """A range of the second derivative that overflows over the constraint set says nothing there, and stops no algorithm."""
+
+    DIRECTION = np.array([1.0])
+    START = np.array([0.3, -0.2])
+
+    def setting(self):
+        """The attenuation of one path over a disc of radius 300, where ``exp`` of the claim's own range overflows."""
+        model, forward, weights, data = two_parameter_problem(1)
+        claim = attenuation_remainder(forward, list(weights))
+        feasible = NonlinearFeasiblePropertySet(
+            forward,
+            LinearOperator.from_matrix(
+                model, EuclideanSpace(1), COST[None, :], form="components"
+            ),
+            Ball(model, radius=300.0),
+            data,
+            noise=Ball(forward.codomain, radius=0.02),
+        )
+        return feasible, claim, strip_support(weights[0], data[0], 300.0, 0.02)
+
+    def test_the_claim_is_not_finite_over_the_whole_set(self):
+        feasible, claim, _ = self.setting()
+        with np.errstate(over="ignore"):
+            bound = claim.curvature_bound(feasible.prior)
+            assert bound(np.array([-1.0])) == float("inf")
+            assert bound(np.array([1.0])) == 0.0
+            root = BranchAndPrune(claim).root(feasible)
+            assert not np.isfinite(claim.remainder_set(root).upper).any()
+        # Nothing can be told of the slab, and it is kept.
+        assert len(root.directions) == 1
+
+    @pytest.mark.parametrize("sign", [1.0, -1.0])
+    def test_the_dual_gives_no_less_than_the_certificate_would(self, sign):
+        feasible, claim, truth = self.setting()
+        direction = sign * self.DIRECTION
+        with np.errstate(over="ignore", invalid="ignore"):
+            certificate = feasible.support_result(
+                direction, start=self.START, via=OptimalityCertificate(claim)
+            )
+            dual = feasible.support_result(
+                direction, start=self.START, via=ConvexifiedDual(claim)
+            )
+        for result in (certificate, dual):
+            assert np.isfinite(result.value) and result.certified
+            assert not result.refuted and not result.converged
+            assert result.value >= result.inner
+        assert dual.value <= certificate.value + 1e-9
+        if sign > 0.0:
+            # Along this direction the multiplier is one the claim bounds
+            # nothing at, and the bound is the constraint set's own.
+            assert truth <= dual.value
+            assert dual.value == pytest.approx(300.0 * np.linalg.norm(COST))
+            assert "not finite" in dual.message
+
+    @pytest.mark.parametrize("tighten", ["auto", 0])
+    def test_the_search_over_cells_splits_until_the_claim_is_finite(self, tighten):
+        feasible, claim, truth = self.setting()
+        with np.errstate(over="ignore", invalid="ignore"):
+            result = feasible.support_result(
+                self.DIRECTION,
+                start=self.START,
+                via=BranchAndPrune(claim, max_cells=40, tighten=tighten),
+            )
+        assert result.certified and not result.refuted
+        assert result.converged and len(result.cells) > 1
+        width = prior_width(feasible, self.DIRECTION)
+        assert result.inner <= truth + 1e-6 * width <= result.value + 2e-6 * width
+        assert result.value - result.inner <= 1e-3 * width
+        # The first cell stood at the constraint set's own reach.
+        assert result.cells[0].value == pytest.approx(300.0 * np.linalg.norm(COST))
+
+    def test_several_functionals_and_a_range_that_overflows_for_one(self):
+        """Three paths: no finite bound at a multiplier that weighs the functional whose range overflows, and none is invented."""
+        model, forward, weights, _ = two_parameter_problem(3)
+        claim = attenuation_remainder(forward, list(weights))
+        with np.errstate(over="ignore", invalid="ignore"):
+            bound = claim.curvature_bound(Ball(model, radius=300.0))
+            first = np.array([-1.0, 0.0, 0.0])
+            assert bound(first) == float("inf")
+            assert bound(np.array([-1.0, -1.0, -1.0])) == float("inf")
+            assert np.array_equal(bound.subgradient(first), np.zeros(3))
+            # The second path's range is finite, and its bound with it.
+            second = bound(np.array([0.0, -1.0, 0.0]))
+            assert np.isfinite(second) and second > 1e100
+            # A sum of convex functions curves downward nowhere.
+            assert bound(np.array([0.0, 0.0, 1.0])) == 0.0
+        # The same multiplier over a ball where every range is finite.
+        modest = claim.curvature_bound(Ball(model, radius=1.0))
+        assert 0.0 < modest(first) < float("inf")
+
+    def test_three_paths_over_the_wide_disc(self):
+        """Ranges that overflow for one path and are finite and vast for another: every algorithm returns a bound that holds."""
+        model, forward, weights, data = two_parameter_problem(3)
+        claim = attenuation_remainder(forward, list(weights))
+        feasible = NonlinearFeasiblePropertySet(
+            forward,
+            LinearOperator.from_matrix(
+                model, EuclideanSpace(1), COST[None, :], form="components"
+            ),
+            Ball(model, radius=300.0),
+            data,
+            noise=Ball(forward.codomain, radius=0.05),
+        )
+        # The data hold the set well inside the unit disc.
+        truth = known_support(3, 1.0, 0.05)
+        wider = searched_support(weights, data, 4.0, 0.05)[0]
+        assert truth == pytest.approx(wider, abs=2e-6)
+        own = 300.0 * np.linalg.norm(COST)
+        for via in (
+            OptimalityCertificate(claim),
+            ConvexifiedDual(claim),
+            BranchAndPrune(claim, max_cells=12),
+            BranchAndPrune(claim, max_cells=12, tighten=0),
+        ):
+            with np.errstate(over="ignore", invalid="ignore"):
+                result = feasible.support_result(
+                    self.DIRECTION, start=TRUE_MODEL, via=via
+                )
+            assert result.certified and not result.refuted
+            assert result.inner <= truth + 1e-5 <= result.value
+            assert np.isfinite(result.value) and result.value <= own * (1.0 + 1e-12)
+
+    def test_membership_by_cells_does_not_fail_either(self):
+        feasible, claim, _ = self.setting()
+        inside = feasible.property_operator(TRUE_MODEL)
+        with np.errstate(over="ignore", invalid="ignore"):
+            result = feasible.inclusion_result(
+                inside, via=BranchAndPrune(claim, max_cells=20)
+            )
+        assert result.fitting_model is not None
+        assert feasible.is_feasible(result.fitting_model)
+
+
+# --------------------------------------------------------------------- #
+#          The model reported, against the constraint set as given        #
+# --------------------------------------------------------------------- #
+
+
+class TestTheModelReportedLiesInTheSetAsGiven:
+    """A checked model passes the membership test of the constraint set it was asked about, on its boundary too."""
+
+    DIRECTION = np.array([1.0])
+
+    @staticmethod
+    def by_hand(feasible, model):
+        return SupportResult(
+            value=float("inf"),
+            inner=float("-inf"),
+            converged=False,
+            algorithm="hand",
+            evaluations=0,
+            certificate=feasible.data_space.zero(),
+            extremal_model=model,
+        )
+
+    def wide(self, feasible):
+        """The same set with a noise ball every model of the constraint set fits."""
+        return NonlinearFeasiblePropertySet(
+            feasible.forward_operator,
+            feasible.property_operator,
+            feasible.prior,
+            feasible.data,
+            noise=Ball(feasible.data_space, radius=1e3),
+        )
+
+    @pytest.mark.parametrize("seed", [0, 1])
+    def test_boundary_models_of_an_ellipsoid(self, seed):
+        """Models on the boundary, a rounding beyond it and well beyond it: each is reported as the ellipsoid itself accepts it."""
+        (ellipsoid, claim), _ = ellipsoid_setting(seed, 0.1)[0]
+        feasible = self.wide(ellipsoid)
+        model, prior = feasible.model_space, feasible.prior
+        ball = feasible._over_a_ball().prior
+        pulled = feasible.property_operator.adjoint(self.DIRECTION)
+        certificate = OptimalityCertificate(claim)
+        rng = np.random.default_rng(seed)
+        refused, drawn = 0, 0
+        for _ in range(40):
+            step = model.random(rng=rng)
+            size = np.sqrt(prior.mahalanobis_squared(model.add(prior.center, step)))
+            for factor in (1.0, 1.0 + 1e-12, 1.3):
+                given = model.axpy(factor / size, step, model.copy(prior.center))
+                raw = ball.project(given)
+                refused += not prior.contains(raw, rtol=0.0)
+                result = certificate.certify(
+                    feasible, self.DIRECTION, self.by_hand(feasible, given)
+                )
+                reported = result.extremal_model
+                assert reported is not None
+                assert prior.contains(reported, rtol=0.0)
+                assert feasible.is_feasible(reported)
+                assert result.inner == model.inner_product(pulled, reported) or (
+                    result.inner
+                    == pytest.approx(model.inner_product(pulled, reported), rel=1e-14)
+                )
+                moved = model.norm(model.subtract(reported, raw))
+                assert moved <= 1e-9 * model.norm(model.subtract(raw, prior.center))
+                drawn += moved > 0.0
+                assert result.value >= result.inner
+        # Some of them the ellipsoid's own test had put outside, by rounding.
+        assert refused > 0 and drawn == refused
+
+    def test_a_search_s_answer_over_an_ellipsoid(self):
+        for seed, strength in ((0, 0.1), (1, 0.1), (2, 1.0)):
+            (ellipsoid, claim), _ = ellipsoid_setting(seed, strength)[0]
+            for sign in (1.0, -1.0):
+                for via in (OptimalityCertificate(claim), ConvexifiedDual(claim)):
+                    result = ellipsoid.support_result(sign * self.DIRECTION, via=via)
+                    if result.extremal_model is not None:
+                        assert ellipsoid.is_feasible(result.extremal_model)
+
+    def test_a_model_a_rounding_outside_a_ball(self, rng):
+        feasible, claim = quadratic_feasible(0, 1.0)
+        feasible = self.wide(feasible)
+        model, prior = feasible.model_space, feasible.prior
+        certificate = OptimalityCertificate(claim)
+        for _ in range(20):
+            step = model.random(rng=rng)
+            for factor in (1.0, 1.0 + 1e-12):
+                given = model.scale(factor * prior.radius / model.norm(step), step)
+                result = certificate.certify(
+                    feasible, self.DIRECTION, self.by_hand(feasible, given)
+                )
+                assert result.extremal_model is not None
+                assert feasible.is_feasible(result.extremal_model)
+
+    def test_a_model_that_does_not_fit_is_not_drawn_in(self):
+        """Drawing toward the center is for the constraint set's rounding, not for the data."""
+        (ellipsoid, claim), _ = ellipsoid_setting(0, 0.1)[0]
+        tight = NonlinearFeasiblePropertySet(
+            ellipsoid.forward_operator,
+            ellipsoid.property_operator,
+            ellipsoid.prior,
+            ellipsoid.data,
+            noise=Ball(ellipsoid.data_space, radius=1e-9),
+        )
+        model, prior = tight.model_space, tight.prior
+        step = model.random(rng=np.random.default_rng(5))
+        size = np.sqrt(prior.mahalanobis_squared(model.add(prior.center, step)))
+        given = model.axpy(1.0 / size, step, model.copy(prior.center))
+        result = OptimalityCertificate(claim).certify(
+            tight, self.DIRECTION, self.by_hand(tight, given)
+        )
+        assert result.extremal_model is None and result.inner == float("-inf")

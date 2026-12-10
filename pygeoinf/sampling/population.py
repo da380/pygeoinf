@@ -619,7 +619,8 @@ class SMC(Sampler):
 
         Raises:
             ValueError: if the target's reference is not the prior, or
-                follows the state, or a start or a record is given.
+                follows the state, or a start or a record is given; or if
+                every particle has a likelihood of zero.
         """
         if start is not None or record is not None or record_names is not None:
             raise ValueError(
@@ -650,6 +651,13 @@ class SMC(Sampler):
         temperatures = []
         effective = []
         while beta < 1.0:
+            if np.all(potentials == np.inf):
+                raise ValueError(
+                    "Every particle has a likelihood of zero, a potential of "
+                    "plus infinity: no power of the likelihood leaves any of "
+                    "them a weight, and the path has no next step. The "
+                    "population lies where the target puts nothing."
+                )
             scaled = potentials / temperature
             delta = self._next_step(log_weights, scaled, 1.0 - beta)
             updated = log_weights - _times(delta, scaled)

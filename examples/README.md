@@ -96,6 +96,15 @@ failing test rather than a surprise later.
 | 38 | `sampling_discretization_invariance` | one nonlinear problem on four grids: pCN, MALA and HMC accept at the same rate and settle on the same step on every one, while a random walk stops moving as the grid is refined |
 | 39 | `splitting_schemes` | `HMC` taken apart into its dynamics, splitting scheme and correction, the same chains by hand, and two other words for the same dynamics: all second order, with error constants and stability ranges that decide what a gradient buys |
 
+**Systems that evolve**
+
+| | | |
+|---|---|---|
+| 44 | `damped_wave_assimilation` | a damped wave on a circle, driven by noise and observed at a few points as it evolves: the whole record posed as one inverse problem, its weak-constraint posterior exact, and what taking the model as exact claims instead |
+| 45 | `kalman_filter_and_smoother` | the same record taken one observation at a time: the Kalman filter and smoother against the batch posterior they equal, what each of three ways of holding the covariance costs, and why a low-rank one keeps a background |
+| 46 | `ensemble_filters` | filters that carry an ensemble of states and one that linearizes: the two forms of the ensemble Kalman filter against the exact filter on a field carried around a circle, what a small ensemble gets wrong and what a taper of its covariance restores, and the extended and ensemble filters on the Lorenz-96 system, their error against the observations' and their spread against their error |
+| 47 | `particle_filters` | a filter that weighs its states and assumes no Gaussian: a number seen through its square, whose law has two modes that the particle filter holds, with the spread of its masses and its evidence from seed to seed, against the exact answer on a grid and the single hump of the Kalman-type filters; and the Lorenz-96 system with more and more of its variables observed, over five records, where the effective sample size of the bootstrap filter falls to about two of four hundred, the optimal proposal keeps about a tenth, and an ensemble Kalman filter with a tenth of the members is as good or better once ten or more variables are observed |
+
 ## The ones with optional dependencies
 
 Each skips without what it needs. The list is the one `tests/test_examples.py`

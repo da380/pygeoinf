@@ -1147,6 +1147,7 @@ class ProximalBundleMethod(Optimizer):
         capacity: int = 40,
         descent: float = 0.1,
         qp_solver: Any = None,
+        stall: int | None = None,
     ) -> None:
         """
         Args:
@@ -1190,15 +1191,31 @@ class ProximalBundleMethod(Optimizer):
                 gradient as well. SciPy's SLSQP is slower and less accurate
                 than the projected gradient here, which is why it is not
                 chosen by default.
+            stall: stop, without reporting convergence, once the best value
+                has fallen by no more than the tolerance, on the tolerance's
+                own scale, over this many iterations in a row. For an
+                objective whose values and subgradients are themselves the
+                results of computations with a tolerance: cuts that are off
+                by more than the gap asked for can keep the gap test from
+                ever passing, and the iterations after the value has
+                settled buy nothing. ``None``, the default, runs to the gap
+                test or the cap.
+
+        Raises:
+            ValueError: if the descent fraction is not in ``(0, 1)``, or
+                ``stall`` is below one.
         """
         if not 0.0 < descent < 1.0:
             raise ValueError(f"The descent fraction lies in (0, 1), got {descent}.")
+        if stall is not None and int(stall) < 1:
+            raise ValueError(f"A stall is one iteration or more, got {stall}.")
         super().__init__(max_iterations=max_iterations)
         self._weight = weight
         self._gap_tolerance = tolerance
         self._capacity = capacity
         self._descent = descent
         self._qp_solver = qp_solver
+        self._stall = None if stall is None else int(stall)
         # The previous subproblem's weights, and whether the bundle dropped
         # its oldest cut since they were computed, which is what decides how
         # they line up with the current cuts.
@@ -1382,6 +1399,25 @@ class ProximalBundleMethod(Optimizer):
                 # held there it would only shorten the steps further.
                 weight = weight * 2.0 if weight * 2.0 <= heaviest else starting
             history.append(best)
+            stall = self._stall
+            if (
+                stall is not None
+                and len(history) > stall
+                and history[-stall - 1] - best <= tolerance
+            ):
+                return BundleResult(
+                    minimizer=center,
+                    value=best,
+                    gradient_norm=float("nan"),
+                    iterations=iteration,
+                    evaluations=evaluations,
+                    converged=False,
+                    message=f"no progress over {stall} iterations",
+                    history=history,
+                    gap=gap,
+                    weight=stated,
+                    serious_steps=serious,
+                )
 
         return BundleResult(
             minimizer=center,

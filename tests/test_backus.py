@@ -1132,6 +1132,20 @@ class TestTheLevelSide:
         assert not feasible.is_empty()
         assert feasible.admits(target(truth))
 
+    def test_the_distance_stops_where_its_support_solves_let_it(self, pieces, rng):
+        """The support values the distance is minimized from are the
+        results of solves, and their contact points fall short of attaining
+        them, so the projection dual's gap cannot be driven to nothing. The
+        distance settles within a few dozen support solves and the run ends
+        there, well short of its cap, on either side of the boundary."""
+        model, data_space, forward, target, truth, data, radius = pieces
+        problem = LinearForwardProblem(forward, error=Ball(data_space, radius=radius))
+        feasible = BackusGilbertParker(problem, target, Ball(model, radius=3.0))(data)
+        for value in self.candidates(target, truth, rng):
+            result = feasible.inclusion_result(value, via="distance")
+            assert result.evaluations < 250
+            assert (result.level < float("inf")) == feasible.admits(value, via="search")
+
     def test_a_sublevel_set_equal_to_the_ball_gives_the_same_answer(self, pieces, rng):
         """``||v||^4 <= r^4`` is the ball; given with a gradient only, so the
         general tier is what is tested: the dual on a converted support

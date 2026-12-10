@@ -12,6 +12,7 @@ representer for a derivative, would show.
 
 import ast
 import pathlib
+import signal
 import warnings
 
 import numpy as np
@@ -20,7 +21,12 @@ from scipy.special import logsumexp
 from scipy.stats import multivariate_normal
 
 import pygeoinf as gi
-from pygeoinf.algebra.operators import EvaluationError, LinearOperator, Operator
+from pygeoinf.algebra.operators import (
+    EvaluationError,
+    Functional,
+    LinearOperator,
+    Operator,
+)
 from pygeoinf.algebra.spaces import EuclideanSpace
 from pygeoinf.geometry import Ball
 from pygeoinf.inference import (
@@ -963,6 +969,31 @@ class TestTempering:
     def test_bad_settings_are_refused(self, setting, keywords):
         with pytest.raises(ValueError):
             SMC(self.mutation(setting.target()), **keywords)
+
+    def test_a_population_of_no_likelihood_is_refused(self):
+        """Where every particle has a potential of plus infinity no step in
+        the power of the likelihood leaves any weight. The run is stopped by
+        an alarm, where the platform has one, so that a search for the step
+        that does not end fails here."""
+        space = EuclideanSpace(2)
+        prior = gi.GaussianMeasure.from_standard_deviation(space, 1.0)
+        nothing = Target(Functional.from_callables(space, lambda x: np.inf), prior)
+        smc = SMC(PCN(step=0.3), particles=8, rng=np.random.default_rng(0))
+
+        def overrun(signum, frame):
+            raise AssertionError("the sampler did not stop")
+
+        guarded = hasattr(signal, "SIGALRM")
+        if guarded:
+            before = signal.signal(signal.SIGALRM, overrun)
+            signal.setitimer(signal.ITIMER_REAL, 30.0)
+        try:
+            with pytest.raises(ValueError, match="likelihood of zero"):
+                smc(nothing)
+        finally:
+            if guarded:
+                signal.setitimer(signal.ITIMER_REAL, 0.0)
+                signal.signal(signal.SIGALRM, before)
 
 
 class TestTheMoves:

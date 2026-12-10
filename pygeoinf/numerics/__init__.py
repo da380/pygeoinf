@@ -49,7 +49,9 @@ from .optimization import (
     Optimizer,
     SteepestDescent,
     TrustRegionNewton,
+    TrustRegionSolution,
     gauss_newton_hessian,
+    lanczos_trust_region,
     truncated_cg,
 )
 from .preconditioners import (
@@ -166,6 +168,8 @@ __all__ = [
     "SteepestDescent",
     "StrongWolfeLineSearch",
     "TrustRegionNewton",
+    "TrustRegionSolution",
+    "lanczos_trust_region",
     "gauss_newton_hessian",
     "truncated_cg",
     "Estimate",

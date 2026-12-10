@@ -565,6 +565,91 @@ class TestTheBundleStopsOnlyAtAMinimum:
         assert 0.0 <= result.gap <= tolerance * scale
         assert 0.0 < result.weight and 0 < result.serious_steps < result.iterations
 
+    def test_a_run_with_no_progress_can_be_ended_early(self):
+        """The bundle too small for the kink never passes its gap test, and
+        its value stops moving long before the cap; asked to, the method
+        stops there, at the same value, and does not call it convergence."""
+        from pygeoinf.numerics.convex import ProximalBundleMethod
+
+        space, functional, minimum = self.largest_of_affine(0, 20, 100)
+        options = {"tolerance": 1e-8, "max_iterations": 300, "capacity": 5}
+        capped = ProximalBundleMethod(**options).minimize(functional, space.zero())
+        result = ProximalBundleMethod(stall=30, **options).minimize(
+            functional, space.zero()
+        )
+        assert not result.converged
+        assert result.message == "no progress over 30 iterations"
+        assert result.iterations < capped.iterations == 300
+        assert minimum < result.value == pytest.approx(capped.value, rel=1e-8)
+
+    def test_a_run_that_converges_is_not_ended_early(self):
+        """A run that reaches its gap is the same run with the exit armed;
+        a window shorter than its longest stretch of null steps ends it
+        early, short of the minimum, and says so."""
+        from pygeoinf.numerics.convex import ProximalBundleMethod
+
+        space, functional, minimum = self.absolute_residual(3, 20, 100)
+        options = {"tolerance": 1e-8, "max_iterations": 300}
+        plain = ProximalBundleMethod(**options).minimize(functional, space.zero())
+        armed = ProximalBundleMethod(stall=30, **options).minimize(
+            functional, space.zero()
+        )
+        assert armed.converged and armed.iterations == plain.iterations
+        assert armed.value == plain.value
+        hasty = ProximalBundleMethod(stall=10, **options).minimize(
+            functional, space.zero()
+        )
+        assert not hasty.converged and hasty.iterations < plain.iterations
+        assert hasty.value > minimum + 1e-4 * minimum
+
+    def test_cuts_that_are_off_end_the_run_at_the_value_they_allow(self):
+        """The distance from a point to a ball by the dual of the
+        nearest-point problem, with each contact point taken in a slightly
+        wrong direction: a point of the ball that falls short of attaining
+        the support, as the result of an inner solve does. The cuts are off
+        by more than the gap asked for, the gap test never passes, and the
+        run goes to its cap; with the exit armed it stops within a few
+        dozen iterations at a value as good."""
+        from pygeoinf.numerics.convex import ProximalBundleMethod
+
+        dim, radius, distance, wobble = 30, 1.0, 2.0, 1e-4
+        space = EuclideanSpace(dim)
+        point = np.random.default_rng(1).standard_normal(dim)
+        point *= (radius + distance) / np.linalg.norm(point)
+        objective = Functional.from_callables(
+            space,
+            lambda q: float(radius * np.linalg.norm(q) - q @ point + 0.5 * q @ q),
+        )
+
+        def off(generator):
+            def subgradient(q):
+                size = np.linalg.norm(q)
+                if size == 0.0:
+                    return -point
+                toward = q / size + wobble * generator.standard_normal(dim)
+                return radius * toward / np.linalg.norm(toward) - point + q
+
+            return subgradient
+
+        options = {"tolerance": 1e-12, "max_iterations": 500}
+        capped = ProximalBundleMethod(**options).minimize(
+            objective, space.zero(), subgradient=off(np.random.default_rng(2))
+        )
+        result = ProximalBundleMethod(stall=30, **options).minimize(
+            objective, space.zero(), subgradient=off(np.random.default_rng(2))
+        )
+        assert not capped.converged and capped.iterations == 500
+        assert not result.converged and result.iterations < 100
+        exact = -0.5 * distance**2
+        assert result.value == pytest.approx(exact, rel=1e-7)
+        assert np.linalg.norm(result.minimizer) == pytest.approx(distance, rel=1e-4)
+
+    def test_a_window_of_no_iterations_is_refused(self):
+        from pygeoinf.numerics.convex import ProximalBundleMethod
+
+        with pytest.raises(ValueError, match="stall"):
+            ProximalBundleMethod(stall=0)
+
 
 class TestTheBundleSubproblem:
     """Accelerated, and it says when it has not converged."""
