@@ -40,6 +40,8 @@ from pygeoinf.assimilation import (
 )
 from pygeoinf.geometry import Ball
 from pygeoinf.inference import ForwardProblem, LinearForwardProblem
+from pygeoinf.numerics.normal import NormalOperator
+from pygeoinf.numerics.randomized import Estimate
 from pygeoinf.symmetric_space import circle, torus
 from pygeoinf.testing import (
     check_derivative,
@@ -49,8 +51,15 @@ from pygeoinf.testing import (
 )
 
 from .conftest import make_dense_metric_space, spd_matrix
-from .test_assimilation import component_covariance, gaussian
-from .test_assimilation_kalman import REPRESENTATIONS, Record, batch
+from .test_assimilation import ManyData, component_covariance, gaussian
+from .test_assimilation_kalman import (
+    DIRECT,
+    EXACT,
+    REPRESENTATIONS,
+    Record,
+    batch,
+    spoiling,
+)
 from .test_assimilation_models import make_wave, smooth
 
 #: Agreement to rounding, relative to the size of what is compared.
@@ -213,7 +222,9 @@ class TestDampedAdvection:
         prior = advection.stationary_measure
         data = problem.simulate(prior, rng=np.random.default_rng(4)).data
         inversion, reference = batch(problem, prior, data)
-        result = KalmanFilter(problem, prior, covariance=DenseCovariance())(data)
+        result = KalmanFilter(problem, prior, covariance=DenseCovariance(), **EXACT)(
+            data
+        )
         last, analysis = reference.marginal(1), result.analyses[-1]
         assert apart(space, analysis.expectation, last.expectation) < 1e-9
         assert (
@@ -221,7 +232,7 @@ class TestDampedAdvection:
             < 1e-9
         )
         evidence = inversion.log_evidence(data).value
-        assert abs(result.log_evidence - evidence) < 1e-9 * abs(evidence)
+        assert abs(result.log_evidence.value - evidence) < 1e-9 * abs(evidence)
 
     def test_what_it_cannot_be_built_on_is_refused(self):
         with pytest.raises(TypeError, match="circle"):
@@ -468,7 +479,7 @@ def same_result(first, second, space, tolerance=ROUNDING):
     for mine, theirs in zip(
         first.log_evidence_increments, second.log_evidence_increments
     ):
-        assert abs(mine - theirs) < tolerance * max(abs(theirs), 1.0)
+        assert abs(mine.value - theirs.value) < tolerance * max(abs(theirs.value), 1.0)
 
 
 class TestTheExtendedFilterOnALinearProblem:
@@ -478,10 +489,16 @@ class TestTheExtendedFilterOnALinearProblem:
         own derivative, and the two filters make the same steps."""
         data = record.truth.data
         extended = ExtendedKalmanFilter(
-            record.problem, record.prior, covariance=REPRESENTATIONS[name](record)
+            record.problem,
+            record.prior,
+            covariance=REPRESENTATIONS[name](record),
+            **EXACT,
         )(data)
         kalman = KalmanFilter(
-            record.problem, record.prior, covariance=REPRESENTATIONS[name](record)
+            record.problem,
+            record.prior,
+            covariance=REPRESENTATIONS[name](record),
+            **EXACT,
         )(data)
         same_result(extended, kalman, record.space)
 
@@ -497,10 +514,12 @@ class TestTheExtendedFilterOnALinearProblem:
         )
         prior = model.stationary_measure
         data = problem.simulate(prior, rng=np.random.default_rng(31)).data
-        extended = ExtendedKalmanFilter(problem, prior, covariance=ExactCovariance())(
+        extended = ExtendedKalmanFilter(
+            problem, prior, covariance=ExactCovariance(), **EXACT
+        )(data)
+        kalman = KalmanFilter(problem, prior, covariance=ExactCovariance(), **EXACT)(
             data
         )
-        kalman = KalmanFilter(problem, prior, covariance=ExactCovariance())(data)
         same_result(extended, kalman, model.state_space)
 
     def test_it_is_the_kalman_filter_on_a_system_given_by_its_evolution(self, record):
@@ -542,9 +561,11 @@ class TestTheExtendedFilterOnALinearProblem:
         )
         data = problem.simulate(record.prior, rng=np.random.default_rng(8)).data
         extended = ExtendedKalmanFilter(
-            problem, record.prior, covariance=DenseCovariance()
+            problem, record.prior, covariance=DenseCovariance(), **EXACT
         )(data)
-        kalman = KalmanFilter(problem, record.prior, covariance=DenseCovariance())(data)
+        kalman = KalmanFilter(
+            problem, record.prior, covariance=DenseCovariance(), **EXACT
+        )(data)
         same_result(extended, kalman, space)
 
     def test_a_stationary_background_is_taken_where_the_evolution_is_linear(
@@ -573,11 +594,11 @@ class TestTheExtendedFilterOnALinearProblem:
             start=record.start,
         )
         held = LowRankCovariance(record.stationary, rank=3, stationary=True)
-        result = ExtendedKalmanFilter(problem, record.prior, covariance=held)(
+        result = ExtendedKalmanFilter(problem, record.prior, covariance=held, **EXACT)(
             [record.truth.data[0]]
         )
         dense = ExtendedKalmanFilter(
-            problem, record.prior, covariance=DenseCovariance()
+            problem, record.prior, covariance=DenseCovariance(), **EXACT
         )([record.truth.data[0]])
         same_result(result, dense, space, tolerance=1e-9)
 
@@ -705,9 +726,9 @@ class TestTheExtendedFilterOnANonlinearProblem:
         """Three cycles, so that the point of linearization is seen to move
         with the expectation; on a dense metric, for the state and for the
         data."""
-        result = ExtendedKalmanFilter(curved.problem, curved.prior, covariance=build())(
-            curved.data
-        )
+        result = ExtendedKalmanFilter(
+            curved.problem, curved.prior, covariance=build(), **EXACT
+        )(curved.data)
         laws, _ = curved.by_hand()
         for analysis, (mean, covariance) in zip(result.analyses, laws):
             assert difference(analysis.expectation, mean) < 1e-10
@@ -715,17 +736,19 @@ class TestTheExtendedFilterOnANonlinearProblem:
 
     def test_the_evidence_is_that_of_the_linearized_predictions(self, curved):
         result = ExtendedKalmanFilter(
-            curved.problem, curved.prior, covariance=DenseCovariance()
+            curved.problem, curved.prior, covariance=DenseCovariance(), **EXACT
         )(curved.data)
         _, evidence = curved.by_hand()
         kalman_like = result.log_evidence
-        assert abs(kalman_like - evidence) < 1e-10 * abs(evidence)
+        assert isinstance(kalman_like, Estimate)
+        assert kalman_like.standard_error == 0.0
+        assert abs(kalman_like.value - evidence) < 1e-10 * abs(evidence)
 
     def test_linearizing_anywhere_else_is_another_answer(self, curved):
         """The controls: the Jacobians taken at the prior's expectation
         throughout, and the problem's own curvature."""
         result = ExtendedKalmanFilter(
-            curved.problem, curved.prior, covariance=DenseCovariance()
+            curved.problem, curved.prior, covariance=DenseCovariance(), **EXACT
         )(curved.data)
         last = result.analyses[-1]
         for options in (
@@ -767,7 +790,7 @@ class TestTheExtendedFilterOnANonlinearProblem:
             jacobian @ curved.prior_covariance @ jacobian.T + curved.noise_covariance
         )
         wrong = ExtendedKalmanFilter(
-            problem, curved.prior, covariance=ExactCovariance()
+            problem, curved.prior, covariance=ExactCovariance(), **EXACT
         ).start()
         right = ExtendedKalmanFilter(
             AssimilationProblem(
@@ -775,6 +798,7 @@ class TestTheExtendedFilterOnANonlinearProblem:
             ),
             curved.prior,
             covariance=ExactCovariance(),
+            **EXACT,
         ).start()
         assert difference(component_covariance(right.forecast(time)), expected) < 1e-10
         assert difference(component_covariance(wrong.forecast(time)), expected) > 1e-2
@@ -817,7 +841,7 @@ class TestTheExtendedFilterOnANonlinearProblem:
         )
         data = curved.data[0]
         result = ExtendedKalmanFilter(
-            problem, curved.prior, covariance=DenseCovariance()
+            problem, curved.prior, covariance=DenseCovariance(), **EXACT
         )([data])
         mean, covariance = curved.prior_mean, curved.prior_covariance
         drift = curved.noise_mean
@@ -887,11 +911,11 @@ class TestTheExtendedFilterOnANonlinearProblem:
             state_unit**2 * curved.prior_covariance,
             state_unit * curved.prior_mean,
         )
-        scaled = ExtendedKalmanFilter(problem, prior, covariance=DenseCovariance())(
-            [data_unit * datum for datum in curved.data]
-        )
+        scaled = ExtendedKalmanFilter(
+            problem, prior, covariance=DenseCovariance(), **EXACT
+        )([data_unit * datum for datum in curved.data])
         plain = ExtendedKalmanFilter(
-            curved.problem, curved.prior, covariance=DenseCovariance()
+            curved.problem, curved.prior, covariance=DenseCovariance(), **EXACT
         )(curved.data)
         for mine, theirs in zip(scaled.analyses, plain.analyses):
             assert difference(mine.expectation, state_unit * theirs.expectation) < 1e-9
@@ -905,13 +929,12 @@ class TestTheExtendedFilterOnANonlinearProblem:
         # The density of the data changes by the Jacobian of the change of
         # units, once for each datum.
         shift = len(curved.times) * data_space.dim * np.log(data_unit)
-        assert abs(scaled.log_evidence + shift - plain.log_evidence) < 1e-9 * abs(
-            plain.log_evidence
-        )
+        moved = scaled.log_evidence.value + shift - plain.log_evidence.value
+        assert abs(moved) < 1e-9 * abs(plain.log_evidence.value)
 
     def test_it_steps_one_observation_at_a_time(self, curved):
         extended = ExtendedKalmanFilter(
-            curved.problem, curved.prior, covariance=DenseCovariance()
+            curved.problem, curved.prior, covariance=DenseCovariance(), evidence=True
         )
         whole = extended(curved.data, output_times=[0.6])
         state = extended.start()
@@ -941,6 +964,7 @@ class TestTheExtendedFilterOnANonlinearProblem:
         assert difference(between.expectation, local + curved.noise_mean) < ROUNDING
         assert "ExtendedKalmanFilter" in repr(extended)
         assert extended.solver is None and extended.prior is curved.prior
+        assert extended.evidence == {}
 
     def test_it_follows_lorenz_96_where_the_linearization_holds(self):
         """Forty variables, every other one observed at each step with unit
@@ -991,9 +1015,9 @@ def lorenz_extended(*, model_error, cycles):
     )
     prior = gi.GaussianMeasure.from_standard_deviation(space, 1.0, expectation=start)
     truth = problem.simulate(prior, rng=np.random.default_rng(1))
-    result = ExtendedKalmanFilter(problem, prior, covariance=DenseCovariance())(
-        truth.data
-    )
+    result = ExtendedKalmanFilter(
+        problem, prior, covariance=DenseCovariance(), **EXACT
+    )(truth.data)
     burn = cycles // 4
     errors, spreads = [], []
     for analysis, state in zip(result.analyses[burn:], truth.states[burn:]):
@@ -1003,25 +1027,364 @@ def lorenz_extended(*, model_error, cycles):
     return float(np.mean(errors)), float(np.mean(spreads))
 
 
+class TestTheLinearizedAnalysisIsAnInversion:
+    """The extended filter's analysis is the linear Gaussian inversion of
+    the observation linearized about the forecast's expectation: matrix-free
+    by default, solved as the observation says, with an evidence when asked."""
+
+    @pytest.mark.parametrize("build", [ExactCovariance, DenseCovariance])
+    def test_the_default_is_the_recursion_to_the_solver_s_tolerance(
+        self, curved, build
+    ):
+        """On dense Gram matrices in the state and the data, with nothing
+        assembled and no solver given."""
+        extended = ExtendedKalmanFilter(
+            curved.problem, curved.prior, covariance=build(), evidence=True
+        )
+        result = extended(curved.data[:2] if build is ExactCovariance else curved.data)
+        laws, evidence = curved.by_hand()
+        for analysis, (mean, covariance) in zip(result.analyses, laws):
+            assert difference(analysis.expectation, mean) < 1e-6
+            assert difference(component_covariance(analysis), covariance) < 1e-6
+        if build is DenseCovariance:
+            assert abs(result.log_evidence.value - evidence) < 1e-6 * abs(evidence)
+
+    def test_an_analysis_does_not_cost_the_number_of_data(self):
+        """Thirty readings of a state of twenty numbers and three hundred,
+        on dense metrics and through an error that is not diagonal: the
+        derivative of the observation and its adjoint are applied no more
+        often for ten times the data."""
+        spent = {}
+        for count in (30, 300):
+            setting = ManyData(count)
+            space, data_space, read = setting.space, setting.data_space, setting.read
+            # One tally for the derivative taken at each point.
+            tallies = []
+
+            def counted(x, setting=setting, tallies=tallies):
+                jacobian = LinearOperator.from_matrix(
+                    setting.space,
+                    setting.data_space,
+                    setting.read * (1.0 + 0.1 * x),
+                    form="components",
+                )
+                operator, counts = setting.counted(jacobian)
+                tallies.append(counts)
+                return operator
+
+            observation = Operator.from_callables(
+                space,
+                data_space,
+                lambda x, read=read: read @ (x + 0.05 * x**2),
+                derivative=counted,
+            )
+            problem = setting.problem(observation)
+            datum = problem.simulate(setting.prior, rng=np.random.default_rng(1)).data[
+                0
+            ]
+            for build in (ExactCovariance, DenseCovariance):
+                del tallies[:]
+                result = ExtendedKalmanFilter(
+                    problem, setting.prior, covariance=build()
+                )([datum])
+                component_covariance(result.analyses[0])
+                spent[count, build] = sum(
+                    counts["value"] + counts["adjoint"] for counts in tallies
+                )
+        for build in (ExactCovariance, DenseCovariance):
+            assert spent[30, build] > 0
+            assert spent[300, build] <= 1.2 * spent[30, build]
+
+    @pytest.mark.parametrize("build", [ExactCovariance, DenseCovariance])
+    @pytest.mark.parametrize("rtol", [1e-6, 1e-10])
+    def test_it_is_held_to_the_tolerance_its_solver_is_given(self, curved, build, rtol):
+        """Conjugate gradients at a stated tolerance, against the recursion
+        by hand: to that tolerance times a factor of some hundreds, which
+        the conditioning of the normal operator sets."""
+        data = curved.data[:2] if build is ExactCovariance else curved.data
+        result = ExtendedKalmanFilter(
+            curved.problem,
+            curved.prior,
+            covariance=build(),
+            solver=gi.CGSolver(rtol=rtol),
+        )(data)
+        laws, _ = curved.by_hand()
+        for analysis, (mean, covariance) in zip(result.analyses, laws):
+            assert difference(analysis.expectation, mean) < 1e3 * rtol
+            assert difference(component_covariance(analysis), covariance) < 1e3 * rtol
+
+    def test_a_stochastic_evidence_is_the_same_each_time_the_filter_is_called(
+        self, curved
+    ):
+        evidence = {"method": "stochastic", "samples": 30}
+
+        def build(**options):
+            return ExtendedKalmanFilter(
+                curved.problem,
+                curved.prior,
+                covariance=DenseCovariance(),
+                evidence={**evidence, **options},
+                **DIRECT,
+            )
+
+        extended = build(rng=np.random.default_rng(2))
+        values = [extended(curved.data).log_evidence for _ in range(3)]
+        assert values[0].standard_error > 0.0
+        assert values[0].value == values[1].value == values[2].value
+        again = build(rng=np.random.default_rng(2))(curved.data).log_evidence
+        other = build(rng=np.random.default_rng(3))(curved.data).log_evidence
+        assert again.value == values[0].value and other.value != values[0].value
+        # With no generator the seed is fresh, and still one seed.
+        fresh = build()
+        assert fresh(curved.data).log_evidence.value == (
+            fresh(curved.data).log_evidence.value
+        )
+
+    @pytest.mark.parametrize("build", [ExactCovariance, DenseCovariance])
+    def test_operators_that_work_in_place_are_given_copies(self, curved, build):
+        """An evolution and an observation that overwrite the vector they
+        are given, and whose derivatives do the same to theirs: the run is
+        the one of the operators that do not, and the prior is left as it
+        was."""
+        space, data_space = curved.space, curved.data_space
+
+        def spoiled(function, jacobian, codomain):
+            def value(x):
+                image = np.array(function(x.copy()))
+                x[...] = np.nan
+                return image
+
+            def linearize(x):
+                point = x.copy()
+                matrix = LinearOperator.from_matrix(
+                    space, codomain, jacobian(point), form="components"
+                )
+                image = np.array(function(point))
+                x[...] = np.nan
+                return gi.Linearization(point, image, spoiling(matrix))
+
+            return Operator.from_callables(space, codomain, value, linearize=linearize)
+
+        def propagator(duration):
+            return spoiled(
+                lambda x: curved.flow(x, duration),
+                lambda x: curved.flow_jacobian(x, duration),
+                space,
+            )
+
+        problem = AssimilationProblem(
+            AutonomousSystem(space, propagator=propagator),
+            [
+                (
+                    time,
+                    ForwardProblem(
+                        spoiled(curved.observe, curved.observe_jacobian, data_space),
+                        error=curved.error,
+                    ),
+                )
+                for time in curved.times
+            ],
+            process_error=curved.noise,
+            start=curved.start,
+        )
+        data = curved.data[:2] if build is ExactCovariance else curved.data
+        prior = gaussian(space, curved.prior_covariance, curved.prior_mean)
+        results = [
+            ExtendedKalmanFilter(chosen, prior, covariance=build(), **DIRECT)(data)
+            for chosen in (curved.problem, problem, problem)
+        ]
+        assert np.array_equal(prior.expectation, curved.prior_mean)
+        for mine, theirs in zip(results[1].analyses, results[0].analyses):
+            assert difference(mine.expectation, theirs.expectation) < 1e-10
+            assert (
+                difference(component_covariance(mine), component_covariance(theirs))
+                < 1e-9
+            )
+        for mine, theirs in zip(results[2].analyses, results[1].analyses):
+            assert np.array_equal(mine.expectation, theirs.expectation)
+
+    def test_each_observation_s_solver_solves_its_linearized_analysis(self, curved):
+        log, made = [], []
+
+        class Recording(gi.CGSolver):
+            def __init__(self, name):
+                super().__init__(rtol=1e-13)
+                self.name = name
+
+            def _invert(self, operator):
+                log.append((self.name, operator))
+                return super()._invert(operator)
+
+        def factory(normal):
+            made.append(normal)
+            return Recording("made")
+
+        forward = curved.problem.forward_problems[0]
+        problem = AssimilationProblem(
+            curved.system,
+            [(0.4, forward, Recording("own")), (0.9, forward), (1.1, forward, factory)],
+            process_error=curved.noise,
+            start=curved.start,
+        )
+        state = ExtendedKalmanFilter(
+            problem,
+            curved.prior,
+            covariance=DenseCovariance(),
+            solver=Recording("fallback"),
+        ).start()
+        for datum in curved.data:
+            forecast = state.forecast(state.next_time)
+            state.analyze(datum)
+            # The operator inverted is that of the observation linearized
+            # at the forecast's expectation.
+            normal = log[-1][1]
+            assert isinstance(normal, NormalOperator)
+            assert np.allclose(
+                normal.forward.matrix(form="components"),
+                curved.observe_jacobian(forecast.expectation),
+            )
+        assert [name for name, _ in log] == ["own", "fallback", "made"]
+        assert len(made) == 1 and made[0] is log[-1][1]
+        laws, _ = curved.by_hand()
+        for analysis, (mean, covariance) in zip(state.result().analyses, laws):
+            assert difference(analysis.expectation, mean) < 1e-9
+            assert difference(component_covariance(analysis), covariance) < 1e-9
+
+    def test_the_state_space_equations_give_the_same_analysis(self, curved):
+        wrapped = gi.ModelSpace(gi.CholeskySolver())
+        result = ExtendedKalmanFilter(
+            curved.problem,
+            curved.prior,
+            covariance=DenseCovariance(),
+            solver=wrapped,
+            evidence=True,
+        )(curved.data)
+        laws, evidence = curved.by_hand()
+        for analysis, (mean, covariance) in zip(result.analyses, laws):
+            assert difference(analysis.expectation, mean) < 1e-9
+            assert difference(component_covariance(analysis), covariance) < 1e-9
+        assert abs(result.log_evidence.value - evidence) < 1e-9 * abs(evidence)
+        with pytest.raises(ValueError, match="DenseCovariance.. holds a matrix"):
+            ExtendedKalmanFilter(
+                curved.problem,
+                curved.prior,
+                covariance=ExactCovariance(),
+                solver=wrapped,
+            )(curved.data)
+
+    def test_no_evidence_unless_it_is_asked_for(self, curved, monkeypatch):
+        import pygeoinf.numerics.functional_calculus as calculus
+
+        calls = []
+        original = calculus.log_determinant
+
+        def counted(operator, /, **options):
+            calls.append(options)
+            return original(operator, **options)
+
+        monkeypatch.setattr(calculus, "log_determinant", counted)
+        silent = ExtendedKalmanFilter(
+            curved.problem, curved.prior, covariance=DenseCovariance()
+        )
+        assert silent.evidence is None
+        result = silent(curved.data)
+        assert result.log_evidence is None and result.log_evidence_increments is None
+        assert silent.start().log_evidence is None
+        assert calls == []
+        # Asked for with a stochastic determinant, it is an estimate with
+        # its standard error, and the linearized model's evidence within it.
+        options = {
+            "method": "stochastic",
+            "samples": 400,
+            "rng": np.random.default_rng(5),
+        }
+        asked = ExtendedKalmanFilter(
+            curved.problem,
+            curved.prior,
+            covariance=DenseCovariance(),
+            evidence=options,
+        )(curved.data)
+        assert len(calls) == 3 and all(c["method"] == "stochastic" for c in calls)
+        _, evidence = curved.by_hand()
+        total = asked.log_evidence
+        errors = [
+            increment.standard_error for increment in asked.log_evidence_increments
+        ]
+        assert min(errors) > 0.0
+        assert total.standard_error == pytest.approx(np.sqrt(np.sum(np.square(errors))))
+        assert abs(total.value - evidence) < 4.0 * total.standard_error
+        assert total.standard_error < 0.3
+
+    @pytest.mark.parametrize("build", [ExactCovariance, DenseCovariance])
+    def test_exact_data_are_taken_where_the_solver_can_invert(self, curved, build):
+        """Two exact readings of three components: the analysis satisfies
+        the linearized readings exactly and leaves them no variance. Four
+        of them leave a singular system, which is not looked for: a solver
+        that takes a pseudo-inverse conditions on all the state there is."""
+        space = curved.space
+
+        def reading(count):
+            read = curved.read[:count]
+            data_space = EuclideanSpace(count)
+            return Operator.from_callables(
+                space,
+                data_space,
+                lambda x: read @ (x + 0.5 * x**2),
+                derivative=lambda x: LinearOperator.from_matrix(
+                    space, data_space, read * (1.0 + x), form="components"
+                ),
+            )
+
+        def run(count, solver, datum):
+            problem = AssimilationProblem(
+                curved.system,
+                [(0.4, ForwardProblem(reading(count)), solver)],
+                process_error=curved.noise,
+                start=curved.start,
+            )
+            result = ExtendedKalmanFilter(problem, curved.prior, covariance=build())(
+                [datum]
+            )
+            return result.forecasts[0], result.analyses[0]
+
+        datum = np.array([0.7, -0.2])
+        for solver, atol in ((gi.CholeskySolver(), 1e-10), (None, 1e-6)):
+            forecast, analysis = run(2, solver, datum)
+            ahead = forecast.expectation
+            jacobian = curved.read[:2] * (1.0 + ahead)
+            predicted = curved.read[:2] @ (ahead + 0.5 * ahead**2)
+            moved = jacobian @ (analysis.expectation - ahead)
+            assert np.allclose(moved, datum - predicted, atol=atol)
+            left = jacobian @ component_covariance(analysis) @ jacobian.T
+            assert np.abs(left).max() < atol
+            assert np.abs(component_covariance(analysis)).max() > 1e-3
+        with np.errstate(divide="ignore"):
+            _, pinned = run(4, gi.EigenSolver(rtol=1e-10), np.zeros(4))
+        assert np.all(np.isfinite(pinned.expectation))
+        assert np.abs(component_covariance(pinned)).max() < 1e-9
+
+
 class TestWhatTheExtendedFilterRefuses:
     def test_a_covariance_representation_is_required(self, curved):
         with pytest.raises(TypeError, match="no default") as refusal:
-            ExtendedKalmanFilter(curved.problem, curved.prior)
+            ExtendedKalmanFilter(curved.problem, curved.prior, **EXACT)
         for name in ("ExactCovariance", "DenseCovariance", "LowRankCovariance"):
             assert name in str(refusal.value)
         with pytest.raises(TypeError, match="covariance representation"):
-            ExtendedKalmanFilter(curved.problem, curved.prior, covariance="dense")
+            ExtendedKalmanFilter(
+                curved.problem, curved.prior, covariance="dense", **EXACT
+            )
 
     def test_a_stationary_background_is_refused_on_a_nonlinear_evolution(self, curved):
         held = LowRankCovariance(curved.prior, rank=2, stationary=True)
         with pytest.raises(TypeError, match="stationary") as refusal:
-            ExtendedKalmanFilter(curved.problem, curved.prior, covariance=held)
+            ExtendedKalmanFilter(curved.problem, curved.prior, covariance=held, **EXACT)
         assert "DenseCovariance" in str(refusal.value)
         # Without the claim the representation is taken.
         fixed = LowRankCovariance(curved.prior, rank=3, rng=np.random.default_rng(1))
-        result = ExtendedKalmanFilter(curved.problem, curved.prior, covariance=fixed)(
-            curved.data
-        )
+        result = ExtendedKalmanFilter(
+            curved.problem, curved.prior, covariance=fixed, **EXACT
+        )(curved.data)
         laws, _ = curved.by_hand()
         assert difference(result.analyses[-1].expectation, laws[-1][0]) < 1e-8
 
@@ -1038,12 +1401,13 @@ class TestWhatTheExtendedFilterRefuses:
                 unobserved,
                 normal,
                 covariance=LowRankCovariance(normal, rank=2, stationary=True),
+                **EXACT,
             )
         assert "Lorenz96" in str(refusal.value)
         assert "LinearAutonomousSystem" in str(refusal.value)
         # Without the claim the same problem is forecast.
         plain = ExtendedKalmanFilter(
-            unobserved, normal, covariance=LowRankCovariance(normal, rank=4)
+            unobserved, normal, covariance=LowRankCovariance(normal, rank=4), **EXACT
         )([], output_times=[0.05])
         assert plain.outputs[0].domain == lorenz.state_space
         # A linear system, as unobserved: its forecast is the Kalman filter's.
@@ -1052,10 +1416,10 @@ class TestWhatTheExtendedFilterRefuses:
             record.system, [], process_error=record.process_error, start=record.start
         )
         held = LowRankCovariance(record.stationary, rank=space.dim, stationary=True)
-        mine = ExtendedKalmanFilter(problem, record.prior, covariance=held)(
+        mine = ExtendedKalmanFilter(problem, record.prior, covariance=held, **EXACT)(
             [], output_times=[1.0]
         )
-        theirs = KalmanFilter(problem, record.prior, covariance=held)(
+        theirs = KalmanFilter(problem, record.prior, covariance=held, **EXACT)(
             [], output_times=[1.0]
         )
         assert apart(
@@ -1091,26 +1455,31 @@ class TestWhatTheExtendedFilterRefuses:
             start=record.start,
         )
         held = LowRankCovariance(record.stationary, rank=space.dim, stationary=True)
-        extended = ExtendedKalmanFilter(problem, record.prior, covariance=held)
+        extended = ExtendedKalmanFilter(problem, record.prior, covariance=held, **EXACT)
         data = [record.truth.data[0]]
         assert len(extended(data, output_times=[0.4]).outputs) == 1
         with pytest.raises(TypeError, match="stationary") as refusal:
             extended(data, output_times=[0.9])
         assert "from 0.5 to 0.9" in str(refusal.value)
 
-    def test_exact_data_that_leave_s_singular_are_refused(self, curved):
-        """Four exact readings of a state of three components: the
-        linearized ``S`` has rank three."""
+    def test_an_evidence_of_exact_data_is_refused(self, curved):
         problem = AssimilationProblem(
             curved.system,
             [(0.4, ForwardProblem(curved.observation))],
             process_error=curved.noise,
             start=curved.start,
         )
-        for build in (ExactCovariance, DenseCovariance):
-            extended = ExtendedKalmanFilter(problem, curved.prior, covariance=build())
-            with pytest.raises(ValueError, match="S is singular"):
-                extended([curved.data[0]])
+        with pytest.raises(ValueError, match="observations .0. have no error"):
+            ExtendedKalmanFilter(
+                problem, curved.prior, covariance=DenseCovariance(), evidence=True
+            )
+        with pytest.raises(TypeError, match="evidence= is None or False"):
+            ExtendedKalmanFilter(
+                curved.problem,
+                curved.prior,
+                covariance=DenseCovariance(),
+                evidence="yes",
+            )
 
     def test_an_evolution_with_no_derivative_is_refused(self, curved):
         space = curved.space
@@ -1126,7 +1495,9 @@ class TestWhatTheExtendedFilterRefuses:
             process_error=curved.noise,
         )
         with pytest.raises(TypeError, match="no derivative") as refusal:
-            ExtendedKalmanFilter(problem, curved.prior, covariance=DenseCovariance())
+            ExtendedKalmanFilter(
+                problem, curved.prior, covariance=DenseCovariance(), **EXACT
+            )
         assert "EnsembleKalmanFilter" in str(refusal.value)
 
     def test_an_observation_with_no_derivative_is_refused(self, curved):
@@ -1137,7 +1508,9 @@ class TestWhatTheExtendedFilterRefuses:
             process_error=curved.noise,
         )
         with pytest.raises(TypeError, match="Observation 0 carries no derivative"):
-            ExtendedKalmanFilter(problem, curved.prior, covariance=DenseCovariance())
+            ExtendedKalmanFilter(
+                problem, curved.prior, covariance=DenseCovariance(), **EXACT
+            )
 
     def test_a_system_known_only_through_draws_is_refused(self, curved):
         system = StochasticSystem(
@@ -1147,7 +1520,9 @@ class TestWhatTheExtendedFilterRefuses:
             system, [(0.5, ForwardProblem(curved.observation, error=curved.error))]
         )
         with pytest.raises(TypeError, match="only draws"):
-            ExtendedKalmanFilter(problem, curved.prior, covariance=DenseCovariance())
+            ExtendedKalmanFilter(
+                problem, curved.prior, covariance=DenseCovariance(), **EXACT
+            )
 
     def test_measures_that_are_not_gaussian_are_refused(self, curved):
         space, data_space = curved.space, curved.data_space

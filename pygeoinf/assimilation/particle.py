@@ -37,13 +37,20 @@ and covariance operator ``R`` on a data space of dimension ``n``,
     log p_e(r) = -1/2 (r - m, R^-1 (r - m))_D - 1/2 log det R - n/2 log(2 pi)
 
 with the inner product that of the data space and the determinant that of
-the operator. It is the convention of the Kalman filters' evidence, so the
-evidences of the filters can be compared. The data are finite in number, so
-this density exists; nothing here is a density on the state space, and none
-is asked of the system. An error that is not Gaussian is used through its
-own log density, a mixture's for one. The weights are carried as logarithms
-and normalized in them, so likelihoods that differ by hundreds of orders of
-magnitude are weighed without underflow.
+the operator. The first term is the misfit of the member, which the
+observation's forward problem gives through the precision of its error
+(:meth:`~pygeoinf.inference.problem.ForwardProblem.chi_squared_from_residual`),
+and it is all the weights need: the other two are the same for every
+member and leave the normalized weights as they are. Nothing of the error's
+covariance is assembled or factorized for them. An error that carries its
+covariance and no precision is weighed by a solve with that covariance for
+each member, made by the solver the observation carries in the problem, or
+the filter's ``solver=``, or conjugate gradients. The data are finite in
+number, so this density exists; nothing here is a density on the state
+space, and none is asked of the system. An error that is not Gaussian is
+used through its own log density, a mixture's for one. The weights are
+carried as logarithms and normalized in them, so likelihoods that differ by
+hundreds of orders of magnitude are weighed without underflow.
 
 A member whose weight has fallen to zero, to the last digit of a
 floating-point number, is out of the run until a resampling drops it: it is
@@ -64,25 +71,36 @@ The fraction is a knob: zero never resamples, and one resamples after every
 analysis. The analysis a filter reports is the weighted one, before any
 resampling, which adds sampling error and removes none.
 
-**The evidence is an estimate.** Each increment is the logarithm of the
-weighted mean likelihood of an observation's data over the forecast members,
+**The evidence is an estimate, computed when it is asked for.** Each
+increment is the logarithm of the weighted mean likelihood of an
+observation's data over the forecast members,
 
 .. code-block:: text
 
     log p(d_k | d_1, ..., d_{k-1})  ~  log sum_i w_i l_i,
 
 with the weights those the members carried into the analysis, and the log
-evidence is their sum. With the bootstrap or the optimal proposal, the
-product of the weighted mean likelihoods is an unbiased estimate of the
-evidence of the record, at any size and whatever the resampling: of the
-evidence, and not of its logarithm, which is what is reported and which is
-therefore low on average. While the variance of the logarithm is well below
-one it is low by about half that variance; where the variance is larger the
-logarithm has a long lower tail, and it is low by less than half of the
-variance. Through a tempered analysis the estimate is
-not unbiased, and is an estimate of the evidence at all only for a Gaussian
-forecast; see below. No standard error comes with it; several filters built
-from different seeds give one.
+evidence is their sum. It needs what the weights do not, the constant of the
+error's density, and with it a log-determinant: of ``R`` for the bootstrap
+proposal and of ``S`` for the optimal one. So a filter computes no evidence
+unless it is given ``evidence=``, and then takes the log-determinant from
+:func:`~pygeoinf.numerics.functional_calculus.log_determinant` with the
+options given, the routine and the options of a linear Gaussian inversion's
+evidence. An increment is an
+:class:`~pygeoinf.numerics.randomized.Estimate` whose standard error is
+that of the log-determinant alone, zero where it was exact: **the Monte
+Carlo error of the particle estimate itself is not in it.** Several filters
+built from different seeds give that.
+
+With the bootstrap or the optimal proposal, the product of the weighted
+mean likelihoods is an unbiased estimate of the evidence of the record, at
+any size and whatever the resampling: of the evidence, and not of its
+logarithm, which is what is reported and which is therefore low on average.
+While the variance of the logarithm is well below one it is low by about
+half that variance; where the variance is larger the logarithm has a long
+lower tail, and it is low by less than half of the variance. Through a
+tempered analysis the estimate is not unbiased, and is an estimate of the
+evidence at all only for a Gaussian forecast; see below.
 
 **The optimal proposal**, ``proposal="optimal"``, is for a system whose
 noise is Gaussian and added to the state, observed linearly with a Gaussian
@@ -99,16 +117,22 @@ its own next state *given the data*, by conditioning:
 
 with ``q_i`` a draw of the noise and ``e_i`` one of the error, ``m_q`` and
 ``m_e`` their expectations, and ``Phi`` the propagator, which need not be
-linear. ``S`` and ``K`` are the same for every member: one solve in the data
-space for each observation. The weight is the density of the data given the
-member at the earlier time, which does not depend on where the member was
-moved to, so the weights are as even as a proposal can make them. This is
-conditioning of a Gaussian on finite data and uses no density of the
-transition. The filter targets the same laws as the bootstrap one, and the
-evidence estimate is unbiased in the same sense. It is built where it is
-exact and refused by name elsewhere: for a stochastic system, a system with
-no noise, noise that is not added or not Gaussian, an observation that is
-not linear, or an error that is not Gaussian.
+linear. This is the library's linear Gaussian inversion of the observation
+with the law of the noise as its prior: ``S`` is its normal operator and
+``K`` its Kalman operator, the same for every member, applied and never
+assembled, and inverted by the solver the observation carries in the
+problem, or the filter's ``solver=``, or conjugate gradients. An analysis
+costs two solves with ``S`` for each member, one for where it is moved to
+and one for its weight, whatever the number of data. The weight is the
+density of the data given the member at the earlier time, which does not
+depend on where the member was moved to, so the weights are as even as a
+proposal can make them. This is conditioning of a Gaussian on finite data
+and uses no density of the transition. The filter targets the same laws as
+the bootstrap one, and the evidence estimate is unbiased in the same sense.
+It is built where it is exact and refused by name elsewhere: for a
+stochastic system, a system with no noise, noise that is not added or not
+Gaussian, an observation that is not linear, or an error that is not
+Gaussian.
 
 **A tempered analysis** (:class:`TemperedAnalysis`) takes the step from the
 forecast members to the analysis through a ladder of powers of the
@@ -181,23 +205,28 @@ from typing import Any, Literal, Sequence
 
 import numpy as np
 from numpy.random import Generator, SeedSequence, default_rng
-from scipy.linalg import cho_solve, solve_triangular
 
-from ..algebra.operators import (
-    EvaluationError,
-    Functional,
-    LinearOperator,
-    require_coordinates,
-)
-from ..algebra.spaces import HilbertSpace, resolve_rng
-from ..inference.problem import ForwardProblem
+from ..algebra.operators import EvaluationError, Functional, LinearOperator
+from ..algebra.spaces import CoordinateSpace, HilbertSpace, resolve_rng
+from ..inference.gaussian import LinearGaussianInversion
+from ..inference.problem import ForwardProblem, LinearForwardProblem
+from ..numerics.randomized import Estimate
+from ..numerics.solvers import ModelSpace, resolve_solver
 from ..parallel import parallel_map
+from ..probability.absolutely_continuous import combine_log_normalizer
 from ..probability.base import ProbabilityMeasure
 from ..probability.gaussian import GaussianMeasure
 from ..sampling.population import SMC
 from ..sampling.results import WeightedEnsemble
 from ..sampling.target import Target
-from .covariance import _SINGULAR, _combinations, _require_invertible
+from ..traits import Traits
+from .covariance import (
+    _evidence_at,
+    _evidence_options,
+    _evidence_seed,
+    _is_finite,
+    _total,
+)
 from .ensemble import (
     _ANALYSIS,
     _FORECAST,
@@ -207,8 +236,14 @@ from .ensemble import (
     _log_sum,
     _time_key,
 )
-from .kalman import Filter, FilterResult, FilterState
-from .problem import AssimilationProblem
+from .kalman import (
+    Filter,
+    FilterResult,
+    FilterState,
+    _evidence_text,
+    _observation_solver,
+)
+from .problem import AssimilationProblem, _require_solver
 from .systems import AdditiveDrivenSystem, DynamicalSystem, _forward_interval
 
 __all__ = ["ParticleFilter", "ParticleFilterResult", "TemperedAnalysis"]
@@ -228,113 +263,114 @@ _PROPOSALS = (
 _RESAMPLE = 4
 
 
-class _GaussianDensity:
-    """The density of a Gaussian on a data space, with respect to the volume
-    of the space's own inner product.
+def _density_constant(
+    covariance: LinearOperator, options: dict[str, Any], /
+) -> Estimate:
+    """``-1/2 log det C - n/2 log(2 pi)``: what the density of a Gaussian
+    with covariance operator ``C``, with respect to the volume of the
+    space's own inner product, has beside the misfit. The log-determinant
+    is the operator's, from
+    :func:`~pygeoinf.numerics.functional_calculus.log_determinant` with the
+    options given, and the standard error is its own."""
+    from ..numerics.functional_calculus import log_determinant
 
-    For a covariance operator ``C`` whose Galerkin matrix is ``A``, and a
-    vector ``r`` of components ``c``, with ``G`` the Gram matrix,
+    definite = covariance.with_traits(Traits.SELF_ADJOINT | Traits.POSITIVE_DEFINITE)
+    volume = log_determinant(definite, **options)
+    constant = covariance.domain.dim * math.log(2.0 * math.pi)
+    return combine_log_normalizer([(-0.5, volume), (-0.5, constant)])
 
-    .. code-block:: text
 
-        (r, C^-1 r) = (G c)^T A^-1 (G c),     log det C = log det A - log det G,
+def _log_values(misfits: Sequence[float], finite: Sequence[bool], /) -> np.ndarray:
+    """Minus half of each misfit: minus infinity where the misfit has
+    overflowed, and a NaN where the vector it is of was not finite."""
+    values = np.array([-0.5 * float(misfit) for misfit in misfits], dtype=float)
+    values[~np.asarray(finite, dtype=bool)] = np.nan
+    return values
 
-    the determinant being that of the operator: of its matrix on the
-    components, which is ``G^-1 A``.
-    """
 
-    def __init__(self, space: HilbertSpace, galerkin: np.ndarray, /) -> None:
-        self._space = space
-        self._root = np.linalg.cholesky(galerkin)
-        gram = space.apply_gram_to_columns(np.identity(space.dim))
-        volume = 2.0 * float(np.sum(np.log(np.diag(self._root))))
-        volume -= float(np.linalg.slogdet(gram)[1])
-        self._constant = -0.5 * (volume + space.dim * math.log(2.0 * math.pi))
+def _unit(space: HilbertSpace, vector: Any, /) -> tuple[float, Any]:
+    """A finite vector as a size and the vector over it, so that what is
+    solved with is of order one and a size whose square overflows does so
+    in one multiplication, to an infinity: the largest component where the
+    space has components, and the norm otherwise."""
+    if isinstance(space, CoordinateSpace):
+        size = float(np.max(np.abs(space.to_components(vector)), initial=0.0))
+    else:
+        size = float(space.norm(vector))
+    if size == 0.0 or not math.isfinite(size):
+        return 1.0, vector
+    return size, space.scale(1.0 / size, vector)
 
-    def solve(self, columns: np.ndarray, /) -> np.ndarray:
-        """``A^-1 G`` applied to columns of components: the weights, on the
-        vectors ``C' e_j``, of ``C' C^-1`` applied to each column."""
-        return cho_solve(
-            (self._root, True),
-            self._space.apply_gram_to_columns(columns),
-            check_finite=False,
-        )
 
-    def log_values(self, vectors: Sequence[Any], /) -> np.ndarray:
-        """The log density at each of some vectors of the data space, taken
-        from the Gaussian's expectation: minus infinity where the vector is
-        so far that its squared distance overflows, and a NaN where the
-        vector is not finite."""
-        columns = self._space.components_of(vectors)
-        lowered = self._space.apply_gram_to_columns(columns)
-        # With A = L L^T the quadratic form is the squared length of
-        # L^-1 (G c): a sum of squares, which overflows to plus infinity
-        # and to nothing else.
-        with np.errstate(over="ignore", invalid="ignore"):
-            whitened = solve_triangular(
-                self._root, lowered, lower=True, check_finite=False
+def _innovation_misfits(
+    inversion: LinearGaussianInversion,
+    residuals: Sequence[Any],
+    /,
+    *,
+    n_jobs: int | None,
+) -> list[float]:
+    """``(v, S^-1 v)`` for each of some finite data vectors ``v`` and the
+    data-space normal operator ``S`` of an inversion: one solve for each, in
+    whichever space the inversion solves its normal equations, made as one
+    block and with nothing kept between them. A vector so large that the
+    form overflows gives plus infinity."""
+    normal = inversion.normal_operator
+    space = normal.data_space
+    sizes, units = zip(*(_unit(space, residual) for residual in residuals))
+    sides = parallel_map(normal.right_hand_side, units, n_jobs=n_jobs)
+    solved = inversion.inverse_normal_operator.apply_block(sides, n_jobs=n_jobs)
+    if normal.formalism == "data_space":
+
+        def form(item: tuple[Any, Any, Any]) -> float:
+            unit, _, solution = item
+            return float(space.inner_product(unit, solution))
+
+    else:
+        precision, model_space = normal.error_precision, normal.model_space
+
+        def form(item: tuple[Any, Any, Any]) -> float:
+            unit, side, solution = item
+            return float(
+                space.inner_product(unit, precision(unit))
+                - model_space.inner_product(side, solution)
             )
-            values = self._constant - 0.5 * np.sum(whitened**2, axis=0)
-        values[~np.all(np.isfinite(columns), axis=0)] = np.nan
-        return values
 
-
-def _error_galerkin(index: int, error: GaussianMeasure, /) -> np.ndarray:
-    """The Galerkin matrix of a Gaussian error's covariance, once it is
-    known to have an inverse.
-
-    The test is the one made of an innovation covariance: on the matrix with
-    each basis vector of the data space scaled by the standard deviation the
-    error has along it, so that it is the same test in any units. It is a
-    test of the matrix, which is what gets factored, and so depends on the
-    basis: a covariance of full rank is refused too where the basis of the
-    data space is so far from orthonormal that the matrix is singular to
-    rounding.
-
-    Raises:
-        ValueError: if the covariance has an entry that is not finite, no
-            variance along a basis vector of the data space, or a smallest
-            eigenvalue, so scaled, no more than ``1e-12`` of the largest.
-    """
-    space = error.domain
-    galerkin = space.apply_gram_to_columns(error.covariance.matrix(form="components"))
-    galerkin = 0.5 * (galerkin + galerkin.T)
-    variances = np.diag(galerkin)
-    singular = not np.all(np.isfinite(galerkin)) or not np.all(variances > 0.0)
-    if not singular:
-        deviations = np.sqrt(variances)
-        eigenvalues = np.linalg.eigvalsh(galerkin / np.outer(deviations, deviations))
-        singular = float(eigenvalues[0]) <= _SINGULAR * float(eigenvalues[-1])
-    if singular:
-        raise ValueError(
-            f"The error of observation {index} has a covariance whose "
-            "matrix is singular to working precision in the basis of the "
-            "data space, or not finite. Either some combination of the data "
-            "has no error, so that the error has no density on the data "
-            "space; or the basis of the data space is too far from "
-            "orthonormal for the matrix to be factored. A particle filter "
-            "here asks for an error with a density, whichever its proposal: "
-            "the bootstrap proposal weighs its members by it, and the "
-            "optimal proposal, whose weights need only the covariance of "
-            "the data given a member, is built for the same errors. Give "
-            "the error a covariance of full rank, or the data space a basis "
-            "nearer to orthonormal."
-        )
-    return galerkin
+    forms = parallel_map(form, list(zip(units, sides, solved)), n_jobs=n_jobs)
+    return [size * (size * form) for size, form in zip(sizes, forms)]
 
 
 class _Likelihood:
     """The likelihood of one observation: the log density of its error at
-    the data less what a state predicts, fully normalized."""
+    the data less what a state predicts, up to a constant that is the same
+    for every state.
 
-    def __init__(self, index: int, forward_problem: ForwardProblem, /) -> None:
+    For a Gaussian error the values are minus half the misfit, and
+    :meth:`constant` is what the density has beside it. The misfit is the
+    one the forward problem gives where the error carries a precision, the
+    inverse of its covariance; where it carries a covariance alone it is a
+    solve with that covariance, by the solver given. For any other error
+    the values are its own log density, and the constant is zero.
+    """
+
+    def __init__(
+        self, index: int, forward_problem: ForwardProblem, /, *, solver: Any = None
+    ) -> None:
         """
+        Args:
+            index: which observation, for the messages.
+            forward_problem: the observation, with the error of its data.
+            solver: how the covariance of a Gaussian error that carries no
+                precision is solved with: a solver, a callable that is
+                handed that covariance and returns one, or ``ModelSpace``
+                around either, which is read for what it wraps. None for
+                conjugate gradients. Not read for an error with a
+                precision.
+
         Raises:
             ValueError: if the observation has no error; or its error is a
-                Gaussian with no covariance operator or a singular one.
-            TypeError: if the error is a set; if it is a measure that is not
-                Gaussian and has no log density; or if it is Gaussian and
-                the data space has no coordinates.
+                Gaussian with neither a precision nor a covariance.
+            TypeError: if the error is a set; or if it is a measure that is
+                not Gaussian and has no log density.
         """
         if not forward_problem.has_error:
             raise ValueError(
@@ -351,26 +387,36 @@ class _Likelihood:
                 "its error; a particle filter needs a measure, with a "
                 "density. A set-valued error calls for a set-valued answer."
             )
+        self._problem = forward_problem
         self._observe = forward_problem.forward_operator
         self._space = forward_problem.data_space
         self._error = error
-        self._density: _GaussianDensity | None = None
-        if isinstance(error, GaussianMeasure):
-            if error.covariance is None:
+        self._gaussian = isinstance(error, GaussianMeasure)
+        # The inverse of the covariance of a Gaussian error that carries no
+        # precision: a solve, by the observation's solver.
+        self._solved: LinearOperator | None = None
+        if self._gaussian:
+            if error.precision is None and error.covariance is None:
                 raise ValueError(
-                    f"The error of observation {index} has no covariance "
-                    "operator; its density is normalized through one."
+                    f"The error of observation {index} has neither a "
+                    "precision nor a covariance operator, and a particle "
+                    "filter weighs its members by the misfit of each, which "
+                    "is measured with one or the other."
                 )
-            require_coordinates(self._space)
-            self._density = _GaussianDensity(self._space, _error_galerkin(index, error))
+            if error.precision is None:
+                covariance = error.covariance.with_traits(
+                    Traits.SELF_ADJOINT | Traits.POSITIVE_DEFINITE
+                )
+                inner = ModelSpace.split(solver)[1]
+                self._solved = resolve_solver(inner, covariance)(covariance)
         elif not error.has_log_density:
             raise TypeError(
                 f"The error of observation {index} is a "
                 f"{type(error).__name__}, which has no log density, and a "
                 "particle filter weighs its members by the density of the "
                 "error at the data less what each predicts. Give the "
-                "observation an error that has one: a Gaussian measure with "
-                "a covariance, or a mixture of them."
+                "observation an error that has one: a Gaussian measure, or "
+                "a mixture of them."
             )
 
     @property
@@ -378,23 +424,79 @@ class _Likelihood:
         """The space of the states observed."""
         return self._observe.domain
 
-    def log_values(self, data: Any, predicted: Sequence[Any], /) -> np.ndarray:
+    def constant(self, options: dict[str, Any], /) -> Estimate:
+        """What the log density of the error has beside the values of
+        :meth:`log_values`: for a Gaussian error
+        ``-1/2 log det R - n/2 log(2 pi)``, with the log-determinant taken
+        as the options say; zero for another error, whose log density is
+        taken whole.
+
+        Raises:
+            ValueError: if a Gaussian error has no covariance operator to
+                take the determinant of.
+        """
+        if not self._gaussian:
+            return Estimate(0.0, 0.0, 0)
+        covariance = self._error.covariance
+        if covariance is None:
+            raise ValueError(
+                "The error of the observation has no covariance operator, "
+                "and the evidence needs its log-determinant. Give the error "
+                "measure its covariance as well as its precision, or leave "
+                "the evidence out."
+            )
+        return _density_constant(covariance, options)
+
+    def _misfit(self, residual: Any, /) -> float:
+        """The misfit of the data less a prediction of them: the forward
+        problem's own, through the error's precision, or a solve with the
+        error's covariance where it carries no precision. The solve is made
+        on the residual less the error's expectation, scaled to order one,
+        so that a member far from the data overflows to an infinity in one
+        multiplication and not inside the solver."""
+        if self._solved is None:
+            return float(self._problem.chi_squared_from_residual(residual))
+        space = self._space
+        size, unit = _unit(space, space.subtract(residual, self._error.expectation))
+        return size * (size * float(space.inner_product(unit, self._solved(unit))))
+
+    def log_values(
+        self, data: Any, predicted: Sequence[Any], /, *, n_jobs: int | None = None
+    ) -> np.ndarray:
         """The log likelihood of the data given each of some predictions of
-        them.
+        them, up to :meth:`constant`.
+
+        Args:
+            data: the data of the observation.
+            predicted: what each of some states predicts of them.
+            n_jobs: workers for the misfits, one for each prediction, each
+                an application of the error's precision or a solve with its
+                covariance.
 
         Raises:
             ValueError: if a value is a NaN or plus infinity.
         """
         space, error = self._space, self._error
         residuals = [space.subtract(data, value) for value in predicted]
-        if self._density is not None:
-            mean = error.expectation
-            values = self._density.log_values(
-                [space.subtract(residual, mean) for residual in residuals]
+        if self._gaussian:
+            finite = [_is_finite(space, residual) for residual in residuals]
+
+            def misfit(item: tuple[Any, bool]) -> float:
+                residual, good = item
+                with np.errstate(over="ignore", invalid="ignore"):
+                    return self._misfit(residual) if good else 0.0
+
+            values = _log_values(
+                parallel_map(misfit, list(zip(residuals, finite)), n_jobs=n_jobs),
+                finite,
             )
         else:
             values = np.array(
-                [float(error.log_density(r, unsafe=True)) for r in residuals]
+                parallel_map(
+                    lambda residual: float(error.log_density(residual, unsafe=True)),
+                    residuals,
+                    n_jobs=n_jobs,
+                )
             )
         bad = int(np.sum(np.isnan(values) | (values == np.inf)))
         if bad:
@@ -416,7 +518,8 @@ class _Likelihood:
         held: np.ndarray | None = None,
         n_jobs: int | None,
     ) -> np.ndarray:
-        """The log likelihood of the data given each member.
+        """The log likelihood of the data given each member, up to
+        :meth:`constant`.
 
         Args:
             data: the data of the observation.
@@ -433,18 +536,20 @@ class _Likelihood:
         """
         if held is None or bool(np.all(held)):
             predicted = parallel_map(self._observe, members, n_jobs=n_jobs)
-            return self.log_values(data, predicted)
+            return self.log_values(data, predicted, n_jobs=n_jobs)
         kept = np.flatnonzero(held)
         predicted = parallel_map(
             self._observe, [members[i] for i in kept], n_jobs=n_jobs
         )
         values = np.zeros(len(members))
-        values[kept] = self.log_values(data, predicted)
+        values[kept] = self.log_values(data, predicted, n_jobs=n_jobs)
         return values
 
     def potential(self, data: Any, /) -> Functional:
-        """Minus the log likelihood of the data, as a functional of the
-        state: what a sampler's target is built on.
+        """Minus the log likelihood of the data, up to :meth:`constant`, as
+        a functional of the state: what a sampler's target is built on. For
+        a Gaussian error it is half the misfit, the potential of the forward
+        problem.
 
         Raises:
             EvaluationError: from the functional, at a state where the
@@ -509,61 +614,6 @@ def _weigh(
     return updated - increment, increment
 
 
-class _Population(GaussianMeasure):
-    """A Gaussian measure that hands a population sampler a population of
-    the caller's to start from.
-
-    Its draws one at a time are the Gaussian's. Asked for as many draws at
-    once as the population has members, it hands out the members: that is
-    the call by which :class:`~pygeoinf.sampling.population.SMC` draws its
-    population, which has no other way to be given one.
-    """
-
-    def __init__(self, gaussian: GaussianMeasure, members: Sequence[Any], /) -> None:
-        """
-        Args:
-            gaussian: the measure this one is, in its expectation, its
-                covariance and its draws.
-            members: what is handed out as the population.
-        """
-        domain = gaussian.domain
-
-        def fluctuation(rng: Generator | None) -> Any:
-            return domain.subtract(gaussian.sample(rng=rng), gaussian.expectation)
-
-        super().__init__(
-            domain,
-            expectation=gaussian.expectation,
-            covariance=gaussian.covariance,
-            sample=fluctuation,
-            unsafe=True,
-        )
-        self._population = tuple(members)
-
-    def samples(
-        self,
-        n: int,
-        *,
-        rng: Generator | None = None,
-        n_jobs: int | None = None,
-    ) -> list[Any]:
-        """The members of the ensemble, as vectors of their own, when as
-        many draws are asked for as there are members; draws of the Gaussian
-        otherwise.
-
-        Args:
-            n: how many draws.
-            rng: the generator, for draws of the Gaussian.
-            n_jobs: workers, for draws of the Gaussian.
-
-        Returns:
-            The members, or the draws.
-        """
-        if n != len(self._population):
-            return super().samples(n, rng=rng, n_jobs=n_jobs)
-        return [self._domain.copy(member) for member in self._population]
-
-
 class TemperedAnalysis:
     r"""An analysis taken through a ladder of tempered likelihoods, with
     moves between the rungs.
@@ -578,8 +628,9 @@ class TemperedAnalysis:
     chooses them, so that each reweighting leaves the fraction
     *ess_fraction* of the effective sample size; it resamples
     systematically; and the product of the rungs' mean weights estimates the
-    likelihood of the data under the forecast, which is the evidence
-    increment of the analysis.
+    mean under the forecast of the likelihood it was given, which for a
+    Gaussian error is the likelihood without the constant of the error's
+    density: the evidence increment of the analysis, less that constant.
 
     **What is exact, and what the moves are invariant for.** Reweighting and
     resampling use the likelihood alone, the density of the observation's
@@ -623,11 +674,15 @@ class TemperedAnalysis:
     accurate data make far narrower: a step sized to the forecast is then
     rarely accepted, and the copies that resampling made stay copies. The
     step has to suit the analysis, as the sampler asks of any mutation, and
-    it is not adapted. The sampler reports no acceptance rate; the number of
-    different states among the particles returned shows what the moves did.
+    it is not adapted. The measure returned carries, as its
+    ``acceptance_rates``, the fraction of the moves accepted at each rung:
+    that is the thing to look at when a step may be too large, and rates
+    near zero on the last rungs say that it is.
 
     **The evidence increment** is the product of the rungs' mean weights,
-    and is exact or approximate as the analysis is. With a Gaussian forecast
+    with the constant of the error's density, which a
+    :class:`ParticleFilter` adds where it is asked for the evidence, and is
+    exact or approximate as the analysis is. With a Gaussian forecast
     given as a measure it converges to the density of the data under the
     forecast as the size grows. It is not unbiased at a given size, as the
     plain analysis's weighted mean likelihood is: the rungs are chosen from
@@ -650,12 +705,17 @@ class TemperedAnalysis:
 
     The measure returned is the sampling package's
     :class:`~pygeoinf.sampling.results.WeightedEnsemble`: the particles,
-    equally weighted after the last rung's resampling and moves; the
-    estimate of the log evidence increment as its normalizer; the powers
-    ``b_j`` reached and the effective sample size at each rung. Its
-    reference is ``G`` and its density ``l`` against it: the law the moves
-    are invariant for, which is the analysis only where the forecast is
-    ``G``.
+    equally weighted after the last rung's resampling and moves; the powers
+    ``b_j`` reached, with the effective sample size and the fraction of the
+    moves accepted at each rung; and as its normalizer the estimate of the logarithm of the mean of its density
+    under the forecast. Its reference is ``G`` and its density against it
+    ``exp(-Phi)``, with ``Phi`` the potential of the observation: for a
+    Gaussian error half the misfit, as everywhere in the library, so that
+    the normalizer is the log density of the data under the forecast less
+    the constant ``-1/2 log det R - n/2 log(2 pi)`` of the error's density;
+    for another error minus its log density, with nothing left out. It is
+    the law the moves are invariant for, which is the analysis only where
+    the forecast is ``G``.
     """
 
     def __init__(
@@ -733,7 +793,9 @@ class TemperedAnalysis:
                 they carry weights; or a Gaussian measure that can be
                 sampled, when the forecast law is known to be one.
             forward_problem: the observation, with an error that has a
-                density.
+                density. A Gaussian error that carries its covariance and
+                no precision is weighed through solves with the covariance,
+                by conjugate gradients.
             data: its data, a vector of its data space.
             size: the number of members drawn of a Gaussian forecast, at
                 least two. An ensemble sets its own.
@@ -743,18 +805,22 @@ class TemperedAnalysis:
                 does not depend on it.
 
         Returns:
-            The analysis, as a weighted ensemble with the estimate of the
-            log density of the data under the forecast as its normalizer.
+            The analysis, as a weighted ensemble whose normalizer is the
+            estimate of the log density of the data under the forecast, in
+            the potential's convention: without the constant of a Gaussian
+            error's density.
 
         Raises:
             TypeError: if the forecast is neither an ensemble nor a Gaussian
-                measure; or for an error that is a set or has no density.
+                measure; or for an error that is a set, or is not Gaussian
+                and has no density.
             ValueError: if the forecast is not on the observation's model
                 space; if a size is missing for a Gaussian forecast, below
                 two, or not an ensemble's own; if a Gaussian forecast has no
                 covariance operator or cannot be sampled; if the observation
-                has no error; if the likelihood of a member is not a number;
-                or if every member has a likelihood of zero.
+                has no error, or a Gaussian one with neither a precision nor
+                a covariance operator; if the likelihood of a member is not
+                a number; or if every member has a likelihood of zero.
         """
         return self._run(
             forecast,
@@ -833,19 +899,9 @@ class TemperedAnalysis:
             rng=run,
             n_jobs=n_jobs,
         )
-        potential = likelihood.potential(data)
-        climbed = sampler(Target(potential, _Population(gaussian, members)))
-        # The sampler was handed its population through a measure made for
-        # that; what is returned stands on the Gaussian itself.
-        return WeightedEnsemble(
-            gaussian,
-            Target(potential, gaussian).log_density_against_prior(),
-            climbed.particles,
-            np.log(climbed.weights),
-            log_normalizer=climbed.log_normalizer,
-            temperatures=climbed.temperatures,
-            effective_sizes=climbed.effective_sizes,
-        )
+        # The members are the population the sampler starts from, in place
+        # of draws of the Gaussian its moves are built on.
+        return sampler(Target(likelihood.potential(data), gaussian), start=members)
 
     def __repr__(self) -> str:
         return (
@@ -858,49 +914,42 @@ class _Conditioning:
     """The optimal proposal of one observation: each member's forecast law,
     a Gaussian about where the propagator takes it, conditioned on the data.
 
-    With ``Q`` the covariance of the noise added to the state over the
-    interval, ``g_j = Q H* e_j`` for each basis vector of the data space,
-    and ``S = H Q H* + R``, whose components are those of ``H g_j`` as
-    columns plus those of ``R``: the Kalman operator takes a data vector of
-    components ``v`` to the combination of the ``g_j`` with weights
-    ``A^-1 G v``, with ``A`` the Galerkin matrix of ``S``. None of it
-    depends on the member.
+    It is the linear Gaussian inversion of the observation with the law of
+    the noise added to the state over the interval as its prior: with ``Q``
+    the covariance of the noise, ``S = H Q H* + R`` is the inversion's
+    normal operator and ``K = Q H* S^-1`` its Kalman operator. Neither
+    depends on the member, and neither is assembled.
     """
 
     def __init__(
         self,
-        index: int,
         forward_problem: ForwardProblem,
         noise: GaussianMeasure,
         /,
         *,
-        n_jobs: int | None,
+        solver: Any,
     ) -> None:
         observe = forward_problem.forward_operator
         data_space = observe.codomain
         error = forward_problem.error_measure
-        basis = [data_space.basis_vector(j) for j in range(data_space.dim)]
-        sensed = observe.adjoint.apply_block(basis, n_jobs=n_jobs)
-        cross = parallel_map(noise.covariance, sensed, n_jobs=n_jobs)
-        matrix = data_space.components_of(observe.apply_block(cross, n_jobs=n_jobs))
-        matrix = matrix + error.covariance.matrix(form="components")
-        galerkin = data_space.apply_gram_to_columns(matrix)
-        galerkin = 0.5 * (galerkin + galerkin.T)
-        _require_invertible(
-            galerkin,
-            f"Here S is that of the optimal proposal of observation {index}, "
-            "H Q H* + R with Q the covariance of the system's noise over the "
-            "interval: give the observation an error whose covariance has "
-            "full rank.",
-        )
+        problem = forward_problem
+        if not isinstance(problem, LinearForwardProblem):
+            problem = LinearForwardProblem(observe, error=error)
+        self._inversion = LinearGaussianInversion(problem, noise, solver=solver)
         self._observe = observe
         self._error = error
-        self._cross = cross
-        self._density = _GaussianDensity(data_space, galerkin)
         # What the data are expected to exceed the observation of a member's
         # propagated state by: the noise's expectation, observed, and the
         # error's.
         self._offset = data_space.add(observe(noise.expectation), error.expectation)
+
+    def constant(self, options: dict[str, Any], /) -> Estimate:
+        """``-1/2 log det S - m/2 log(2 pi)``: what the log density of the
+        data given a member has beside its misfit, with the log-determinant
+        the inversion's, taken as the options say."""
+        volume = self._inversion.normal_log_determinant(**options)
+        constant = self._observe.codomain.dim * math.log(2.0 * math.pi)
+        return combine_log_normalizer([(-0.5, volume), (-0.5, constant)])
 
     def propose(
         self,
@@ -915,7 +964,7 @@ class _Conditioning:
     ) -> tuple[list[Any], np.ndarray]:
         """The members moved to draws of their next states given the data,
         and the log density of the data given each member at the earlier
-        time.
+        time, up to :meth:`constant`.
 
         Args:
             data: the data of the observation.
@@ -925,24 +974,35 @@ class _Conditioning:
                 they are, with a zero in the place of their density.
             rng: the generator each member's draw of the error is spawned
                 from, the same stream for a member whoever else is held.
-            n_jobs: workers for the observation of the members and for
-                their draws of the error.
+            n_jobs: workers for the observation of the members, for their
+                draws of the error, and for the two solves of each.
 
         Raises:
             ValueError: if a density is not a number.
         """
-        observe, error = self._observe, self._error
+        observe, error, inversion = self._observe, self._error, self._inversion
         space, data_space = observe.domain, observe.codomain
         kept = np.flatnonzero(held)
         streams = rng.spawn(len(forecasts))
         expected = parallel_map(observe, [centers[i] for i in kept], n_jobs=n_jobs)
         predicted = parallel_map(observe, [forecasts[i] for i in kept], n_jobs=n_jobs)
-        values = self._density.log_values(
-            [
-                data_space.subtract(data_space.subtract(data, value), self._offset)
-                for value in expected
-            ]
-        )
+        residuals = [
+            data_space.subtract(data_space.subtract(data, value), self._offset)
+            for value in expected
+        ]
+        finite = [_is_finite(data_space, residual) for residual in residuals]
+        with np.errstate(over="ignore", invalid="ignore"):
+            values = _log_values(
+                _innovation_misfits(
+                    inversion,
+                    [
+                        residual if good else data_space.zero()
+                        for residual, good in zip(residuals, finite)
+                    ],
+                    n_jobs=n_jobs,
+                ),
+                finite,
+            )
         bad = int(np.sum(np.isnan(values) | (values == np.inf)))
         if bad:
             raise ValueError(
@@ -955,18 +1015,24 @@ class _Conditioning:
             [streams[i] for i in kept],
             n_jobs=n_jobs,
         )
-        departures = data_space.components_of(
-            [
-                data_space.subtract(data_space.subtract(data, value), draw)
+        # Each departure as a size and a vector of order one: a member so
+        # far from the data that it is left no weight is still moved, by a
+        # solve that does not overflow.
+        sizes, units = zip(
+            *(
+                _unit(
+                    data_space,
+                    data_space.subtract(data_space.subtract(data, value), draw),
+                )
                 for value, draw in zip(predicted, draws)
-            ]
+            )
         )
-        changes = _combinations(space, self._cross, self._density.solve(departures))
+        changes = inversion.kalman_operator.apply_block(units, n_jobs=n_jobs)
         moved = list(forecasts)
         densities = np.zeros(len(forecasts))
         densities[kept] = values
-        for index, change in zip(kept, changes):
-            moved[index] = space.add(forecasts[index], change)
+        for index, size, change in zip(kept, sizes, changes):
+            moved[index] = space.axpy(size, change, space.copy(forecasts[index]))
         return moved, densities
 
 
@@ -990,16 +1056,21 @@ class ParticleFilterResult(FilterResult):
     carried on from the last analysis before its time, made with draws of
     that time's own.
 
-    **The log evidence is an estimate.** Each of *log_evidence_increments*
-    is the logarithm of the weighted mean, over the forecast members, of the
-    likelihood of an observation's data: with the optimal proposal, of the
-    density of the data given each member at the earlier time; and for a
-    tempered analysis, the ladder's estimate of the same. The product of the
-    weighted means is an unbiased estimate of the evidence of the record for
-    the bootstrap and the optimal proposal; the logarithm reported is low on
-    average. A ladder's estimate is not unbiased, and for a forecast that is
-    not Gaussian it does not converge to the evidence; see
-    :class:`TemperedAnalysis`. No standard error comes with it.
+    **The log evidence is an estimate, and None unless the filter was given
+    ``evidence=``.** Each of *log_evidence_increments* is the logarithm of
+    the weighted mean, over the forecast members, of the likelihood of an
+    observation's data: with the optimal proposal, of the density of the
+    data given each member at the earlier time; and for a tempered analysis,
+    the ladder's estimate of the same. The product of the weighted means is
+    an unbiased estimate of the evidence of the record for the bootstrap and
+    the optimal proposal; the logarithm reported is low on average. A
+    ladder's estimate is not unbiased, and for a forecast that is not
+    Gaussian it does not converge to the evidence; see
+    :class:`TemperedAnalysis`. Each increment is an
+    :class:`~pygeoinf.numerics.randomized.Estimate`, and its standard error
+    is that of the log-determinant in the constant of the likelihood, zero
+    where that was exact: the Monte Carlo error of the particle estimate is
+    not in it.
 
     Attributes:
         effective_sample_sizes: the effective sample size of each analysis,
@@ -1027,7 +1098,7 @@ class ParticleFilterResult(FilterResult):
     def __repr__(self) -> str:
         return (
             f"ParticleFilterResult({len(self.times)} observation times, "
-            f"log evidence estimate {self.log_evidence:.6g})"
+            f"{_evidence_text(self.log_evidence, name='log evidence estimate')})"
         )
 
 
@@ -1038,7 +1109,7 @@ class _ParticleCycle:
     time: float
     forecast: EnsembleMeasure
     analysis: EnsembleMeasure
-    log_evidence: float
+    log_evidence: Estimate | None
     effective_sample_size: float
     resampled: bool
     tempered: WeightedEnsemble | None
@@ -1079,11 +1150,19 @@ class _ParticleState(FilterState):
         times = self._filter.problem.times
         return times[self.count] if self.count < len(times) else None
 
+    def _increments(self) -> tuple[Estimate, ...] | None:
+        """The estimate of the log density of each observation's data, or
+        None where the filter computes no evidence."""
+        if self._filter._evidence is None:
+            return None
+        return tuple(cycle.log_evidence for cycle in self._cycles)
+
     @property
-    def log_evidence(self) -> float:
+    def log_evidence(self) -> Estimate | None:
         """The estimate of the log density of the data assimilated so far:
-        the sum of the logarithms of the weighted mean likelihoods."""
-        return float(sum(cycle.log_evidence for cycle in self._cycles))
+        the sum of the logarithms of the weighted mean likelihoods. None
+        unless the filter was given ``evidence=``."""
+        return _total(self._increments())
 
     def _step(self, t: float, /) -> tuple[EnsembleMeasure, list[Any] | None]:
         """The forecast ensemble at ``t`` from the members carried on, and,
@@ -1180,10 +1259,11 @@ class _ParticleState(FilterState):
 
         The members are evolved to the observation's time and weighed by
         the likelihood of the data, or moved and weighed by the filter's
-        proposal, or taken through the filter's ladder; the logarithm of
-        the weighted mean likelihood is added to the evidence; and the
-        members to be carried on are resampled if the effective sample size
-        has fallen below the filter's fraction of their number.
+        proposal, or taken through the filter's ladder; where the filter
+        computes the evidence the logarithm of the weighted mean likelihood
+        is added to it; and the members to be carried on are resampled if
+        the effective sample size has fallen below the filter's fraction of
+        their number.
 
         Args:
             data: the data of the next observation in the problem's
@@ -1194,8 +1274,8 @@ class _ParticleState(FilterState):
 
         Raises:
             ValueError: if every observation has been assimilated; if the
-                likelihood of a member is not a number; or if every member
-                has a likelihood of zero.
+                data are not finite; if the likelihood of a member is not a
+                number; or if every member has a likelihood of zero.
         """
         particle = self._filter
         problem = particle.problem
@@ -1209,6 +1289,14 @@ class _ParticleState(FilterState):
         space = problem.state_space
         forecast, centers = self._step(time)
         likelihood = particle._likelihoods[index]
+        if not _is_finite(likelihood._space, data):
+            raise ValueError(
+                "The data of the observation are not finite: a NaN or an "
+                "infinity among them. An analysis conditions on numbers."
+            )
+        # What gives the constant of the density the members are weighed
+        # by: the likelihood, or the conditioning of the optimal proposal.
+        weighed: Any = likelihood
         tempered = None
         if particle.tempering is not None:
             tempered = particle.tempering._run(
@@ -1230,7 +1318,8 @@ class _ParticleState(FilterState):
                     data, members, held=held, n_jobs=particle.n_jobs
                 )
             else:
-                members, values = particle._conditioning(index).propose(
+                weighed = particle._conditioning(index)
+                members, values = weighed.propose(
                     data,
                     forecast.members,
                     centers,
@@ -1247,12 +1336,23 @@ class _ParticleState(FilterState):
             carried = analysis
             if resampled:
                 carried = analysis.resample(rng=particle._stream(_RESAMPLE, index))
+        # The weights were formed without the constant of the density they
+        # are values of, which is the same for every member; the evidence
+        # needs it.
+        evidence = None
+        if particle._evidence is not None:
+            constant = weighed.constant(
+                _evidence_at(particle._evidence, particle._evidence_seed, index)
+            )
+            evidence = combine_log_normalizer(
+                [(1.0, float(increment)), (1.0, constant)]
+            )
         self._cycles.append(
             _ParticleCycle(
                 time,
                 forecast,
                 analysis,
-                float(increment),
+                evidence,
                 analysis.effective_sample_size,
                 resampled,
                 tempered,
@@ -1266,12 +1366,12 @@ class _ParticleState(FilterState):
         """What has been assimilated so far, as a
         :class:`ParticleFilterResult`."""
         cycles = self._cycles
-        increments = tuple(cycle.log_evidence for cycle in cycles)
+        increments = self._increments()
         return ParticleFilterResult(
             times=tuple(cycle.time for cycle in cycles),
             forecasts=tuple(cycle.forecast for cycle in cycles),
             analyses=tuple(cycle.analysis for cycle in cycles),
-            log_evidence=float(sum(increments)),
+            log_evidence=_total(increments),
             log_evidence_increments=increments,
             effective_sample_sizes=tuple(
                 cycle.effective_sample_size for cycle in cycles
@@ -1298,8 +1398,10 @@ class ParticleFilter(Filter):
 
     It asks of the system only draws of the next state, and of an
     observation its values and an error that has a density on the data
-    space. A Gaussian error's data space needs coordinates; the state space
-    needs none.
+    space: a Gaussian error is used through its precision, or where it
+    carries none through solves with its covariance, and nothing of it is
+    assembled unless a solver does so. Neither the state space nor a data
+    space needs coordinates.
     """
 
     def __init__(
@@ -1312,6 +1414,8 @@ class ParticleFilter(Filter):
         proposal: Proposal = "bootstrap",
         ess_fraction: float = 0.5,
         tempering: TemperedAnalysis | None = None,
+        solver: Any = None,
+        evidence: Any = None,
         rng: Generator | None = None,
         n_jobs: int | None = None,
     ) -> None:
@@ -1323,9 +1427,10 @@ class ParticleFilter(Filter):
                 :class:`~pygeoinf.assimilation.kernels.StochasticSystem`;
                 nothing need be linear or carry a derivative. Every
                 observation has an error that is a measure with a density:
-                a Gaussian measure with a covariance of full rank, or
-                another measure that provides a log density, which is then
-                taken as it is given, with whatever constant it carries.
+                a Gaussian measure with a precision or a covariance operator,
+                or another measure that
+                provides a log density, which is then taken as it is given,
+                with whatever constant it carries.
             prior: the law of the state at the start time: any measure
                 that can be sampled, from which the members are drawn, or
                 an :class:`~pygeoinf.assimilation.ensemble.EnsembleMeasure`,
@@ -1350,6 +1455,35 @@ class ParticleFilter(Filter):
                 With the bootstrap proposal only. Every such analysis ends
                 resampled and moved, so *ess_fraction* has nothing to act
                 on.
+            solver: how the optimal proposal solves with ``S = H Q H* + R``
+                for every observation that carries no solver of its own
+                (:attr:`~pygeoinf.assimilation.problem.AssimilationProblem.solvers`):
+                anything
+                :class:`~pygeoinf.inference.gaussian.LinearGaussianInversion`
+                takes as ``solver=``, and by default its own default,
+                conjugate gradients with nothing assembled. An ``S`` that
+                is singular, or nearly, is not looked for: see the notes of
+                :mod:`pygeoinf.assimilation`. ``ModelSpace(...)`` needs the
+                precisions of the noise added over the interval and of the
+                error, and is refused where either is missing. The same
+                solver, less any ``ModelSpace`` around it, is how the
+                covariance of a Gaussian error that carries no precision is
+                solved with when a member is weighed, and a callable is
+                then handed that covariance. With the bootstrap proposal
+                and errors that carry their precisions nothing is solved,
+                and no solver is read.
+            evidence: whether the evidence estimate is computed, and how.
+                None or False, the default: it is not, and the result's
+                ``log_evidence`` and ``log_evidence_increments`` are None.
+                True: with the library's defaults. A mapping: the keyword
+                arguments of the log-determinant the constant of the
+                likelihood needs, those of
+                :meth:`~pygeoinf.inference.gaussian.LinearGaussianInversion.log_evidence`.
+                A generator given in it as ``rng`` is read for a seed when
+                the filter is built, in place of the filter's own, and is
+                never drawn from: a log-determinant that is estimated draws
+                from a stream fixed by the seed and by the observation's
+                place in the record.
             rng: the generator that seeds the run. One seed is spawned
                 from it here and nothing is drawn from it afterwards; every
                 draw of a run comes from a stream fixed by that seed and by
@@ -1359,16 +1493,18 @@ class ParticleFilter(Filter):
                 generator the seed is taken from the operating system,
                 once.
             n_jobs: workers for the loops over the members: their evolution
-                over an interval, the observation of each, the draws of the
-                prior, and the moves of a ladder. Serial by default; see
+                over an interval, the observation of each and its misfit,
+                the draws of the prior, the moves of a ladder, and the
+                solves of the optimal proposal. Serial by default; see
                 :mod:`pygeoinf.parallel`. The answer does not depend on it.
 
         Raises:
             TypeError: if the prior is not a measure, or cannot be sampled;
                 if the process uncertainty or an observation's error is a
                 set; if an error is not Gaussian and has no log density; if
-                a Gaussian error's data space has no coordinates; if
-                *tempering* is not a :class:`TemperedAnalysis`; or, for the
+                *tempering* is not a :class:`TemperedAnalysis`; if the
+                solver is a class, or not a solver at all; if *evidence* is
+                not one of the kinds above; or, for the
                 optimal proposal, if the system is stochastic or its noise
                 is not added to the state, the noise or an error is not
                 Gaussian, or an observation is not linear.
@@ -1378,10 +1514,14 @@ class ParticleFilter(Filter):
                 prior is not on the state space; if the system has inputs
                 and the problem no uncertainty for them, or one that cannot
                 be sampled; if an observation has no error, or a Gaussian
-                one with no covariance operator or a singular one; if a
-                ladder is asked for with the optimal proposal; or, for the
-                optimal proposal, if the system has no noise, the noise has
-                no covariance operator, or an error cannot be sampled.
+                one with neither a precision nor a covariance operator; if
+                an evidence is asked for and a Gaussian error has no
+                covariance operator; if a ladder is asked for with the
+                optimal proposal; or, for the optimal proposal, if the
+                system has no noise, the noise or an error has no covariance
+                operator, an error cannot be sampled, or a ``ModelSpace``
+                solver is given where the noise added over an interval or
+                an error carries no precision.
         """
         if proposal not in ("bootstrap", "optimal"):
             raise ValueError(
@@ -1465,20 +1605,40 @@ class ParticleFilter(Filter):
                     "the measure a way to draw: a Gaussian measure needs a "
                     "factor of its covariance, or a sample function."
                 )
+        _require_solver("The filter's solver=", solver)
         self._likelihoods = tuple(
-            _Likelihood(index, forward_problem)
+            _Likelihood(
+                index,
+                forward_problem,
+                solver=_observation_solver(problem, index, solver),
+            )
             for index, forward_problem in enumerate(problem.forward_problems)
         )
         if proposal == "optimal":
-            _require_conditioning(problem)
+            _require_conditioning(problem, solver)
+        options = _evidence_options(evidence)
+        if options is not None:
+            for index, forward_problem in enumerate(problem.forward_problems):
+                error = forward_problem.error
+                if isinstance(error, GaussianMeasure) and error.covariance is None:
+                    raise ValueError(
+                        f"evidence= was asked for, and the error of observation "
+                        f"{index} has no covariance operator: the weights need "
+                        "only its precision, and the evidence the "
+                        "log-determinant of its covariance as well. Give the "
+                        "error measure both, or leave the evidence out."
+                    )
         self._problem = problem
         self._prior = prior
         self._size = int(size)
         self._proposal = proposal
         self._ess_fraction = ess_fraction
         self._tempering = tempering
+        self._solver = solver
+        self._evidence = options
         self._n_jobs = n_jobs
         self._seed = resolve_rng(rng).spawn(1)[0].bit_generator.seed_seq
+        self._evidence_seed = _evidence_seed(options, self._seed)
         self._conditionings: dict[int, _Conditioning] = {}
 
     @property
@@ -1514,6 +1674,18 @@ class ParticleFilter(Filter):
         return self._tempering
 
     @property
+    def solver(self) -> Any:
+        """How the optimal proposal solves for an observation that carries
+        no solver of its own, as given; None for the default."""
+        return self._solver
+
+    @property
+    def evidence(self) -> dict[str, Any] | None:
+        """The keyword arguments the evidence estimate is computed with,
+        none of them for the defaults; None when it is not computed."""
+        return None if self._evidence is None else dict(self._evidence)
+
+    @property
     def n_jobs(self) -> int | None:
         """The workers for the loops over the members."""
         return self._n_jobs
@@ -1542,13 +1714,7 @@ class ParticleFilter(Filter):
     def _noise(self, t: float, s: float, /) -> GaussianMeasure:
         """The law of what the system's noise adds to the state over an
         interval, for the optimal proposal."""
-        problem = self._problem
-        noise = problem.process_error(t, s)
-        system = problem.system
-        if isinstance(system, DynamicalSystem):
-            return noise
-        enter = system.input_operator(t, s)
-        return noise if enter.is_identity else noise.push_forward(enter)
+        return _added_noise(self._problem, t, s)
 
     def _conditioning(self, index: int, /) -> _Conditioning:
         """The optimal proposal of an observation that an interval precedes,
@@ -1557,10 +1723,9 @@ class ParticleFilter(Filter):
             problem = self._problem
             earlier = problem.start if index == 0 else problem.times[index - 1]
             self._conditionings[index] = _Conditioning(
-                index,
                 problem.forward_problems[index],
                 self._noise(problem.times[index], earlier),
-                n_jobs=self._n_jobs,
+                solver=_observation_solver(problem, index, self._solver),
             )
         return self._conditionings[index]
 
@@ -1580,15 +1745,38 @@ class ParticleFilter(Filter):
         )
 
 
-def _require_conditioning(problem: AssimilationProblem, /) -> None:
-    """Refuse the optimal proposal where it is not exact.
+def _added_noise(
+    problem: AssimilationProblem, t: float, s: float, /
+) -> GaussianMeasure:
+    """The law of what the noise of a system adds to its state over an
+    interval, where it is added: the process uncertainty itself, or its
+    image under the system's input operator."""
+    noise = problem.process_error(t, s)
+    system = problem.system
+    if isinstance(system, DynamicalSystem):
+        return noise
+    enter = system.input_operator(t, s)
+    return noise if enter.is_identity else noise.push_forward(enter)
+
+
+def _require_conditioning(problem: AssimilationProblem, solver: Any, /) -> None:
+    """Refuse the optimal proposal where it is not exact, or where the
+    solver asked for cannot make it.
+
+    Args:
+        problem: the problem.
+        solver: the filter's own solver, for the observations that carry
+            none.
 
     Raises:
         TypeError: for a stochastic system, noise that is not added to the
             state or not Gaussian, an observation that is not linear, or an
             error that is not Gaussian.
-        ValueError: for a system with no noise, noise with no covariance
-            operator, or an error that cannot be sampled.
+        ValueError: for a system with no noise, noise or an error with no
+            covariance operator, an error that cannot be sampled, or a
+            ``ModelSpace`` solver where the noise added over the interval
+            before an observation, or the observation's error, has no
+            precision.
     """
     opening = "The optimal proposal conditions the law of a member's next state"
     if problem.is_stochastic:
@@ -1643,9 +1831,42 @@ def _require_conditioning(problem: AssimilationProblem, /) -> None:
                 f"of observation {index} is a {type(error).__name__}. Use "
                 "proposal='bootstrap', which needs only its density."
             )
+        if error.covariance is None:
+            raise ValueError(
+                f"The error of observation {index} has no covariance "
+                "operator; the optimal proposal conditions through one."
+            )
         if not error.can_sample:
             raise ValueError(
                 f"The error of observation {index} cannot be sampled, and "
                 "the optimal proposal moves each member with a draw of it. "
                 "Give it a factor of its covariance, or a sample function."
+            )
+    # An observation at the start time has no interval before it and is
+    # weighed plainly: nothing is solved for it.
+    earlier = (problem.start, *problem.times[:-1])
+    for index, (time, before) in enumerate(zip(problem.times, earlier)):
+        chosen = _observation_solver(problem, index, solver)
+        if time == before or ModelSpace.split(chosen)[0] != "model_space":
+            continue
+        error = problem.forward_problems[index].error
+        noise = _added_noise(problem, time, before)
+        lacking = [
+            name
+            for name, measure in (
+                ("the noise added to the state over the interval before it", noise),
+                ("its error", error),
+            )
+            if measure.precision is None
+        ]
+        if lacking:
+            raise ValueError(
+                f"The optimal proposal of observation {index} is given a "
+                "ModelSpace(...) solver, which solves on the state space "
+                "with the inverses of the noise's covariance and of the "
+                f"error's, and no precision is carried by {' or by '.join(lacking)}: "
+                "noise that enters through an input operator has a "
+                "covariance of the rank of its input and no inverse. Give "
+                "the solver without the wrapper, and the analysis is solved "
+                "in the data space; or give the measures their precisions."
             )

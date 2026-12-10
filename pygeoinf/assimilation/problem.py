@@ -10,9 +10,13 @@ An :class:`AssimilationProblem` holds three things:
   only through draws of its transitions;
 * the **process uncertainty**, for a system with inputs: a measure, or a
   set, on the input space of each interval between consecutive times;
-* the **observations**, a sequence of ``(time, forward problem)`` pairs. Each
-  forward problem maps the state at its time to data and carries its own
-  error, as any :class:`~pygeoinf.inference.problem.ForwardProblem` does.
+* the **observations**, a list of ``(time, forward problem)`` pairs, or of
+  ``(time, forward problem, solver)`` triples. Each forward problem maps the
+  state at its time to data and carries its own error, as any
+  :class:`~pygeoinf.inference.problem.ForwardProblem` does; the solver, where
+  one is given, is how a filter solves the linear system of that
+  observation's analysis. :meth:`AssimilationProblem.with_observation` adds
+  one observation to a problem, and returns the new problem.
 
 The prior on the state at the start time is not part of the problem. It is
 given to whatever answers it, as it is to every estimator in the library.
@@ -61,6 +65,7 @@ from ..algebra.operators import LinearOperator, Operator
 from ..algebra.spaces import HilbertSpace, resolve_rng
 from ..geometry.sets import Subset
 from ..inference.problem import ForwardProblem, LinearForwardProblem
+from ..numerics.solvers import LinearSolver, ModelSpace
 from ..probability.base import ProbabilityMeasure, product
 from .kernels import MarkovKernel, StochasticSystem
 from .systems import (
@@ -75,6 +80,68 @@ __all__ = ["AssimilationProblem", "SimulatedTrajectory"]
 
 Constraint = Literal["strong", "weak"]
 Uncertainty = ProbabilityMeasure | Subset
+Observation = tuple[float, ForwardProblem] | tuple[float, ForwardProblem, Any]
+
+
+def _require_solver(what: str, solver: Any, /) -> None:
+    """Refuse what no analysis could be solved with.
+
+    Args:
+        what: what the solver is the solver of, to open the message with.
+        solver: what was given.
+
+    Raises:
+        TypeError: if it is a class and not an instance of one, or is none
+            of the things a linear Gaussian inversion takes as its solver.
+    """
+    if isinstance(solver, type):
+        raise TypeError(
+            f"{what} is the class {solver.__name__} itself, where a solver "
+            f"is an instance of one: write {solver.__name__}(), with "
+            "whatever options it takes."
+        )
+    if not (
+        solver is None
+        or isinstance(solver, (LinearSolver, ModelSpace))
+        or callable(solver)
+    ):
+        raise TypeError(
+            f"{what} is a {type(solver).__name__}. "
+            "It is what LinearGaussianInversion takes as solver=: a "
+            "LinearSolver, a callable that is given the normal operator of "
+            "the analysis and returns one, or ModelSpace(...) around either; "
+            "or None, for the default."
+        )
+
+
+def _observation(index: int, entry: Any, /) -> tuple[float, ForwardProblem, Any]:
+    """One observation as ``(time, forward problem, solver)``, from a pair or
+    a triple, with None for a solver that was not given.
+
+    Raises:
+        TypeError: if the entry is neither a pair nor a triple, its second
+            part is not a forward problem, or its solver is a class, or is
+            not something a linear Gaussian inversion takes as one.
+    """
+    try:
+        parts = tuple(entry)
+    except TypeError:
+        parts = ()
+    if len(parts) not in (2, 3):
+        raise TypeError(
+            f"Observation {index} is given as {entry!r}; each observation is "
+            "(time, forward_problem) or (time, forward_problem, solver)."
+        )
+    time, forward_problem = parts[0], parts[1]
+    solver = parts[2] if len(parts) == 3 else None
+    if not isinstance(forward_problem, ForwardProblem):
+        raise TypeError(
+            f"Observation {index} needs a ForwardProblem on the state space, "
+            f"its operator and the error of its data; got a "
+            f"{type(forward_problem).__name__}."
+        )
+    _require_solver(f"The solver of observation {index}", solver)
+    return float(time), forward_problem, solver
 
 
 @dataclass(frozen=True, eq=False)
@@ -261,7 +328,7 @@ class AssimilationProblem:
     def __init__(
         self,
         system: DynamicalSystem | DrivenSystem | StochasticSystem,
-        observations: Sequence[tuple[float, ForwardProblem]],
+        observations: Sequence[Observation],
         /,
         *,
         process_error: (
@@ -280,11 +347,28 @@ class AssimilationProblem:
                 the end of each interval, ``x_t = Phi(t, s)(x_s) + w``. A
                 :class:`~pygeoinf.assimilation.kernels.StochasticSystem`
                 draws its own noise and takes no *process_error*.
-            observations: ``(time, forward problem)`` pairs at strictly
-                increasing times, none before *start*. Each forward
-                problem's model space is the state space, and it carries the
-                error of its own data. There may be none, for a problem that
-                is only forecast or simulated.
+            observations: a list with one entry for each observation,
+                ``(time, forward_problem)`` or ``(time, forward_problem,
+                solver)``, at strictly increasing times, none before
+                *start*. Each forward problem's model space is the state
+                space, and it carries the error of its own data. The solver
+                is how a filter solves the linear system of that
+                observation's analysis, for a forward problem that is linear
+                and for the linearized or ensemble analysis of one that is
+                not: anything
+                :class:`~pygeoinf.inference.gaussian.LinearGaussianInversion`
+                takes as ``solver=``, a
+                :class:`~pygeoinf.numerics.solvers.LinearSolver`, a callable
+                that is given the normal operator of the analysis and
+                returns one, or
+                :class:`~pygeoinf.numerics.solvers.ModelSpace` around either,
+                which a filter takes where it has the inverse of a forecast
+                covariance to solve with and refuses by name where it has
+                not. An observation given none, or None in a triple, is
+                solved as the filter says, see :attr:`solvers`. Pairs and
+                triples may be mixed. There may
+                be no observations, for a problem that is only forecast or
+                simulated; :meth:`with_observation` adds one to a problem.
             process_error: the uncertainty of the input over an interval, a
                 measure or a set on that interval's input space: one, for
                 every interval, or ``(t, s) -> uncertainty`` for the
@@ -294,7 +378,10 @@ class AssimilationProblem:
             start: the time of the initial state, the one a prior is put on.
 
         Raises:
-            TypeError: if the system is not one of the three kinds.
+            TypeError: if the system is not one of the three kinds; or an
+                observation is neither a pair nor a triple, has no forward
+                problem, or has a solver that is a class and not an
+                instance of one, or is not one of the kinds above.
             ValueError: if *start* or an observation time is not a finite
                 number, the observation times are not strictly increasing,
                 one precedes *start*, a forward problem's model space is
@@ -330,9 +417,11 @@ class AssimilationProblem:
                 f"The start time is {self._start:g}; it must be a finite number."
             )
 
-        observations = [(float(time), problem) for time, problem in observations]
+        observations = [
+            _observation(index, entry) for index, entry in enumerate(observations)
+        ]
         previous = self._start
-        for index, (time, problem) in enumerate(observations):
+        for index, (time, problem, _) in enumerate(observations):
             # Asked first: a NaN compares false with everything, and would
             # pass for a time in order.
             if not math.isfinite(time):
@@ -352,8 +441,9 @@ class AssimilationProblem:
                     f"of the state space {system.state_space!r}."
                 )
             previous = time
-        self._times = tuple(time for time, _ in observations)
-        self._forward_problems = tuple(problem for _, problem in observations)
+        self._times = tuple(time for time, _, _ in observations)
+        self._forward_problems = tuple(problem for _, problem, _ in observations)
+        self._solvers = tuple(solver for _, _, solver in observations)
         self._step_cache: dict[bool, tuple[Operator | None, ...]] = {}
 
     # ----------------------------------------------------------------- #
@@ -386,9 +476,107 @@ class AssimilationProblem:
         return self._forward_problems
 
     @property
+    def solvers(self) -> tuple[Any, ...]:
+        """The solver each observation carries, in time order: None for an
+        observation that was given none.
+
+        A filter solves the linear system of an observation's analysis with
+        that observation's own solver where it has one, otherwise with the
+        solver the filter was given, and otherwise with the default of
+        :class:`~pygeoinf.inference.gaussian.LinearGaussianInversion`, which
+        is matrix-free. Nothing else reads them: the batch problem is one
+        inverse problem, whose estimator is given its own solver. An entry
+        ``(time, forward_problem, None)`` of the constructor's list is the
+        pair ``(time, forward_problem)``.
+        """
+        return self._solvers
+
+    @property
     def observations(self) -> tuple[tuple[float, ForwardProblem], ...]:
-        """The ``(time, forward problem)`` pairs, in time order."""
+        """The ``(time, forward problem)`` pairs, in time order.
+
+        The solver of each is in :attr:`solvers`, and the pairs alone do
+        not carry them: a problem rebuilt from the pairs has observations
+        with no solvers of their own. The list that rebuilds this problem
+        as it is, is the triples,
+        ``list(zip(problem.times, problem.forward_problems, problem.solvers))``,
+        in which None stands for an observation given no solver.
+        """
         return tuple(zip(self._times, self._forward_problems))
+
+    def with_observation(
+        self, time: float, forward_problem: ForwardProblem, /, *, solver: Any = None
+    ) -> "AssimilationProblem":
+        """This problem with one more observation.
+
+        The problem is not changed: a new one is returned, with the same
+        system, process uncertainty, start time and observations, and the
+        one given among them at its place in time. Observations may be
+        added in any order, and a problem built up this way from one with
+        no observations is the problem the same observations give as a
+        list::
+
+            problem = AssimilationProblem(system, [], process_error=noise)
+            problem = problem.with_observation(0.5, first)
+            problem = problem.with_observation(1.5, second, solver=CholeskySolver())
+
+        Args:
+            time: the time of the observation, a finite number no earlier
+                than the start time and not the time of an observation the
+                problem already has.
+            forward_problem: the observation of the state at that time,
+                with the error of its data.
+            solver: how a filter solves the linear system of this
+                observation's analysis, as for an entry of the list the
+                constructor takes; None for the filter's own.
+
+        Returns:
+            The new problem, its observations in time order.
+
+        Raises:
+            TypeError: if *forward_problem* is not a forward problem, or the
+                solver is a class, or is not something a linear Gaussian
+                inversion takes as one.
+            ValueError: if the time is not a finite number, precedes the
+                start time or is that of an observation already there, or
+                the forward problem's model space is not the state space.
+        """
+        time, forward_problem, solver = _observation(
+            len(self._times), (time, forward_problem, solver)
+        )
+        if not math.isfinite(time):
+            raise ValueError(
+                f"The observation is at time {time:g}; every observation "
+                "time must be a finite number."
+            )
+        if time < self._start:
+            raise ValueError(
+                f"The observation is at time {time:g}, which precedes the "
+                f"start time {self._start:g}."
+            )
+        if time in self._times:
+            raise ValueError(
+                f"The problem already has an observation at time {time:g}. "
+                "Two observations of one time are one observation of it: "
+                "join their forward problems, with "
+                "LinearForwardProblem.from_direct_sum for linear ones."
+            )
+        if forward_problem.model_space != self.state_space:
+            raise ValueError(
+                f"The observation is of {forward_problem.model_space!r}, not "
+                f"of the state space {self.state_space!r}."
+            )
+        entries = [
+            *zip(self._times, self._forward_problems, self._solvers),
+            (time, forward_problem, solver),
+        ]
+        entries.sort(key=lambda entry: entry[0])
+        return AssimilationProblem(
+            self._system,
+            entries,
+            process_error=self._process_error,
+            start=self._start,
+        )
 
     @property
     def intervals(self) -> tuple[tuple[float, float], ...]:
@@ -855,6 +1043,10 @@ class AssimilationProblem:
         Under the strong constraint a process uncertainty is ignored, the
         system being taken as exact. That is a modeling choice, and the
         resulting posterior is overconfident where the inputs matter.
+
+        The solvers the observations carry are those of a filter's analyses,
+        one observation at a time, and are not used here: the estimator of
+        the batch problem is given its own.
 
         Args:
             constraint: ``"strong"`` for the initial state as the only

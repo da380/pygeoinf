@@ -44,6 +44,8 @@ from pygeoinf.assimilation import (
 )
 from pygeoinf.geometry import Ball
 from pygeoinf.inference import ForwardProblem, LinearForwardProblem
+from pygeoinf.numerics.normal import NormalOperator
+from pygeoinf.numerics.randomized import Estimate
 from pygeoinf.probability import GaussianMixture
 from pygeoinf.sampling import MALA, PCN, WeightedEnsemble
 from pygeoinf.symmetric_space import circle
@@ -51,7 +53,7 @@ from pygeoinf.traits import Traits
 
 from .conftest import make_dense_metric_space, spd_matrix
 from .doubles import Opaque, OpaqueSpace
-from .test_assimilation import component_covariance, gaussian, gram_of
+from .test_assimilation import ManyData, component_covariance, gaussian, gram_of
 from .test_assimilation_ensemble import (
     Dense,
     difference,
@@ -60,7 +62,7 @@ from .test_assimilation_ensemble import (
     simulator,
     stacked,
 )
-from .test_assimilation_kalman import galerkin
+from .test_assimilation_kalman import EXACT, galerkin
 
 #: Agreement to rounding, relative to the size of what is compared.
 ROUNDING = 1e-10
@@ -181,8 +183,14 @@ def ladder(**options):
 
 
 def particle_filter(setting, kind="bootstrap", **options):
+    """A filter of sixty members from one seed, with the evidence, and with
+    the optimal proposal's solves made by a factorization unless the test
+    gives a solver: a few data, and what is compared with matrices then
+    agrees to rounding."""
     options.setdefault("size", 60)
     options.setdefault("rng", np.random.default_rng(3))
+    options.setdefault("evidence", True)
+    options.setdefault("solver", gi.CholeskySolver())
     problem = options.pop("problem", setting.problem)
     prior = options.pop("prior", setting.prior)
     if kind == "tempered":
@@ -221,6 +229,12 @@ def log_normal(residuals, covariance, gram):
         - 0.5 * np.linalg.slogdet(2.0 * np.pi * covariance)[1]
         - 0.5 * np.linalg.slogdet(gram)[1]
     )
+
+
+def density_constant(covariance, gram):
+    """What the log density of a centered Gaussian has beside its misfit:
+    the value of :func:`log_normal` at no residual."""
+    return float(log_normal(np.zeros((1, len(covariance))), covariance, gram)[0])
 
 
 def log_sum(values):
@@ -659,7 +673,7 @@ class TestResampling:
                 difference(result.analyses[index].log_weights, logs - log_sum(logs))
                 < 1e-9
             )
-            increment = result.log_evidence_increments[index]
+            increment = result.log_evidence_increments[index].value
             assert abs(increment - log_sum(logs)) < 1e-9 * abs(increment)
             # With equal weights carried in it would be another number.
             fresh = log_sum(logs - carried) - np.log(300.0)
@@ -799,6 +813,7 @@ class TestResampling:
             proposal=proposal,
             ess_fraction=0.0,
             rng=np.random.default_rng(1),
+            evidence=True,
         )(dense.data[:1])
         analysis = result.analyses[0]
         assert result.forecasts[0] is prior
@@ -811,7 +826,7 @@ class TestResampling:
             residuals, dense.error_covariance, gram_of(dense.data_space)
         )
         assert difference(analysis.log_weights, expected - log_sum(expected)) < 1e-9
-        increment = result.log_evidence_increments[0]
+        increment = result.log_evidence_increments[0].value
         assert abs(increment - log_sum(expected)) < 1e-9 * abs(increment)
         level = log_sum(expected - prior.log_weights) - np.log(40.0)
         assert abs(increment - level) > 1e-3 * abs(increment)
@@ -869,7 +884,9 @@ class TestResampling:
             ],
         )
         prior = EnsembleMeasure(space, [np.array([x]) for x in positions])
-        result = ParticleFilter(problem, prior, ess_fraction=0.0)([np.array([0.0])])
+        result = ParticleFilter(problem, prior, ess_fraction=0.0, evidence=True)(
+            [np.array([0.0])]
+        )
         logs = -0.5 * (positions / deviation) ** 2 - np.log(
             deviation * np.sqrt(2.0 * np.pi)
         )
@@ -892,14 +909,14 @@ class TestResampling:
         assert np.all(weights[3:] == 0.0)
         assert abs(analysis.effective_sample_size - 1.0) < 1e-12
         increment = log_sum(logs) - np.log(len(positions))
-        assert np.isfinite(result.log_evidence)
-        assert abs(result.log_evidence - increment) < ROUNDING * abs(increment)
+        assert np.isfinite(result.log_evidence.value)
+        assert abs(result.log_evidence.value - increment) < ROUNDING * abs(increment)
         # Members a hundred orders of magnitude further still: every
         # likelihood is zero to rounding in its logarithm, and that is
         # refused, not normalized.
         lost = EnsembleMeasure(space, [np.array([1e200]), np.array([-3e200])])
         with pytest.raises(ValueError, match="likelihood of zero") as refusal:
-            ParticleFilter(problem, lost)([np.array([0.0])])
+            ParticleFilter(problem, lost, evidence=True)([np.array([0.0])])
         assert "cannot be normalized" in str(refusal.value)
 
     @pytest.mark.parametrize(
@@ -921,7 +938,7 @@ class TestResampling:
         with np.errstate(invalid="ignore", divide="ignore"):
             assert not np.isfinite(function(state))
             with pytest.raises(ValueError, match="not a number") as refusal:
-                ParticleFilter(problem, prior)([np.array([2.0])])
+                ParticleFilter(problem, prior, evidence=True)([np.array([2.0])])
             assert "1 of 4 members" in str(refusal.value)
             # With noise added to the state, through the optimal proposal
             # and through a ladder as well.
@@ -978,7 +995,7 @@ class TestAMemberOfNoWeight:
         rows = np.array(mild.prior.samples(30, rng=np.random.default_rng(2)))
         rows[4] = 1e60
         prior = EnsembleMeasure(mild.space, list(rows))
-        options = dict(rng=np.random.default_rng(1))
+        options = dict(rng=np.random.default_rng(1), evidence=True)
         if kind == "tempered":
             options["tempering"] = ladder()
         else:
@@ -986,7 +1003,7 @@ class TestAMemberOfNoWeight:
         with np.errstate(over="ignore", invalid="ignore"):
             assert not np.all(np.isfinite((rows[4] ** 3) ** 3))
             result = ParticleFilter(problem, prior, **options)(mild.data)
-        assert len(result.analyses) == 3 and np.isfinite(result.log_evidence)
+        assert len(result.analyses) == 3 and np.isfinite(result.log_evidence.value)
         for analysis in result.analyses:
             assert np.all(np.isfinite(np.array(analysis.expectation)))
             assert np.isfinite(analysis.total_variance)
@@ -1078,17 +1095,18 @@ class TestTheLikelihood:
     ):
         prior, rows = ensemble
         datum = dense.data[0]
-        result = ParticleFilter(one_observation(dense), prior, ess_fraction=0.0)(
-            [datum]
-        )
+        result = ParticleFilter(
+            one_observation(dense), prior, ess_fraction=0.0, evidence=True
+        )([datum])
         residuals = datum - rows @ dense.observe.T - dense.error_mean
         gram = gram_of(dense.data_space)
         logs = log_normal(residuals, dense.error_covariance, gram)
         analysis = result.analyses[0]
         assert difference(analysis.log_weights, logs - log_sum(logs)) < ROUNDING
         increment = log_sum(logs) - np.log(9.0)
-        assert abs(result.log_evidence - increment) < ROUNDING * abs(increment)
+        assert abs(result.log_evidence.value - increment) < ROUNDING * abs(increment)
         assert result.log_evidence_increments == (result.log_evidence,)
+        assert result.log_evidence.standard_error == 0.0
         assert same_members(analysis, prior) and same_members(
             result.forecasts[0], prior
         )
@@ -1113,13 +1131,13 @@ class TestTheLikelihood:
         state = dense.prior_mean
         prior = EnsembleMeasure(dense.space, [state.copy() for _ in range(5)])
         problem = one_observation(dense)
-        result = ParticleFilter(problem, prior)([dense.data[0]])
+        result = ParticleFilter(problem, prior, evidence=True)([dense.data[0]])
         narrow = gaussian(dense.space, 1e-14 * np.identity(4), state)
-        kalman = KalmanFilter(problem, narrow, covariance=DenseCovariance())(
+        kalman = KalmanFilter(problem, narrow, covariance=DenseCovariance(), **EXACT)(
             [dense.data[0]]
         )
-        assert abs(result.log_evidence - kalman.log_evidence) < 1e-9 * abs(
-            kalman.log_evidence
+        assert abs(result.log_evidence.value - kalman.log_evidence.value) < 1e-9 * abs(
+            kalman.log_evidence.value
         )
         assert difference(result.analyses[0].weights, np.full(5, 0.2)) < ROUNDING
 
@@ -1128,14 +1146,14 @@ class TestTheLikelihood:
         not linear."""
         prior, rows = ensemble
         datum = dense.data[0]
-        plain = ParticleFilter(one_observation(dense), prior)([datum])
+        plain = ParticleFilter(one_observation(dense), prior, evidence=True)([datum])
         opaque = Operator.from_callables(
             dense.space, dense.data_space, lambda x: dense.observe @ x
         )
         assert not opaque.has_derivative
-        through = ParticleFilter(one_observation(dense, operator=opaque), prior)(
-            [datum]
-        )
+        through = ParticleFilter(
+            one_observation(dense, operator=opaque), prior, evidence=True
+        )([datum])
         assert (
             difference(through.analyses[0].log_weights, plain.analyses[0].log_weights)
             < ROUNDING
@@ -1143,7 +1161,9 @@ class TestTheLikelihood:
         curved = Operator.from_callables(
             dense.space, dense.data_space, lambda x: dense.observe @ np.tanh(x)
         )
-        result = ParticleFilter(one_observation(dense, operator=curved), prior)([datum])
+        result = ParticleFilter(
+            one_observation(dense, operator=curved), prior, evidence=True
+        )([datum])
         residuals = datum - np.tanh(rows) @ dense.observe.T - dense.error_mean
         logs = log_normal(residuals, dense.error_covariance, gram_of(dense.data_space))
         assert (
@@ -1166,7 +1186,10 @@ class TestTheLikelihood:
         )
         datum = dense.data[0]
         result = ParticleFilter(
-            one_observation(dense, error=mixture), prior, ess_fraction=0.0
+            one_observation(dense, error=mixture),
+            prior,
+            ess_fraction=0.0,
+            evidence=True,
         )([datum])
         gram = gram_of(dense.data_space)
         terms = np.array(
@@ -1179,7 +1202,7 @@ class TestTheLikelihood:
         logs = np.array([log_sum(column) for column in terms.T])
         assert difference(result.analyses[0].log_weights, logs - log_sum(logs)) < 1e-9
         increment = log_sum(logs) - np.log(9.0)
-        assert abs(result.log_evidence - increment) < 1e-9 * abs(increment)
+        assert abs(result.log_evidence.value - increment) < 1e-9 * abs(increment)
 
     @pytest.mark.parametrize("kind", KINDS)
     def test_it_is_the_same_filter_in_other_units(self, early, kind):
@@ -1218,9 +1241,9 @@ class TestTheLikelihood:
             assert difference(stacked(mine), state_unit * stacked(theirs)) < 1e-7
             assert difference(mine.weights, theirs.weights) < 1e-7
         shift = len(early.times) * data_space.dim * np.log(data_unit)
-        assert abs(scaled.log_evidence + shift - plain.log_evidence) < 1e-7 * abs(
-            plain.log_evidence
-        )
+        assert abs(
+            scaled.log_evidence.value + shift - plain.log_evidence.value
+        ) < 1e-7 * abs(plain.log_evidence.value)
         assert scaled.resampled == plain.resampled
 
 
@@ -1269,9 +1292,9 @@ class TestConvergenceToTheKalmanFilter:
 
     @pytest.fixture(scope="class")
     def kalman(self, mild):
-        return KalmanFilter(mild.problem, mild.prior, covariance=DenseCovariance())(
-            mild.data
-        )
+        return KalmanFilter(
+            mild.problem, mild.prior, covariance=DenseCovariance(), **EXACT
+        )(mild.data)
 
     @pytest.mark.parametrize("proposal", PROPOSALS)
     def test_the_error_falls_as_one_over_the_root_of_the_size(
@@ -1285,7 +1308,7 @@ class TestConvergenceToTheKalmanFilter:
                 )(mild.data)
                 found[row, column] = kalman_errors(mild, result, kalman)
                 assert found[row, column] < self.CONSTANT / np.sqrt(size)
-                assert abs(result.log_evidence - kalman.log_evidence) < (
+                assert abs(result.log_evidence.value - kalman.log_evidence.value) < (
                     self.EVIDENCE / np.sqrt(size)
                 )
                 # Not degenerate: a fifth of the members' weight is left.
@@ -1328,7 +1351,7 @@ class TestConvergenceToTheKalmanFilter:
             rng=np.random.default_rng(0),
         )(mild.data)
         assert kalman_errors(mild, result, kalman) > 3.0 * self.CONSTANT / np.sqrt(size)
-        assert abs(result.log_evidence - kalman.log_evidence) > (
+        assert abs(result.log_evidence.value - kalman.log_evidence.value) > (
             3.0 * self.EVIDENCE / np.sqrt(size)
         )
 
@@ -1345,7 +1368,7 @@ class TestConvergenceToTheKalmanFilter:
             rng=np.random.default_rng(0),
         )(mild.data)
         assert kalman_errors(mild, result, kalman) < self.CONSTANT / np.sqrt(size)
-        assert abs(result.log_evidence - kalman.log_evidence) < (
+        assert abs(result.log_evidence.value - kalman.log_evidence.value) < (
             self.EVIDENCE / np.sqrt(size)
         )
         assert all(len(run.temperatures) > 1 for run in result.tempered)
@@ -1361,7 +1384,7 @@ class TestTheEvidenceEstimate:
         """The logarithm of the estimate over the evidence, for filters of
         eight members built from as many seeds."""
         exact = KalmanFilter(
-            setting.problem, setting.prior, covariance=DenseCovariance()
+            setting.problem, setting.prior, covariance=DenseCovariance(), **EXACT
         )(setting.data)
         logs = np.array(
             [
@@ -1371,11 +1394,11 @@ class TestTheEvidenceEstimate:
                     size=8,
                     ess_fraction=fraction,
                     rng=np.random.default_rng(seed),
-                )(setting.data).log_evidence
+                )(setting.data).log_evidence.value
                 for seed in range(seeds)
             ]
         )
-        return logs - exact.log_evidence
+        return logs - exact.log_evidence.value
 
     @pytest.mark.parametrize("fraction", [0.0, 0.8, 1.0])
     @pytest.mark.parametrize("proposal", PROPOSALS)
@@ -1435,7 +1458,13 @@ class TestTheEvidenceEstimate:
         assert isinstance(result, ParticleFilterResult)
         assert isinstance(result, FilterResult)
         assert "estimate" in repr(result)
-        assert abs(result.log_evidence - sum(result.log_evidence_increments)) < 1e-12
+        assert (
+            abs(
+                result.log_evidence.value
+                - sum(increment.value for increment in result.log_evidence_increments)
+            )
+            < 1e-12
+        )
         assert result.times == mild.times and result.tempered == (None, None, None)
 
 
@@ -1564,7 +1593,7 @@ class TestAPosteriorWithTwoModes:
         """The worst error of the moments and the evidence, and the worst
         error of the masses, over the analyses of a record."""
         found, evidence = exact
-        moments, masses = abs(result.log_evidence - evidence), 0.0
+        moments, masses = abs(result.log_evidence.value - evidence), 0.0
         for analysis, reference in zip(result.analyses, found):
             gaps = np.abs(
                 summaries(stacked(analysis)[:, 0], analysis.weights) - reference
@@ -1627,6 +1656,7 @@ class TestAPosteriorWithTwoModes:
             squared.prior,
             form="stochastic",
             size=size,
+            evidence=True,
             rng=np.random.default_rng(0),
         )(squared.data)
         analysis = result.analyses[-1]
@@ -1664,7 +1694,9 @@ class TestAPosteriorWithTwoModes:
         plain = particle_filter(Squared(), size=size, rng=np.random.default_rng(0))(
             squared.data
         )
-        assert abs(plain.log_evidence - evidence) > 3.0 * self.CONSTANT / np.sqrt(size)
+        assert abs(plain.log_evidence.value - evidence) > 3.0 * self.CONSTANT / np.sqrt(
+            size
+        )
 
 
 # --------------------------------------------------------------------------- #
@@ -1744,12 +1776,16 @@ class TestTheOptimalProposal:
             shifted.space, [shifted.state.copy() for _ in range(size)]
         )
         result = ParticleFilter(
-            shifted.problem, prior, proposal="optimal", rng=np.random.default_rng(0)
+            shifted.problem,
+            prior,
+            proposal="optimal",
+            rng=np.random.default_rng(0),
+            evidence=True,
         )([shifted.datum])
         mean, covariance, density = shifted.conditioned()
         analysis = result.analyses[0]
         assert difference(analysis.weights, np.full(size, 1.0 / size)) < 1e-9
-        assert abs(result.log_evidence - density) < 1e-9 * abs(density)
+        assert abs(result.log_evidence.value - density) < 1e-9 * abs(density)
         rows = stacked(analysis)
         deviation = np.sqrt(np.trace(covariance))
         assert np.linalg.norm(rows.mean(axis=0) - mean) < 4.0 * deviation / np.sqrt(
@@ -1806,12 +1842,17 @@ class TestTheOptimalProposal:
         )
         prior = gaussian(shifted.space, np.identity(4), shifted.state)
         with pytest.raises(TypeError, match="not linear") as refusal:
-            ParticleFilter(problem, prior, size=10, proposal="optimal")
+            ParticleFilter(problem, prior, size=10, proposal="optimal", evidence=True)
         assert "bootstrap" in str(refusal.value) and "observation 0" in str(
             refusal.value
         )
         assert (
-            len(ParticleFilter(problem, prior, size=10)([shifted.datum]).analyses) == 1
+            len(
+                ParticleFilter(problem, prior, size=10, evidence=True)(
+                    [shifted.datum]
+                ).analyses
+            )
+            == 1
         )
 
     def test_it_targets_the_law_the_bootstrap_filter_targets(self, shifted):
@@ -1828,6 +1869,7 @@ class TestTheOptimalProposal:
                 size=size,
                 proposal=proposal,
                 rng=np.random.default_rng(seed),
+                evidence=True,
             )([shifted.datum])
             for seed, proposal in enumerate(PROPOSALS)
         }
@@ -1838,9 +1880,9 @@ class TestTheOptimalProposal:
             shifted.space.subtract(bootstrap.expectation, optimal.expectation)
         )
         assert gap < 5.0 * spread / np.sqrt(effective)
-        assert abs(runs["bootstrap"].log_evidence - runs["optimal"].log_evidence) < (
-            5.0 / np.sqrt(effective)
-        )
+        assert abs(
+            runs["bootstrap"].log_evidence.value - runs["optimal"].log_evidence.value
+        ) < (5.0 / np.sqrt(effective))
         assert optimal.effective_sample_size > 5.0 * effective
 
     def test_with_accurate_data_it_keeps_more_of_the_members(self, early):
@@ -1871,7 +1913,10 @@ class TestTheOptimalProposal:
         first = particle_filter(dense, "optimal")(dense.data)
         second = particle_filter(dense, "bootstrap")(dense.data)
         assert same_ensembles(first.analyses[0], second.analyses[0])
-        assert first.log_evidence_increments[0] == second.log_evidence_increments[0]
+        assert (
+            first.log_evidence_increments[0].value
+            == second.log_evidence_increments[0].value
+        )
         assert not same_members(first.analyses[1], second.analyses[1])
         # Later forecasts are the same law, made the same way to rounding.
         assert difference(stacked(first.forecasts[1]), stacked(second.forecasts[1])) < (
@@ -1928,26 +1973,48 @@ class TestTheOptimalProposal:
         ]
         for problem, kind, message in cases:
             with pytest.raises(kind, match=message) as refusal:
-                ParticleFilter(problem, dense.prior, size=10, proposal="optimal")
+                ParticleFilter(
+                    problem, dense.prior, size=10, proposal="optimal", evidence=True
+                )
             assert "bootstrap" in str(refusal.value)
             # The bootstrap proposal takes each of them.
-            ParticleFilter(problem, dense.prior, size=10)
+            ParticleFilter(problem, dense.prior, size=10, evidence=True)
         with pytest.raises(ValueError, match="one of two") as refusal:
-            ParticleFilter(dense.problem, dense.prior, size=10, proposal="auxiliary")
+            ParticleFilter(
+                dense.problem, dense.prior, size=10, proposal="auxiliary", evidence=True
+            )
         assert "'bootstrap'" in str(refusal.value) and "'optimal'" in str(refusal.value)
 
     def test_an_error_or_a_noise_it_cannot_use_is_refused(self, dense):
         mute = gi.GaussianMeasure(
             dense.data_space,
             covariance=dense.error.covariance,
+            precision=dense.error.precision,
             expectation=dense.error_mean,
         )
         assert not mute.can_sample
         problem = dense.problem_with(dense.operator, error=mute)
         with pytest.raises(ValueError, match="cannot be sampled"):
-            ParticleFilter(problem, dense.prior, size=10, proposal="optimal")
+            ParticleFilter(
+                problem, dense.prior, size=10, proposal="optimal", evidence=True
+            )
         # The bootstrap proposal draws no error, and takes it.
-        ParticleFilter(problem, dense.prior, size=10)
+        ParticleFilter(problem, dense.prior, size=10, evidence=True)
+        # An error given by its precision alone has no covariance to
+        # condition through.
+        precise = gi.GaussianMeasure(
+            dense.data_space,
+            precision=dense.error.precision,
+            precision_factor=dense.error.precision_factor,
+        )
+        assert precise.covariance is None
+        with pytest.raises(ValueError, match="error of observation 0 has no covar"):
+            ParticleFilter(
+                dense.problem_with(dense.operator, error=precise),
+                dense.prior,
+                size=10,
+                proposal="optimal",
+            )
         with pytest.raises(ValueError, match="one or the other"):
             ParticleFilter(
                 dense.problem,
@@ -1955,6 +2022,7 @@ class TestTheOptimalProposal:
                 size=10,
                 proposal="optimal",
                 tempering=ladder(),
+                evidence=True,
             )
 
 
@@ -1976,6 +2044,7 @@ class TestTheOptimalProposalThroughARecord:
             proposal="optimal",
             ess_fraction=0.0,
             rng=np.random.default_rng(1),
+            evidence=True,
         )(varying.data)
         return prior, result
 
@@ -1997,7 +2066,7 @@ class TestTheOptimalProposalThroughARecord:
             logs = carried + log_normal(innovations, spread, gram)
             analysis = result.analyses[index]
             assert difference(analysis.log_weights, logs - log_sum(logs)) < 1e-9
-            increment = result.log_evidence_increments[index]
+            increment = result.log_evidence_increments[index].value
             assert abs(increment - log_sum(logs)) < 1e-9 * abs(increment)
             # Controls: the noise of the interval from the start time, and
             # the density at the member's forecast in place of where the
@@ -2144,19 +2213,22 @@ class TestATemperedAnalysis:
         increment and the effective sample size are the same numbers."""
         prior = self.forecast(dense, 300, 0)
         problem = one_observation(dense)
-        plain = ParticleFilter(problem, prior, ess_fraction=0.0)([dense.data[0]])
+        plain = ParticleFilter(problem, prior, ess_fraction=0.0, evidence=True)(
+            [dense.data[0]]
+        )
         through = ParticleFilter(
             problem,
             prior,
             tempering=ladder(ess_fraction=1e-9, mutation_steps=1),
             rng=np.random.default_rng(1),
+            evidence=True,
         )([dense.data[0]])
         run = through.tempered[0]
         assert isinstance(run, WeightedEnsemble)
         assert np.array_equal(run.temperatures, [1.0])
-        assert abs(through.log_evidence - plain.log_evidence) < ROUNDING * abs(
-            plain.log_evidence
-        )
+        assert abs(
+            through.log_evidence.value - plain.log_evidence.value
+        ) < ROUNDING * abs(plain.log_evidence.value)
         size = plain.effective_sample_sizes[0]
         assert abs(run.effective_sizes[0] - size) < 1e-9 * size
         assert size < 0.2 * 300
@@ -2190,7 +2262,11 @@ class TestATemperedAnalysis:
         bound = self.CONSTANT / np.sqrt(size)
         assert np.linalg.norm(analysis.expectation - expectation) < bound * deviation
         assert difference(component_covariance(analysis), covariance) < bound
-        assert abs(run.log_normalizer.value - density) < bound
+        # The ladder's normalizer is in the potential's convention, without
+        # the constant of the error's density.
+        constant = density_constant(mild.error_covariance, gram_of(mild.data_space))
+        assert abs(run.log_normalizer.value + constant - density) < bound
+        assert abs(run.log_normalizer.value - density) > 10.0 * bound
         # The control: the forecast's own moments are outside, several
         # times over.
         assert np.linalg.norm(mild.prior_mean - expectation) > 2.0 * bound * deviation
@@ -2215,13 +2291,18 @@ class TestATemperedAnalysis:
         for seed in range(2):
             prior = self.forecast(dense, size, seed)
             plain = ParticleFilter(
-                problem, prior, ess_fraction=1.0, rng=np.random.default_rng(seed)
+                problem,
+                prior,
+                ess_fraction=1.0,
+                rng=np.random.default_rng(seed),
+                evidence=True,
             )
             through = ParticleFilter(
                 problem,
                 prior,
                 tempering=ladder(step=0.05, mutation_steps=5),
                 rng=np.random.default_rng(seed),
+                evidence=True,
             )
             plain_state, through_state = plain.start(), through.start()
             weighted = plain_state.analyze(datum)
@@ -2235,8 +2316,8 @@ class TestATemperedAnalysis:
             assert kept is weighted
             copies = distinct(weighted.resample(rng=np.random.default_rng(seed)))
             assert copies < 30 and distinct(moved) > 10 * copies
-            assert abs(through_state.log_evidence - density) < 0.2 * abs(
-                plain_state.log_evidence - density
+            assert abs(through_state.log_evidence.value - density) < 0.2 * abs(
+                plain_state.log_evidence.value - density
             )
             assert np.linalg.norm(moved.expectation - expectation) < 0.5 * (
                 np.linalg.norm(weighted.expectation - expectation)
@@ -2249,6 +2330,7 @@ class TestATemperedAnalysis:
             prior,
             tempering=ladder(step=0.5, mutation_steps=5),
             rng=np.random.default_rng(seed),
+            evidence=True,
         )([datum]).analyses[0]
         assert distinct(bold) < 0.5 * distinct(moved)
 
@@ -2297,9 +2379,9 @@ class TestATemperedAnalysis:
         assert abs(kurtosis(many) - 3.0) < 0.4
         # The plain analysis of the two clusters is another law: its
         # expectation is outside the bound and it is no Gaussian.
-        plain = ParticleFilter(one_observation(mild), forecast, ess_fraction=0.0)(
-            [datum]
-        ).analyses[0]
+        plain = ParticleFilter(
+            one_observation(mild), forecast, ess_fraction=0.0, evidence=True
+        )([datum]).analyses[0]
         assert plain.effective_sample_size > 0.5 * size
         assert gap(plain) > 2.0 * bound
         assert abs(kurtosis(plain) - 3.0) > 1.5
@@ -2379,13 +2461,17 @@ class TestATemperedAnalysis:
             weighted, forward, datum, rng=np.random.default_rng(0)
         )
         problem = one_observation(mild, time=0.0)
-        under = ParticleFilter(problem, weighted)([datum]).log_evidence
-        without = ParticleFilter(problem, EnsembleMeasure(mild.space, list(rows)))(
+        under = ParticleFilter(problem, weighted, evidence=True)(
             [datum]
-        ).log_evidence
+        ).log_evidence.value
+        without = ParticleFilter(
+            problem, EnsembleMeasure(mild.space, list(rows)), evidence=True
+        )([datum]).log_evidence.value
         assert abs(under - without) > 0.25
-        assert abs(run.log_normalizer.value - under) < 0.05
-        assert run.log_normalizer.value != under
+        constant = density_constant(mild.error_covariance, gram_of(mild.data_space))
+        through = run.log_normalizer.value + constant
+        assert abs(through - under) < 0.05
+        assert through != under
         assert len(run.particles) == 600
 
     def test_what_it_returns_stands_on_the_gaussian_the_moves_were_built_on(self, mild):
@@ -2415,6 +2501,29 @@ class TestATemperedAnalysis:
         result = particle_filter(mild, "tempered", size=12)(mild.data)
         assert all(type(run.reference) is gi.GaussianMeasure for run in result.tempered)
 
+    def test_it_carries_the_acceptance_of_its_moves_at_each_rung(self, mild):
+        """One rate for each rung, the fraction of the moves accepted
+        there, on the measure returned and on what a filter keeps of each
+        analysis: near one for a short step, and near none for a step far
+        too long for accurate data, where the copies resampling made stay
+        copies."""
+        forward, datum = mild.problem.forward_problems[0], mild.data[0]
+        forecast = self.forecast(mild, 200, 0)
+        rates = {}
+        for step in (0.01, 1.5):
+            run = TemperedAnalysis(PCN(step=step), mutation_steps=3)(
+                forecast, forward, datum, rng=np.random.default_rng(2)
+            )
+            assert run.acceptance_rates.shape == run.temperatures.shape
+            assert np.all((run.acceptance_rates >= 0.0) & (run.acceptance_rates <= 1.0))
+            rates[step] = run.acceptance_rates
+        assert rates[0.01].min() > 0.9 and rates[1.5].max() < 0.5
+        result = particle_filter(mild, "tempered", size=40)(mild.data)
+        for run in result.tempered:
+            assert run.acceptance_rates.shape == run.temperatures.shape
+        plain = particle_filter(mild, size=40)(mild.data)
+        assert plain.tempered == (None, None, None)
+
     def test_in_a_filter_every_analysis_ends_equally_weighted(self, mild):
         through = particle_filter(mild, "tempered", size=100)
         result = through(mild.data)
@@ -2430,10 +2539,16 @@ class TestATemperedAnalysis:
             assert not analysis.is_weighted and not forecast.is_weighted
             assert isinstance(run, WeightedEnsemble)
             assert same_members(analysis, EnsembleMeasure(mild.space, run.particles))
+        # The evidence is the ladders' normalizers with the constant of the
+        # error's density, once for each observation.
+        constant = density_constant(mild.error_covariance, gram_of(mild.data_space))
         assert abs(
-            result.log_evidence
-            - sum(run.log_normalizer.value for run in result.tempered)
-        ) < ROUNDING * abs(result.log_evidence)
+            result.log_evidence.value
+            - sum(run.log_normalizer.value + constant for run in result.tempered)
+        ) < ROUNDING * abs(result.log_evidence.value)
+        silent = particle_filter(mild, "tempered", size=100, evidence=None)(mild.data)
+        assert silent.log_evidence is None
+        assert same_members(silent.analyses[-1], result.analyses[-1])
 
     def test_what_it_refuses(self, dense):
         forward, datum = dense.problem.forward_problems[0], dense.data[0]
@@ -2462,7 +2577,13 @@ class TestATemperedAnalysis:
         with pytest.raises(ValueError, match="no error"):
             ladder()(forecast, exact, datum)
         with pytest.raises(TypeError, match="TemperedAnalysis"):
-            ParticleFilter(dense.problem, dense.prior, size=10, tempering=PCN(step=0.1))
+            ParticleFilter(
+                dense.problem,
+                dense.prior,
+                size=10,
+                tempering=PCN(step=0.1),
+                evidence=True,
+            )
         # Members so far from the data that no likelihood is left.
         lost = EnsembleMeasure(dense.space, [1e200 * row for row in stacked(forecast)])
         # Refused in the plain analysis's words, before the ladder is
@@ -2471,6 +2592,306 @@ class TestATemperedAnalysis:
             with pytest.raises(ValueError, match="likelihood of zero") as refusal:
                 ladder()(lost, forward, datum, rng=np.random.default_rng(0))
         assert "cannot be normalized" in str(refusal.value)
+
+
+# --------------------------------------------------------------------------- #
+#     Nothing assembled: the weights, the optimal proposal and the evidence   #
+# --------------------------------------------------------------------------- #
+
+
+class Recording(gi.CGSolver):
+    """Conjugate gradients that note every operator they are asked to
+    invert."""
+
+    def __init__(self, name, log):
+        super().__init__(rtol=1e-13)
+        self.name, self.log = name, log
+
+    def _invert(self, operator):
+        self.log.append((self.name, operator))
+        return super()._invert(operator)
+
+
+class TestNothingIsAssembled:
+    @pytest.mark.parametrize("kind", PROPOSALS)
+    def test_an_analysis_does_not_cost_the_number_of_data(self, kind):
+        """Twenty members, and thirty data or three hundred of a state of
+        twenty numbers, on dense metrics and through an error that is not
+        diagonal. The bootstrap proposal observes each member once, takes
+        no adjoint and solves nothing. The optimal proposal solves twice
+        for each member with an operator of no more distinct eigenvalues
+        than twenty-four, and the observation and its adjoint are applied
+        no more often for ten times the data."""
+        size = 20
+        spent = {}
+        for count in (30, 300):
+            setting = ManyData(count)
+            operator, tally = setting.counted()
+            state = ParticleFilter(
+                setting.problem(operator),
+                setting.prior,
+                size=size,
+                proposal=kind,
+                rng=np.random.default_rng(1),
+            ).start()
+            tally["value"] = tally["adjoint"] = 0
+            state.analyze(setting.datum)
+            spent[count] = dict(tally)
+        if kind == "bootstrap":
+            assert spent[30] == spent[300] == {"value": size, "adjoint": 0}
+        else:
+            totals = {count: sum(spent[count].values()) for count in spent}
+            assert totals[300] <= 1.2 * totals[30]
+            # The control: a factorization assembles the operator, at one
+            # application of the observation and one of its adjoint for
+            # each datum.
+            setting = ManyData(300)
+            operator, tally = setting.counted()
+            state = ParticleFilter(
+                setting.problem(operator, solver=gi.CholeskySolver()),
+                setting.prior,
+                size=size,
+                proposal=kind,
+                rng=np.random.default_rng(1),
+            ).start()
+            tally["value"] = tally["adjoint"] = 0
+            state.analyze(setting.datum)
+            assert sum(tally.values()) >= 2 * 300
+
+    @pytest.mark.parametrize("rtol", [1e-6, 1e-10])
+    def test_the_optimal_proposal_is_held_to_the_tolerance_its_solver_is_given(
+        self, early, rtol
+    ):
+        """Conjugate gradients at a stated tolerance, against the run a
+        factorization makes: the members and the weights agree to that
+        tolerance times a factor of some hundreds, which the conditioning
+        of the normal operator sets."""
+        mine = particle_filter(early, "optimal", solver=gi.CGSolver(rtol=rtol))(
+            early.data
+        )
+        theirs = particle_filter(early, "optimal")(early.data)
+        for own, other in zip(mine.analyses, theirs.analyses):
+            assert difference(stacked(own), stacked(other)) < 1e3 * rtol
+            assert difference(own.weights, other.weights) < 1e3 * rtol
+
+    def test_the_weights_factorize_nothing(self, dense, monkeypatch):
+        """The error's covariance is not applied at all by the bootstrap
+        weights: they are the misfit, through its precision."""
+        applied = [0]
+        covariance = dense.error.covariance
+
+        def counted(vector):
+            applied[0] += 1
+            return covariance(vector)
+
+        error = gi.GaussianMeasure(
+            dense.data_space,
+            covariance=LinearOperator.self_adjoint(
+                dense.data_space, counted, traits=covariance.traits
+            ),
+            precision=dense.error.precision,
+            expectation=dense.error_mean,
+        )
+        problem = dense.problem_with(dense.operator, error=error)
+        result = ParticleFilter(
+            problem, dense.prior, size=40, rng=np.random.default_rng(3)
+        )(dense.data)
+        assert applied[0] == 0 and result.log_evidence is None
+        reference = particle_filter(dense, size=40, evidence=None)(dense.data)
+        for mine, theirs in zip(result.analyses, reference.analyses):
+            assert np.allclose(mine.log_weights, theirs.log_weights, atol=1e-10)
+        # The evidence is what applies it: once for each datum, for the
+        # determinant in the constant of the density.
+        asked = ParticleFilter(
+            problem, dense.prior, size=40, evidence=True, rng=np.random.default_rng(3)
+        )(dense.data)
+        assert applied[0] > 0
+        assert np.isfinite(asked.log_evidence.value)
+
+    @pytest.mark.parametrize("kind", KINDS)
+    def test_the_default_is_the_run_a_factorization_makes(self, early, kind):
+        """On dense Gram matrices, with no solver given: the same members
+        and weights, to the solver's tolerance. The bootstrap proposal and
+        a ladder solve nothing, and are the same run to the last digit."""
+        mine = particle_filter(early, kind, solver=None)(early.data)
+        theirs = particle_filter(early, kind)(early.data)
+        for own, other in zip(mine.analyses, theirs.analyses):
+            if kind == "optimal":
+                assert difference(stacked(own), stacked(other)) < 1e-6
+                assert np.allclose(own.weights, other.weights, atol=1e-6)
+            else:
+                assert same_ensembles(own, other)
+        assert abs(mine.log_evidence.value - theirs.log_evidence.value) < 1e-6 * abs(
+            theirs.log_evidence.value
+        )
+
+    def test_each_observation_s_solver_conditions_its_proposal(self, early):
+        log, made = [], []
+
+        def factory(normal):
+            made.append(normal)
+            return Recording("made", log)
+
+        forward = early.problem.forward_problems[0]
+        times = early.times
+        problem = AssimilationProblem(
+            early.system,
+            [
+                (times[0], forward, Recording("own", log)),
+                (times[1], forward),
+                (times[2], forward, factory),
+            ],
+            process_error=early.noise,
+            start=early.start,
+        )
+        particle = ParticleFilter(
+            problem,
+            early.prior,
+            size=30,
+            proposal="optimal",
+            solver=Recording("fallback", log),
+            rng=np.random.default_rng(3),
+        )
+        result = particle(early.data)
+        assert [name for name, _ in log] == ["own", "fallback", "made"]
+        assert all(isinstance(operator, NormalOperator) for _, operator in log)
+        # The prior of each inversion is the law of the noise of the
+        # interval, and its operator the observation's.
+        assert made[0] is log[2][1] and made[0].forward is early.operator
+        assert made[0].prior.covariance is early.noise.covariance
+        reference = particle_filter(early, "optimal", size=30)(early.data)
+        for mine, theirs in zip(result.analyses, reference.analyses):
+            assert difference(stacked(mine), stacked(theirs)) < 1e-8
+            assert np.allclose(mine.weights, theirs.weights, atol=1e-8)
+        # A second run builds nothing again.
+        particle(early.data)
+        assert len(log) == 3
+        # The bootstrap proposal solves nothing and reads no solver.
+        del log[:]
+        ParticleFilter(
+            problem,
+            early.prior,
+            size=30,
+            solver=Recording("fallback", log),
+            rng=np.random.default_rng(3),
+        )(early.data)
+        assert log == []
+
+    def test_the_state_space_equations_condition_the_same_proposal(self, early):
+        """``ModelSpace`` solves on the state space, with the precisions of
+        the noise and of the error."""
+        mine = particle_filter(
+            early, "optimal", solver=gi.ModelSpace(gi.CholeskySolver())
+        )(early.data)
+        theirs = particle_filter(early, "optimal")(early.data)
+        for own, other in zip(mine.analyses, theirs.analyses):
+            assert difference(stacked(own), stacked(other)) < 1e-8
+            assert np.allclose(own.weights, other.weights, atol=1e-8)
+        assert abs(mine.log_evidence.value - theirs.log_evidence.value) < 1e-8 * abs(
+            theirs.log_evidence.value
+        )
+
+
+class TestTheEvidenceIsAskedFor:
+    def count_determinants(self, monkeypatch):
+        import pygeoinf.numerics.functional_calculus as calculus
+
+        calls = []
+        original = calculus.log_determinant
+
+        def counted(operator, /, **options):
+            calls.append(options)
+            return original(operator, **options)
+
+        monkeypatch.setattr(calculus, "log_determinant", counted)
+        return calls
+
+    @pytest.mark.parametrize("kind", KINDS)
+    def test_without_it_no_determinant_is_taken(self, early, kind, monkeypatch):
+        calls = self.count_determinants(monkeypatch)
+        for evidence in (None, False):
+            particle = particle_filter(early, kind, evidence=evidence)
+            assert particle.evidence is None
+            result = particle(early.data)
+            assert result.log_evidence is None
+            assert result.log_evidence_increments is None
+            assert particle.start().log_evidence is None
+            assert "no log evidence estimate" in repr(result)
+        assert calls == []
+        asked = particle_filter(early, kind, evidence=True)(early.data)
+        assert len(calls) >= 1
+        assert all(isinstance(i, Estimate) for i in asked.log_evidence_increments)
+        assert asked.log_evidence.standard_error == 0.0
+        # The run does not depend on whether it was asked for.
+        for mine, theirs in zip(result.analyses, asked.analyses):
+            assert same_ensembles(mine, theirs)
+
+    @pytest.mark.parametrize("kind", KINDS)
+    def test_a_stochastic_determinant_gives_an_estimate_with_its_error(
+        self, early, kind, monkeypatch
+    ):
+        """The standard error is that of the determinant in the constant of
+        the likelihood, and of nothing else: the particles are the same
+        particles, and the estimate differs from the one with an exact
+        determinant by the error of the determinants alone."""
+        calls = self.count_determinants(monkeypatch)
+        exact = particle_filter(early, kind)(early.data)
+        del calls[:]
+        options = {
+            "method": "stochastic",
+            "samples": 400,
+            "rng": np.random.default_rng(4),
+        }
+        result = particle_filter(early, kind, evidence=options)(early.data)
+        assert len(calls) == 3 and all(c["method"] == "stochastic" for c in calls)
+        increments = result.log_evidence_increments
+        errors = np.array([increment.standard_error for increment in increments])
+        assert np.all(errors > 0.0)
+        total = result.log_evidence
+        assert total.standard_error == pytest.approx(np.sqrt(np.sum(errors**2)))
+        assert total.value == pytest.approx(sum(i.value for i in increments))
+        assert abs(total.value - exact.log_evidence.value) < 4.0 * total.standard_error
+        assert total.standard_error < 1.0
+        for mine, theirs in zip(result.analyses, exact.analyses):
+            assert same_ensembles(mine, theirs)
+
+    @pytest.mark.parametrize("kind", KINDS)
+    def test_each_observation_s_determinant_has_a_stream_of_its_own(
+        self, early, kind, monkeypatch
+    ):
+        calls = self.count_determinants(monkeypatch)
+        evidence = {"method": "stochastic", "samples": 30}
+        particle_filter(early, kind, evidence=evidence)(early.data)
+        keys = [call["rng"].bit_generator.seed_seq.spawn_key for call in calls]
+        assert len(keys) == 3 == len(set(keys))
+
+    @pytest.mark.parametrize("kind", KINDS)
+    def test_a_stochastic_evidence_is_the_same_each_time_the_filter_is_called(
+        self, early, kind
+    ):
+        """The determinant of each observation's constant is estimated from
+        a stream fixed by a seed, the filter's own or that of a generator
+        given with the evidence's options, and by the observation's place
+        in the record."""
+        evidence = {"method": "stochastic", "samples": 30}
+        particle = particle_filter(early, kind, evidence=evidence)
+        results = [particle(early.data) for _ in range(3)]
+        first = results[0].log_evidence
+        assert first.standard_error > 0.0
+        assert all(same_results(results[0], other) for other in results[1:])
+        assert all(other.log_evidence.value == first.value for other in results[1:])
+        # The filter's seed is the evidence's, unless the options carry one.
+        again = particle_filter(early, kind, evidence=evidence)(early.data)
+        assert again.log_evidence.value == first.value
+        generator = np.random.default_rng(9)
+        before = generator.bit_generator.state
+        seeded = particle_filter(early, kind, evidence={**evidence, "rng": generator})
+        value = seeded(early.data).log_evidence.value
+        assert value != first.value and seeded(early.data).log_evidence.value == value
+        assert generator.bit_generator.state == before
+        # The members and their weights are those of the run above.
+        for mine, theirs in zip(seeded(early.data).analyses, results[0].analyses):
+            assert same_ensembles(mine, theirs)
 
 
 # --------------------------------------------------------------------------- #
@@ -2511,7 +2932,7 @@ class TestReproducibility:
         assert (
             difference(stacked(first.analyses[-1]), stacked(other.analyses[-1])) > 1e-3
         )
-        assert first.log_evidence != other.log_evidence
+        assert first.log_evidence.value != other.log_evidence.value
 
     @pytest.mark.parametrize("kind", KINDS)
     def test_the_result_does_not_depend_on_the_workers(self, early, kind):
@@ -2547,7 +2968,7 @@ class TestReproducibility:
         assert isinstance(particle, Filter)
         state = particle.start()
         assert state.count == 0 and state.time == early.start
-        assert state.next_time == early.times[0] and state.log_evidence == 0.0
+        assert state.next_time == early.times[0] and state.log_evidence.value == 0.0
         assert state.forecast(early.start) is state.measure
         state.analyze(early.data[0])
         ahead = state.forecast(0.6)
@@ -2563,7 +2984,7 @@ class TestReproducibility:
             state.result(),
             particle(early.data),
         )
-        assert state.log_evidence == whole.log_evidence
+        assert state.log_evidence.value == whole.log_evidence.value
         assert same_ensembles(state.forecast(2.5), whole.outputs[1])
         assert whole.output_times == (0.6, 2.5) and whole.times == early.times
         with pytest.raises(ValueError, match="no next one"):
@@ -2592,7 +3013,7 @@ class TestReproducibility:
             plain.forecasts + plain.analyses, asked.forecasts + asked.analyses
         ):
             assert same_ensembles(mine, theirs)
-        assert plain.log_evidence == asked.log_evidence
+        assert plain.log_evidence.value == asked.log_evidence.value
         assert len(asked.outputs) == 7
         # At an observation time the output is the analysis there.
         assert asked.outputs[2] is asked.analyses[0]
@@ -2621,7 +3042,7 @@ class TestReproducibility:
             EnsembleMeasure(early.space, list(rows), log_weights=logs),
         ):
             particle = ParticleFilter(
-                early.problem, prior, rng=np.random.default_rng(1)
+                early.problem, prior, rng=np.random.default_rng(1), evidence=True
             )
             assert particle.size == 30 and particle.prior is prior
             state = particle.start()
@@ -2630,18 +3051,22 @@ class TestReproducibility:
             assert difference(forecast.log_weights, prior.log_weights) < ROUNDING
             assert forecast.is_weighted == prior.is_weighted
         with pytest.raises(ValueError, match="Leave the size out"):
-            ParticleFilter(early.problem, prior, size=31)
+            ParticleFilter(early.problem, prior, size=31, evidence=True)
         # The weights the members start with enter the evidence.
-        skewed = ParticleFilter(early.problem, prior, rng=np.random.default_rng(1))(
-            early.data
-        )
+        skewed = ParticleFilter(
+            early.problem, prior, rng=np.random.default_rng(1), evidence=True
+        )(early.data)
         level = ParticleFilter(
             early.problem,
             EnsembleMeasure(early.space, list(rows)),
             rng=np.random.default_rng(1),
+            evidence=True,
         )(early.data)
         assert same_members(skewed.forecasts[0], level.forecasts[0])
-        assert skewed.log_evidence_increments[0] != level.log_evidence_increments[0]
+        assert (
+            skewed.log_evidence_increments[0].value
+            != level.log_evidence_increments[0].value
+        )
 
     def test_the_seed_is_the_generator_s_next_child_and_not_its_state(self, early):
         drawn_from = np.random.default_rng(9)
@@ -2679,9 +3104,9 @@ class TestOnAStochasticSystem:
             for own, other in zip(mine.analyses, theirs.analyses):
                 assert difference(stacked(own), stacked(other)) < ROUNDING
                 assert difference(own.weights, other.weights) < 1e-8
-            assert abs(mine.log_evidence - theirs.log_evidence) < 1e-8 * abs(
-                mine.log_evidence
-            )
+            assert abs(
+                mine.log_evidence.value - theirs.log_evidence.value
+            ) < 1e-8 * abs(mine.log_evidence.value)
 
     @pytest.mark.parametrize("kind", ["bootstrap", "tempered"])
     def test_a_simulator_that_works_in_place_is_the_pure_one(self, dense, kind):
@@ -2747,11 +3172,13 @@ class TestOnASpaceWithNoCoordinates:
                 ],
             )
             prior = EnsembleMeasure(space, [wrap(row) for row in start])
-            return ParticleFilter(problem, prior, rng=np.random.default_rng(1))(data)
+            return ParticleFilter(
+                problem, prior, rng=np.random.default_rng(1), evidence=True
+            )(data)
 
         opaque = run(OpaqueSpace(metric), Opaque, lambda vector: vector.data)
         plain = run(EuclideanSpace(3), np.array, lambda vector: vector)
-        assert opaque.log_evidence == plain.log_evidence
+        assert opaque.log_evidence.value == plain.log_evidence.value
         assert opaque.resampled == plain.resampled
         for mine, theirs in zip(opaque.analyses, plain.analyses):
             assert np.array_equal(mine.log_weights, theirs.log_weights)
@@ -2795,7 +3222,9 @@ class TestOnAFunctionSpace:
             [(time, LinearForwardProblem(observe, error=error)) for time in (0.5, 1.0)]
         )
         truth = problem.simulate(prior, rng=np.random.default_rng(4))
-        kalman = KalmanFilter(problem, prior, covariance=DenseCovariance())(truth.data)
+        kalman = KalmanFilter(problem, prior, covariance=DenseCovariance(), **EXACT)(
+            truth.data
+        )
         return space, problem, prior, truth.data, kalman
 
     @pytest.mark.parametrize("kind", KINDS)
@@ -2808,7 +3237,12 @@ class TestOnAFunctionSpace:
             dict(tempering=ladder()) if kind == "tempered" else dict(proposal=kind)
         )
         result = ParticleFilter(
-            problem, prior, size=size, rng=np.random.default_rng(0), **options
+            problem,
+            prior,
+            size=size,
+            evidence=True,
+            rng=np.random.default_rng(0),
+            **options,
         )(data)
         for analysis, exact in zip(result.analyses, kalman.analyses):
             trace = np.trace(
@@ -2821,9 +3255,9 @@ class TestOnAFunctionSpace:
             assert abs(
                 analysis.total_variance - trace
             ) < self.CONSTANT * trace / np.sqrt(size)
-        assert abs(result.log_evidence - kalman.log_evidence) < self.EVIDENCE / np.sqrt(
-            size
-        )
+        assert abs(
+            result.log_evidence.value - kalman.log_evidence.value
+        ) < self.EVIDENCE / np.sqrt(size)
         # The control: the prior's own expectation is outside the bound.
         gap = space.norm(
             space.subtract(prior.expectation, kalman.analyses[-1].expectation)
@@ -2894,6 +3328,7 @@ class TestLorenz96:
                     proposal=proposal,
                     ess_fraction=1.0,
                     rng=np.random.default_rng(2),
+                    evidence=True,
                 )(record.data)
                 fractions[proposal].append(
                     np.mean(result.effective_sample_sizes[self.BURN :]) / self.MEMBERS
@@ -2940,19 +3375,116 @@ def flat_error(space, covariance):
 
 
 class TestWhatTheParticleFilterRefuses:
+    def test_a_state_space_solver_the_optimal_proposal_cannot_use_is_refused(
+        self, early
+    ):
+        """Noise that enters through an operator has a covariance of the
+        rank of its input, and no inverse for the equations of the state
+        space: refused when the filter is built, by name, whether the
+        solver is the filter's or an observation's."""
+        inputs = EuclideanSpace(2)
+        enter = LinearOperator.from_matrix(
+            inputs,
+            early.space,
+            np.random.default_rng(0).standard_normal((4, 2)),
+            form="components",
+        )
+        system = AdditiveDrivenSystem(early.system, input_operator=enter)
+        noise = gi.GaussianMeasure.from_covariance_matrix(
+            inputs, np.array([[0.3, 0.1], [0.1, 0.2]]), form="galerkin"
+        )
+        forward = early.problem.forward_problems[0]
+        wrapped = gi.ModelSpace(gi.CholeskySolver())
+        plain = AssimilationProblem(
+            system,
+            [(time, forward) for time in early.times],
+            process_error=noise,
+            start=early.start,
+        )
+        carried = AssimilationProblem(
+            system,
+            [(early.times[0], forward), (early.times[1], forward, wrapped)],
+            process_error=noise,
+            start=early.start,
+        )
+        for problem, solver, index in ((plain, wrapped, 0), (carried, None, 1)):
+            with pytest.raises(ValueError, match="ModelSpace") as refusal:
+                ParticleFilter(
+                    problem, early.prior, size=10, proposal="optimal", solver=solver
+                )
+            message = str(refusal.value)
+            assert f"observation {index}" in message
+            assert "noise added to the state" in message
+            # The same solver without the wrapper is taken, and so is the
+            # wrapped one by the bootstrap proposal, which solves nothing.
+            if solver is not None:
+                ParticleFilter(problem, early.prior, size=10, proposal="optimal")
+            ParticleFilter(problem, early.prior, size=10, solver=solver)
+        result = ParticleFilter(
+            plain,
+            early.prior,
+            size=10,
+            proposal="optimal",
+            solver=gi.CholeskySolver(),
+            rng=np.random.default_rng(1),
+        )(plain.simulate(early.prior, rng=np.random.default_rng(2)).data)
+        assert len(result.analyses) == 3
+
+    def test_a_solver_given_as_a_class_is_refused_by_every_filter(self, early):
+        """A class is callable, and would be taken for a factory and called
+        with an operator: it is refused where the filter is built."""
+        covariance = DenseCovariance()
+        builders = [
+            lambda solver: KalmanFilter(
+                early.problem, early.prior, covariance=covariance, solver=solver
+            ),
+            lambda solver: gi.assimilation.KalmanSmoother(
+                early.problem, early.prior, covariance=covariance, solver=solver
+            ),
+            lambda solver: gi.assimilation.ExtendedKalmanFilter(
+                early.problem, early.prior, covariance=covariance, solver=solver
+            ),
+            lambda solver: EnsembleKalmanFilter(
+                early.problem,
+                early.prior,
+                form="square_root",
+                size=8,
+                solver=solver,
+            ),
+            lambda solver: ParticleFilter(
+                early.problem,
+                early.prior,
+                size=8,
+                proposal="optimal",
+                solver=solver,
+            ),
+        ]
+        for build in builders:
+            with pytest.raises(TypeError, match=r"write CGSolver\(\)"):
+                build(gi.CGSolver)
+            with pytest.raises(TypeError, match="solver= is a str"):
+                build("cholesky")
+            build(gi.CGSolver())
+
     @pytest.mark.parametrize("size", [1, 0, -3, 2.5])
     def test_fewer_than_two_members_are_refused(self, dense, size):
         with pytest.raises(ValueError, match="at least two members"):
-            ParticleFilter(dense.problem, dense.prior, size=size)
+            ParticleFilter(dense.problem, dense.prior, size=size, evidence=True)
 
     def test_the_size_is_required(self, dense):
         with pytest.raises(ValueError, match="pass size="):
-            ParticleFilter(dense.problem, dense.prior)
+            ParticleFilter(dense.problem, dense.prior, evidence=True)
 
     @pytest.mark.parametrize("fraction", [-0.1, 1.5, float("nan"), float("inf")])
     def test_a_fraction_outside_its_range_is_refused(self, dense, fraction):
         with pytest.raises(ValueError, match="between zero") as refusal:
-            ParticleFilter(dense.problem, dense.prior, size=10, ess_fraction=fraction)
+            ParticleFilter(
+                dense.problem,
+                dense.prior,
+                size=10,
+                ess_fraction=fraction,
+                evidence=True,
+            )
         assert "never resamples" in str(refusal.value)
 
     def test_data_with_no_error_have_no_likelihood(self, dense):
@@ -2962,14 +3494,15 @@ class TestWhatTheParticleFilterRefuses:
             process_error=dense.noise,
         )
         with pytest.raises(ValueError, match="no error") as refusal:
-            ParticleFilter(problem, dense.prior, size=10)
+            ParticleFilter(problem, dense.prior, size=10, evidence=True)
         assert "Observation 0" in str(refusal.value)
         assert "error measure" in str(refusal.value)
 
     def test_an_error_with_no_density_is_refused(self, dense):
-        """A measure that can only be drawn from; a Gaussian given by a
-        precision alone; and a Gaussian whose covariance leaves a
-        combination of the data with no error."""
+        """A measure that can only be drawn from has no likelihood. A
+        Gaussian given by its precision alone has one, up to its constant:
+        it is weighed with, and refused only where the evidence is asked
+        for."""
         curved = Operator.from_callables(
             dense.data_space, dense.data_space, lambda x: np.sinh(x)
         )
@@ -2977,65 +3510,127 @@ class TestWhatTheParticleFilterRefuses:
         assert pushed.can_sample and not pushed.has_log_density
         with pytest.raises(TypeError, match="no log density") as refusal:
             ParticleFilter(
-                dense.problem_with(dense.operator, error=pushed), dense.prior, size=10
-            )
-        assert "observation 0" in str(refusal.value)
-        inverse = dense.error.covariance.matrix(form="galerkin")
-        precise = gi.GaussianMeasure(
-            dense.data_space,
-            precision=LinearOperator.from_matrix(
-                dense.data_space,
-                dense.data_space,
-                gram_of(dense.data_space)
-                @ np.linalg.inv(inverse)
-                @ gram_of(dense.data_space),
-                form="galerkin",
-                traits=dense.error.covariance.traits,
-            ),
-        )
-        assert precise.covariance is None
-        with pytest.raises(ValueError, match="no covariance operator"):
-            ParticleFilter(
-                dense.problem_with(dense.operator, error=precise), dense.prior, size=10
-            )
-        singular = flat_error(dense.data_space, np.diag([1.0, 1.0, 0.0]))
-        with pytest.raises(ValueError, match="singular") as refusal:
-            ParticleFilter(
-                dense.problem_with(dense.operator, error=singular), dense.prior, size=10
-            )
-        assert "full rank" in str(refusal.value)
-        # The test is of the matrix in the data space's basis, and the
-        # refusal says both things that make it singular.
-        assert "no error" in str(refusal.value)
-        assert "too far from orthonormal" in str(refusal.value)
-        with pytest.raises(ValueError, match="too far from orthonormal"):
-            ParticleFilter(
-                dense.problem_with(dense.operator, error=singular),
+                dense.problem_with(dense.operator, error=pushed),
                 dense.prior,
                 size=10,
-                proposal="optimal",
+                evidence=True,
             )
+        assert "observation 0" in str(refusal.value)
+        # A Gaussian given by its precision alone has all the weights need,
+        # and not what the evidence needs.
+        precise = gi.GaussianMeasure(
+            dense.data_space,
+            precision=dense.error.precision,
+            precision_factor=dense.error.precision_factor,
+        )
+        assert precise.covariance is None
+        problem = dense.problem_with(dense.operator, error=precise)
+        with pytest.raises(ValueError, match="no covariance operator") as refusal:
+            ParticleFilter(problem, dense.prior, size=10, evidence=True)
+        assert "leave the evidence out" in str(refusal.value)
+        centered = dense.problem_with(
+            dense.operator,
+            error=gaussian(dense.data_space, dense.error_covariance),
+        )
+        data = centered.simulate(dense.prior, rng=np.random.default_rng(5)).data
+        options = dict(size=40, rng=np.random.default_rng(6))
+        mine = ParticleFilter(problem, dense.prior, **options)(data)
+        options = dict(size=40, rng=np.random.default_rng(6))
+        theirs = ParticleFilter(centered, dense.prior, **options)(data)
+        assert mine.log_evidence is None
+        for own, other in zip(mine.analyses, theirs.analyses):
+            assert np.allclose(own.log_weights, other.log_weights, atol=1e-9)
 
-    def test_a_singular_error_is_refused_in_any_units(self, dense):
-        """An error of rank two is refused whether the data are of the
-        order of a millionth or of a million, and an error of full rank
-        whose variances span twelve orders of magnitude is not."""
-        for unit in (1e-6, 1.0, 1e6):
-            singular = flat_error(dense.data_space, unit**2 * np.diag([1.0, 2.0, 0.0]))
-            with pytest.raises(ValueError, match="singular"):
-                ParticleFilter(
-                    dense.problem_with(dense.operator, error=singular),
-                    dense.prior,
-                    size=10,
-                )
+    @pytest.mark.parametrize("unit", [1e-6, 1.0, 1e6])
+    def test_a_gaussian_error_with_no_precision_is_weighed_by_solves(self, dense, unit):
+        """A covariance held as an operator, with no precision, in any
+        units and not centered: the misfit of each member is a solve with
+        the covariance, by the observation's solver, and the weights are
+        those of the same error given with its precision."""
+        covariance = unit**2 * dense.error_covariance
+        mean = unit * dense.error_mean
+        held = gaussian(dense.data_space, covariance, mean)
+        # The same law, drawn the same way, with its covariance as an
+        # operator and nothing else.
+        bare = gi.GaussianMeasure(
+            dense.data_space,
+            covariance=flat_error(dense.data_space, covariance).covariance,
+            expectation=mean,
+            sample=lambda rng: held.sample(rng=rng) - mean,
+        )
+        assert bare.precision is None and held.precision is not None
+        operator = LinearOperator.from_matrix(
+            dense.space, dense.data_space, unit * dense.observe, form="components"
+        )
+        data = [unit * datum for datum in dense.data]
+        log = []
+        for kind in KINDS:
+            for solver, tolerance in (
+                (gi.CholeskySolver(), 1e-9),
+                (Recording("own", log), 1e-9),
+                (None, 1e-5),
+            ):
+                results = [
+                    particle_filter(
+                        dense,
+                        kind,
+                        problem=dense.problem_with(operator, error=error),
+                        solver=solver,
+                        evidence=None,
+                    )(data)
+                    for error in (bare, held)
+                ]
+                for mine, theirs in zip(results[0].analyses, results[1].analyses):
+                    assert np.allclose(mine.weights, theirs.weights, atol=tolerance)
+        # The solver was handed the covariance of the bare error, once for
+        # each of the three observations and for the weights of every kind;
+        # and by the optimal proposal, with either error, the normal
+        # operator of each of the two observations an interval precedes.
+        handed = [operator for _, operator in log]
+        normal = [o for o in handed if isinstance(o, NormalOperator)]
+        others = [o for o in handed if not isinstance(o, NormalOperator)]
+        assert len(normal) == 4 and len(others) == 9
+        expected = bare.covariance.matrix(form="galerkin")
+        for given in others:
+            assert difference(given.matrix(form="galerkin"), expected) < ROUNDING
+        # One solve for each member, in workers or not, to the last digit.
+        runs = [
+            particle_filter(
+                dense,
+                problem=dense.problem_with(operator, error=bare),
+                n_jobs=n_jobs,
+            )(data)
+            for n_jobs in (None, 2)
+        ]
+        assert same_results(runs[0], runs[1])
+
+    def test_an_error_with_a_singular_covariance_raises_what_its_solver_raises(
+        self, dense
+    ):
+        """No precision, and a covariance with a direction of no variance:
+        nothing looks for it, and a factorization of it fails as it does."""
+        flat = flat_error(dense.data_space, np.diag([1.0, 2.0, 0.0]))
+        problem = dense.problem_with(dense.operator, error=flat)
+        with pytest.raises(np.linalg.LinAlgError):
+            particle_filter(dense, problem=problem, evidence=None)(dense.data)
+
+    def test_a_precision_is_taken_where_it_is_given(self, dense):
+        """An error of full rank whose variances span twelve orders of
+        magnitude, with its precision."""
         space = EuclideanSpace(3)
-        wide = gi.GaussianMeasure.from_covariance_matrix(
-            space, np.diag([1e-12, 1.0, 1e12]), form="galerkin"
+        wide = gi.GaussianMeasure.from_standard_deviations(
+            space, np.array([1e-6, 1.0, 1e6])
         )
         operator = LinearOperator.from_matrix(
             dense.space, space, dense.observe, form="components"
         )
-        ParticleFilter(dense.problem_with(operator, error=wide), dense.prior, size=10)
+        problem = AssimilationProblem(
+            dense.system, [(0.5, ForwardProblem(operator, error=wide))]
+        )
+        result = ParticleFilter(problem, dense.prior, size=10, evidence=True)(
+            [np.zeros(3)]
+        )
+        assert np.isfinite(result.log_evidence.value)
 
     def test_set_valued_uncertainties_are_refused(self, dense):
         bounded = AssimilationProblem(
@@ -3044,29 +3639,29 @@ class TestWhatTheParticleFilterRefuses:
             process_error=Ball(dense.space, radius=1.0),
         )
         with pytest.raises(TypeError, match="set"):
-            ParticleFilter(bounded, dense.prior, size=10)
+            ParticleFilter(bounded, dense.prior, size=10, evidence=True)
         with_set = dense.problem_with(
             dense.operator, error=Ball(dense.data_space, radius=1.0)
         )
         with pytest.raises(TypeError, match="set-valued"):
-            ParticleFilter(with_set, dense.prior, size=10)
+            ParticleFilter(with_set, dense.prior, size=10, evidence=True)
 
     def test_a_prior_that_is_no_source_of_members_is_refused(self, dense):
         with pytest.raises(TypeError, match="measure to draw"):
-            ParticleFilter(dense.problem, dense.prior_mean, size=4)
+            ParticleFilter(dense.problem, dense.prior_mean, size=4, evidence=True)
         with pytest.raises(ValueError, match="state space"):
-            ParticleFilter(dense.problem, dense.error, size=4)
+            ParticleFilter(dense.problem, dense.error, size=4, evidence=True)
         no_sampler = gi.GaussianMeasure(dense.space, covariance=dense.prior.covariance)
         assert not no_sampler.can_sample
         with pytest.raises(TypeError, match="cannot be sampled"):
-            ParticleFilter(dense.problem, no_sampler, size=4)
+            ParticleFilter(dense.problem, no_sampler, size=4, evidence=True)
 
     def test_inputs_with_no_uncertainty_are_refused(self, dense):
         unforced = AssimilationProblem(
             AdditiveDrivenSystem(dense.system), dense.problem.observations
         )
         with pytest.raises(ValueError, match="process_error"):
-            ParticleFilter(unforced, dense.prior, size=10)
+            ParticleFilter(unforced, dense.prior, size=10, evidence=True)
 
     def test_a_process_uncertainty_that_cannot_be_drawn_is_refused(self, dense):
         """When the filter is built, and not at its first forecast."""
@@ -3078,22 +3673,49 @@ class TestWhatTheParticleFilterRefuses:
             start=dense.start,
         )
         with pytest.raises(ValueError, match="cannot be sampled") as refusal:
-            ParticleFilter(problem, dense.prior, size=10)
+            ParticleFilter(problem, dense.prior, size=10, evidence=True)
         assert "from 0 to 0.4" in str(refusal.value)
 
-    def test_a_gaussian_error_on_a_data_space_with_no_coordinates_is_refused(
+    def test_a_gaussian_error_on_a_data_space_with_no_coordinates_is_weighed(
         self, dense
     ):
-        opaque = OpaqueSpace(np.ones(3))
+        """Data that do no arithmetic, on a space with a weighted inner
+        product and no component map: the weights are those of the same
+        error on the weighted components."""
+        weights = np.array([1.0, 2.0, 0.5])
+        opaque = OpaqueSpace(weights)
         blind = Operator.from_callables(
             dense.space, opaque, lambda x: Opaque(dense.observe @ x)
         )
-        error = gi.GaussianMeasure(opaque, covariance=LinearOperator.identity(opaque))
+        # Components with covariance R have the covariance operator R G and
+        # the precision R^-1 G^-1.
+        covariance = dense.error_covariance
+        inverse = np.linalg.inv(covariance)
+        definite = Traits.SELF_ADJOINT | Traits.POSITIVE_DEFINITE
+        error = gi.GaussianMeasure(
+            opaque,
+            covariance=LinearOperator.self_adjoint(
+                opaque,
+                lambda y: Opaque(covariance @ (weights * y.data)),
+                traits=definite,
+            ),
+            precision=LinearOperator.self_adjoint(
+                opaque, lambda y: Opaque(inverse @ y.data / weights), traits=definite
+            ),
+        )
         problem = AssimilationProblem(
             dense.system, [(0.5, ForwardProblem(blind, error=error))]
         )
-        with pytest.raises(TypeError, match="coordinate"):
-            ParticleFilter(problem, dense.prior, size=10)
+        datum = np.array([0.3, -0.2, 0.1])
+        result = ParticleFilter(
+            problem, dense.prior, size=30, rng=np.random.default_rng(2)
+        )([Opaque(datum)])
+        rows = stacked(result.forecasts[0])
+        residuals = datum - rows @ dense.observe.T
+        logs = log_normal(residuals, covariance, np.diag(weights))
+        expected = logs - log_sum(logs)
+        assert np.allclose(result.analyses[0].log_weights, expected, atol=1e-9)
+        assert result.log_evidence is None
 
     def test_too_many_data_vectors_are_refused(self, dense):
         particle = particle_filter(dense)
@@ -3102,4 +3724,9 @@ class TestWhatTheParticleFilterRefuses:
         assert "ParticleFilter" in repr(particle) and "bootstrap" in repr(particle)
         assert particle.proposal == "bootstrap" and particle.ess_fraction == 0.5
         assert particle.tempering is None and particle.n_jobs is None
+        assert particle.evidence == {}
+        plain = ParticleFilter(dense.problem, dense.prior, size=4)
+        assert plain.solver is None and plain.evidence is None
+        with pytest.raises(TypeError, match="evidence= is None or False"):
+            ParticleFilter(dense.problem, dense.prior, size=4, evidence="yes")
         assert particle.problem is dense.problem and particle.prior is dense.prior

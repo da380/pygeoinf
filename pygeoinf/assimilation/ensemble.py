@@ -25,14 +25,44 @@ each predicts and ``b_i`` the anomalies of those,
 
 each an operator between Hilbert spaces, the inner products those of the
 state space ``X`` and of the data space ``D``. For a linear observation the
-second is ``P_f`` composed with the adjoint of ``H``, and no adjoint is
-taken to form it: the observation is applied to the members, and that is
-all. An observation that is not linear is used the same way, with the
-ensemble's own cross-covariance standing for ``P_f H*``.
+second is ``P_f`` composed with the adjoint of ``H``, and the third is
+``H P_f H* + R``, and no adjoint is taken to form either: the observation
+is applied to the members, once to each, and that is all. An observation
+that is not linear is used the same way, with the ensemble's own
+cross-covariance standing for ``P_f H*``.
 
-**The analysis is done in the data space**, as the Kalman filter's is:
-``S`` is the only thing inverted. The two forms differ in how the members
-are moved once ``K = P_f H* S^-1`` is in hand.
+**The analysis is done in the data space**, as the Kalman filter's is, and
+with nothing assembled there: ``S`` is an operator, inverted by a solver.
+The solver is the one the observation carries in the problem, or failing
+that the filter's ``solver=``, or failing that conjugate gradients.
+
+* **Without a localization** ``S`` is the sample covariance of the data
+  the members predict plus ``R``, an operator applied through the anomalies
+  ``b_i`` at ``N`` inner products. The observation, linear or not, is used
+  through its values alone: it is applied once to each member, and its
+  adjoint is never taken. For a linear observation this is the analysis of
+  the library's linear Gaussian inversion with the Gaussian of the members'
+  mean and sample covariance as its prior, whose normal operator is this
+  ``S``.
+* **With a localization** the analysis is that inversion itself,
+  :class:`~pygeoinf.inference.gaussian.LinearGaussianInversion` with the
+  Gaussian of the members' mean and tapered covariance as its prior. ``S``
+  is its normal operator, ``H P_f H* + R``, applied at one application each
+  of ``H``, of its adjoint and of the tapered covariance, and
+  ``K = P_f H* S^-1`` its Kalman operator. This is the one analysis of an
+  ensemble that takes the adjoint of an observation, which a localization
+  therefore needs the observation to have.
+
+Without a localization the cross-covariance is of low rank,
+``P_f H* = A B* / (N - 1)`` with ``A`` and ``B`` the maps from weights to the
+combinations of the ``a_i`` and of the ``b_i`` they give, and the Kalman
+operator is applied through it: the ``b_i`` are written on ``r`` vectors
+``q_k`` of the data space that span them, ``r`` no more than the smaller of
+the number of data and of the members less one, and ``K v`` is then a
+combination of ``r`` vectors of the state space with the weights
+``(S^-1 q_k, v)_D``.
+
+The two forms differ in how the members are moved once ``K`` is in hand.
 
 * The **stochastic** form gives every member its own perturbed data. With
   ``e_i`` a draw of the observation's error,
@@ -43,29 +73,50 @@ are moved once ``K = P_f H* S^-1`` is in hand.
 * The **square-root** form moves the mean and the anomalies separately and
   draws nothing. The mean is moved by ``K`` applied to the innovation, and
   the anomalies are recombined among themselves, ``a_i <- sum_k a_k T_ki``
-  with ``T`` the symmetric square root of ``I - B* S^-1 B / (N - 1)``,
-  ``B`` being the map from weights to the combination of the ``b_i`` they
-  give. Given its forecast ensemble, the analysis ensemble then has exactly
-  the expectation and the covariance of the Kalman analysis,
-  ``P_f - K S K*``. This is the ensemble transform filter, written with
-  ``S^-1`` in place of the inverse of ``R`` so that it shares the data-space
-  solve and asks for no inverse of ``R``.
+  with ``T`` the symmetric square root of ``I - E``,
+  ``E = B* S^-1 B / (N - 1)``. Given its forecast ensemble, the analysis
+  ensemble then has exactly the expectation and the covariance of the
+  Kalman analysis, ``(I - K H) P_f``. This is the ensemble transform
+  filter, written with ``S^-1`` in place of the inverse of ``R`` so that it
+  shares the data-space solve and asks for no inverse of ``R``. ``E`` has
+  rank at most ``r`` and is never formed: its eigenpairs come from an ``r``
+  by ``r`` matrix. And since ``E (I - E) = B* S^-1 R S^-1 B / (N - 1)``, an
+  eigenvalue of ``I - E`` that is small is taken from the error and not as
+  one less a number near one: it is accurate where the data are nearly
+  exact, and zero where they are exact.
 
-**The innovation covariance has to be invertible, and data with no error
-are taken only where it is.** With no localization the ensemble's part of
-``S`` has rank at most ``N - 1``, and no more than the number of directions
-in which the members' predictions of the data differ. An error whose
-covariance has full rank makes ``S`` invertible whatever the ensemble.
-Without one, an analysis can be made when there are no more data than
-``N - 1`` and the members predict them independently, and every member of
-it then predicts the data exactly; with more data, or an ensemble that does
-not tell them apart, ``S`` is singular and the analysis is refused, in
-either form, with the remedies named. The test is made before anything is
-factorized, on ``S`` with each datum scaled by its own standard deviation,
-so it is the same test in any units: ``S`` is refused when the smallest
-eigenvalue of that matrix is no more than ``1e-12`` of the largest. Rounding
-leaves of a zero eigenvalue about one part in ``1e16``, of either sign, and
-a solve through an eigenvalue at the threshold keeps under four digits.
+**What an analysis costs** is counted in solves with ``S``, each a number
+of applications of it that the solver and the conditioning of ``S`` set:
+``r`` of them, one for each ``q_k``, and one more for the evidence where it
+is asked for. That is never more than the members less one, whatever the
+number of data, and the observation itself is applied ``N`` times. The
+vector operations beside the solves grow as ``N r``, and the small
+matrices are ``r`` by ``N`` and ``r`` by ``r``: with fewer data than
+members nothing is of the size of the members squared, and with at least
+as many data as members those matrices are, as an ensemble transform's
+are. Under a localization the
+covariance has full rank, and the solves and the applications of the tapered
+covariance to the observation's adjoint are as many as the data or as the
+members, whichever are fewer; each application of the tapered covariance,
+those inside ``S`` included, is ``N`` applications of the correlation, made
+one after another whatever ``n_jobs`` is. A
+solver that factorizes assembles ``S``, at one application of it for each
+datum, and every solve is then a back-substitution.
+
+**Data with no error are taken where the solver can invert** ``S``. With no
+localization the ensemble's part of ``S`` has rank at most ``N - 1``, and
+no more than the number of directions in which the members' predictions of
+the data differ. An error whose covariance has full rank makes ``S``
+invertible whatever the ensemble. Without one, an analysis can be made when
+there are no more data than ``N - 1`` and the members predict them
+independently, and every member of it then predicts the data exactly; with
+more data, or an ensemble that does not tell them apart, ``S`` is singular.
+A singular ``S`` is not looked for: nothing is assembled that would show
+it, and what it does depends on the solver, as the notes of
+:mod:`pygeoinf.assimilation` say. The vectors the solves are made for lie
+within the span of the members' predictions, so where exact data are
+consistent with a singular ``S``, as when the members do not tell two data
+apart and the data agree, conjugate gradients solve it.
 
 **What a small ensemble gets wrong, and the two remedies.** ``P_f`` has rank
 at most ``N - 1``, and its entries carry a sampling error of relative size
@@ -81,7 +132,8 @@ there, and lets an observation move the state far from where it was made.
 * **Localization** (:class:`Localization`) tapers the ensemble's covariance
   with a correlation function, as a Schur product of the two kernels, so
   that what the ensemble claims about distant places is cut off. It applies
-  to the stochastic form. The square-root form cannot honor it: its
+  to the stochastic form with linear observations. The square-root form
+  cannot honor it: its
   analysis is a recombination of the forecast anomalies, which span at most
   ``N - 1`` directions, and the tapered covariance has full rank, so no
   recombination has the tapered analysis covariance. It refuses a
@@ -89,12 +141,19 @@ there, and lets an observation move the state far from where it was made.
   operator alone and returned an ensemble that does not have the covariance
   it reports.
 
-**The evidence is an estimate.** Each increment is the log density of an
-observation's data under the Gaussian with the forecast ensemble's
-predicted mean and ``S``: the Gaussian approximation of the forecast, from
-``N`` members. It carries the sampling error of both moments and, for a
-problem that is not linear and Gaussian, the error of the approximation; it
-is not the evidence of the record, and it comes with no standard error.
+**The evidence is an estimate, computed when it is asked for.** Given
+``evidence=``, each increment is the log density of an observation's data
+under the Gaussian with the forecast ensemble's predicted mean and ``S``:
+the Gaussian approximation of the forecast, from ``N`` members. It carries
+the sampling error of both moments and, for a problem that is not linear
+and Gaussian, the error of the approximation; it is not the evidence of the
+record. It is returned as an
+:class:`~pygeoinf.numerics.randomized.Estimate`, whose standard error is
+that of the log-determinant of ``S`` where it was estimated and zero where
+it was exact, and says nothing of the ensemble's sampling error. A
+log-determinant that is estimated draws from a stream fixed by the filter's
+seed and by the observation's place in the record, as every other draw of
+a run does.
 
 **Draws are reproducible and independent of the workers.** A filter takes a
 generator when it is built, spawns one seed from it, and keeps no generator:
@@ -133,22 +192,40 @@ from numpy.random import Generator, SeedSequence, default_rng
 from ..algebra.diagonal import DiagonalLinearOperator
 from ..algebra.operators import LinearOperator, Operator, require_coordinates
 from ..algebra.spaces import (
-    EuclideanSpace,
+    CoordinateSpace,
     HilbertModule,
     HilbertSpace,
     resolve_rng,
 )
-from ..inference.problem import ForwardProblem
-from ..numerics.solvers import CholeskySolver, resolve_solver
+from ..inference.gaussian import LinearGaussianInversion
+from ..inference.problem import ForwardProblem, LinearForwardProblem
+from ..numerics.randomized import Estimate
+from ..numerics.solvers import ModelSpace, resolve_solver
 from ..parallel import parallel_map
+from ..probability.absolutely_continuous import combine_log_normalizer
 from ..probability.base import ProbabilityMeasure
 from ..probability.gaussian import GaussianMeasure
-from ..sampling.population import _systematic
+from ..sampling.population import systematic
 from ..symmetric_space.base import SymmetricSpace
 from ..traits import Traits
-from .covariance import _combinations, _fast, _require_invertible
-from .kalman import Filter, FilterResult, FilterState
-from .problem import AssimilationProblem
+from .covariance import (
+    _combinations,
+    _evidence_at,
+    _evidence_options,
+    _evidence_seed,
+    _fast,
+    _is_finite,
+    _total,
+)
+from .kalman import (
+    Filter,
+    FilterResult,
+    FilterState,
+    _evidence_text,
+    _observation_solver,
+    _require_errors_for_evidence,
+)
+from .problem import AssimilationProblem, _require_solver
 from .systems import _forward_interval
 
 __all__ = [
@@ -178,6 +255,9 @@ _UNIT = 1.0e-8
 #: direction of its anomalies is a number between zero and one. Below this
 #: it is rounding, and the direction is left alone.
 _NEGLIGIBLE = 1.0e-14
+#: At or above this share, what the analysis leaves is taken from the
+#: observation's error, and below it as one less the share.
+_MOSTLY = 0.5
 
 #: What each stream of a run is for: the members' start; the forecast of a
 #: cycle, to the time of its observation; the perturbed data of an analysis;
@@ -407,8 +487,6 @@ class EnsembleMeasure(ProbabilityMeasure):
         analysis rests on. It holds the anomalies as its covariance factor,
         so it can be drawn from.
         """
-        if self._log_weights is None:
-            return GaussianMeasure.from_samples(self._domain, self._members)
         return GaussianMeasure(
             self._domain,
             expectation=self._mean,
@@ -421,36 +499,15 @@ class EnsembleMeasure(ProbabilityMeasure):
         to the combination of the anomalies they weight, each anomaly scaled
         by the root of its share. On a space whose arithmetic runs on
         components the scaled anomalies are held as one array, and an
-        application is one product with it.
+        application, to one vector or to a block of them, is a product with
+        it.
         """
-        domain, anomalies = self._domain, self.anomalies
-        scales = np.sqrt(self._shares)
-        if _fast(domain):
-            columns = domain.components_of(anomalies) * scales
-            lowered = domain.apply_gram_to_columns(columns)
-
-            def value(coefficients: np.ndarray) -> Any:
-                return domain.from_components(columns @ coefficients)
-
-            def adjoint(vector: Any) -> np.ndarray:
-                return lowered.T @ domain.to_components(vector)
-
-        else:
-
-            def value(coefficients: np.ndarray) -> Any:
-                result = domain.zero()
-                for weight, anomaly in zip(scales * coefficients, anomalies):
-                    result = domain.axpy(float(weight), anomaly, result)
-                return result
-
-            def adjoint(vector: Any) -> np.ndarray:
-                return scales * np.array(
-                    [domain.inner_product(anomaly, vector) for anomaly in anomalies]
-                )
-
-        return LinearOperator.from_callables(
-            EuclideanSpace(len(anomalies)), domain, value, adjoint=adjoint
-        )
+        domain = self._domain
+        scaled = [
+            domain.scale(float(scale), anomaly)
+            for scale, anomaly in zip(np.sqrt(self._shares), self.anomalies)
+        ]
+        return LinearOperator.from_vectors(domain, scaled)
 
     @property
     def covariance(self) -> LinearOperator:
@@ -513,7 +570,7 @@ class EnsembleMeasure(ProbabilityMeasure):
         """
         if self._log_weights is None:
             return self
-        chosen = _systematic(self.weights, resolve_rng(rng))
+        chosen = systematic(self.weights, rng=resolve_rng(rng))
         return EnsembleMeasure(self._domain, [self._members[i] for i in chosen])
 
     def push_forward(self, operator: Operator) -> "EnsembleMeasure":
@@ -577,13 +634,16 @@ class Localization:
     ``M_i^*`` its adjoint in the space's own inner product. It is the
     covariance of ``sum_i a_i z_i / sqrt(N - 1)`` for independent draws
     ``z_i`` of that measure, so it is self-adjoint and positive semidefinite
-    whenever ``C`` is, in any metric. A filter applies it to the adjoint of
-    the observation, one vector for each datum, which gives the tapered
-    ``P_f H*``, and observes the result, which gives the tapered
-    ``H P_f H*``. Any linear observation is taken, an average or an integral
-    as much as a point value, and no location is asked of a datum. One
-    application costs ``N`` of ``C``, so an analysis of ``m`` data costs
-    ``N m`` of them.
+    whenever ``C`` is, in any metric. A filter gives it to the linear
+    Gaussian inversion of an observation as the covariance of its prior, so
+    that the tapered ``P_f H*`` and the tapered ``H P_f H*`` are the
+    inversion's own, applied and not assembled. Any linear observation is
+    taken, an average or an integral as much as a point value, and no
+    location is asked of a datum. One application costs ``N`` of ``C``. An
+    analysis makes one for each iteration of each of its solves, which are
+    as many as the data or the members, whichever are fewer, and as many
+    again to move the members; with a solver that factorizes, one for each
+    datum in place of those of the solves.
 
     **How far it is the product of the kernels.** Applied to the representer
     of evaluation at ``y``, the operator gives the function
@@ -770,76 +830,164 @@ class Localization:
         return f"Localization({self._operator!r})"
 
 
-def _remedies(
-    size: int,
-    count: int,
-    error: ProbabilityMeasure | None,
-    localization: Localization | None,
-    /,
-) -> str:
-    """What to do about a singular ``S``, for an ensemble of *size* members
-    and an observation of *count* data."""
-    carried = (
-        "no error"
-        if error is None
-        else "an error whose covariance does not make up the rest: it lacks "
-        "rank, or is too small beside the ensemble's spread of the data to "
-        "survive the rounding of the sum"
-    )
-    cure = "Give the observation an error, with a covariance of full rank"
-    if localization is not None:
-        # A tapered covariance is not held to the rank of the ensemble.
-        return (
-            f"The observation has {count} data and {carried}. {cure}; or "
-            "leave out the data that repeat what the others say."
+def _pairings(
+    space: HilbertSpace, first: Sequence[Any], second: Sequence[Any], /
+) -> np.ndarray:
+    """The matrix of the inner products of each of some vectors with each
+    of some others."""
+    if _fast(space):
+        return space.components_of(first).T @ space.apply_gram_to_columns(
+            space.components_of(second)
         )
-    return (
-        f"The {size} members give their part of S a rank of at most "
-        f"{size - 1}, in the directions the data they predict differ in. "
-        f"The observation has {count} data and {carried}. {cure}; or observe "
-        f"no more than {size - 1} data, the members less one, that the "
-        "members predict independently; or use a larger ensemble."
+    return np.array(
+        [[space.inner_product(u, v) for v in second] for u in first], dtype=float
     )
+
+
+def _sample_covariance(
+    space: HilbertSpace, anomalies: Sequence[Any], /
+) -> LinearOperator:
+    """``1/(N-1) sum_i b_i (b_i, .)``, the sample covariance of vectors with
+    the given anomalies, applied through them and never assembled."""
+    weight = 1.0 / (len(anomalies) - 1)
+    if _fast(space):
+        columns = space.components_of(anomalies)
+        lowered = space.apply_gram_to_columns(columns)
+
+        def value(vector: Any) -> Any:
+            return space.from_components(
+                weight * (columns @ (lowered.T @ space.to_components(vector)))
+            )
+
+    else:
+
+        def value(vector: Any) -> Any:
+            image = space.zero()
+            for anomaly in anomalies:
+                share = weight * float(space.inner_product(anomaly, vector))
+                image = space.axpy(share, anomaly, image)
+            return image
+
+    return LinearOperator.self_adjoint(space, value, traits=_COVARIANCE)
+
+
+def _frame(
+    space: HilbertSpace, spread: Sequence[Any], /
+) -> tuple[list[Any], np.ndarray]:
+    """Vectors ``q_k`` of a data space and a matrix ``T`` with each of the
+    anomalies given equal to ``sum_k T[k, i] q_k``, the ``q_k`` within the
+    span of the anomalies and as few as span it: no more than the smaller
+    of the dimension of the space and the number of anomalies less one.
+
+    The anomalies sum to zero, so all but the last of them span them all,
+    and ``T`` is then the identity beside a column of minus ones. Where the
+    space has coordinates and fewer dimensions than that, the ``q_k`` are
+    instead the left singular vectors of the anomalies' components, each
+    component first scaled to the size the anomalies have along it, so that
+    data in units far apart are framed as well as any; ``T`` holds the
+    singular values times the right singular vectors, and a singular value
+    that is rounding beside the largest is dropped with its vector.
+
+    Either way every ``q_k`` is a combination of the anomalies. With no
+    error on the data the ensemble's ``S`` has no range beyond their span,
+    and a solve with it for a vector outside that span has no solution:
+    a frame of the space's basis vectors would ask for one wherever the
+    members do not tell the data apart.
+    """
+    count = len(spread)
+    if isinstance(space, CoordinateSpace) and space.dim < count - 1:
+        components = space.components_of(spread)
+        sizes = np.sqrt(np.mean(components**2, axis=1))
+        sizes[~(sizes > 0.0)] = 1.0
+        left, singular, right = np.linalg.svd(
+            components / sizes[:, None], full_matrices=False
+        )
+        floor = np.finfo(float).eps * max(components.shape) * float(singular[0])
+        kept = singular > floor
+        frame = space.vectors_from(sizes[:, None] * left[:, kept])
+        return list(frame), singular[kept, None] * right[kept]
+    weights = np.hstack([np.identity(count - 1), -np.ones((count - 1, 1))])
+    return list(spread[:-1]), weights
+
+
+def _basis(
+    space: CoordinateSpace, spread: Sequence[Any], /
+) -> tuple[list[Any], list[Any]]:
+    """The basis vectors of a data space, each scaled to the size some
+    anomalies have along it, and the vectors dual to them: ``(q^k, q_l)`` is
+    one for ``k == l`` and zero otherwise, so that the coefficient of
+    ``q_k`` in a vector ``y`` is ``(q^k, y)``."""
+    components = space.components_of(spread)
+    sizes = np.sqrt(np.mean(components**2, axis=1))
+    sizes[~(sizes > 0.0)] = 1.0
+    frame, dual = [], []
+    for index, size in enumerate(sizes):
+        unit = np.zeros(space.dim)
+        unit[index] = 1.0
+        frame.append(space.from_components(float(size) * unit))
+        dual.append(space.from_components(space.solve_gram(unit) / float(size)))
+    return frame, dual
 
 
 class _EnsembleUpdate:
-    """One analysis of an ensemble, in the data space.
+    """One analysis of an ensemble, in the data space, with nothing
+    assembled there.
 
-    Everything is formed from the members' predicted data. With ``Y`` the
-    components of their anomalies as columns, ``Gamma`` the Gram matrix of
-    the data space and ``B = Gamma Y``, so that ``B[j, i]`` is the inner
-    product of the basis vector ``e_j`` of the data space with the anomaly
-    ``i``:
+    With ``a_i`` the anomalies of the members, ``b_i`` those of the data
+    they predict, ``S`` the innovation covariance and ``K`` the Kalman
+    operator:
 
-    * the **cross vectors** ``g_j = P_f H* e_j`` are the combinations of the
-      state anomalies with weights ``B[j, :] / (N - 1)``, or, with a
-      localization, the tapered covariance applied to ``H* e_j``;
-    * ``S`` has component matrix ``Y B^T / (N - 1) + R``, or the components
-      of ``H g_j`` as columns plus ``R``, and Galerkin matrix ``Gamma``
-      times that;
-    * with ``M`` the inverse of the Galerkin matrix, the Kalman operator
-      takes a data vector of components ``v`` to the combination of the
-      ``g_j`` with weights ``M Gamma v``.
+    * **without a localization** ``S`` is the sample covariance of the
+      predicted data plus the error's, applied through the ``b_i`` and
+      inverted by the solver given. The observation is applied once to each
+      member and its adjoint is not taken, whether it is linear or not;
+    * **with a localization** ``S`` is the normal operator of the linear
+      Gaussian inversion whose prior is the Gaussian of the ensemble's mean
+      and tapered covariance, and ``S^-1`` the inverse its solver made.
 
-    The square-root form needs the symmetric root of
-    ``I - E``, ``E = B^T M B / (N - 1)``, an ``N`` by ``N`` matrix of rank at
-    most the number of data. It is never formed. With ``M = L L^T`` and
-    ``A = B^T L / sqrt(N - 1)``, ``E = A A^T``, and the small matrix
-    ``A^T A`` is ``I - L^T R L`` with ``R`` the Galerkin matrix of the
-    error's covariance, because ``L^T`` times the Galerkin matrix of ``S``
-    times ``L`` is the identity. So the eigenpairs ``(w_k, v_k)`` of
-    ``L^T R L`` give those of ``E`` as ``1 - w_k`` and
-    ``u_k = A v_k / |A v_k|``, and the root is
-    ``I + sum_k (sqrt(w_k) - 1) u_k u_k^T``. Taking ``w_k`` from the error
-    and not as one less an eigenvalue of ``E`` keeps it accurate where the
-    data are nearly exact, and makes it zero where they are exact and ``S``
-    can still be inverted. A singular ``S`` is refused before it is
-    factorized: more exact data than members less one, or members that do
-    not tell the data apart. The
-    anomalies recombined by ``u_k`` are combinations of the cross vectors,
-    so the whole analysis costs a number of vector operations that grows as
-    the members times the data, and nothing grows as the square of the
-    members.
+    **The Kalman operator is applied through a frame.** The cross-covariance
+    of the ensemble is ``P_f H* = A B* / (N - 1)``, with ``A`` and ``B`` the
+    maps from weights to the combinations of the ``a_i`` and of the ``b_i``
+    they give. The ``b_i`` are written on a frame of ``r`` vectors ``q_k``
+    of the data space within their span, ``b_i = sum_k T_ki q_k``, with
+    ``r`` no more than the smaller of the number of data and of the members
+    less one (:func:`_frame`), and then
+
+    .. code-block:: text
+
+        K v = sum_k g_k (w_k, v),     w_k = S^-1 q_k,
+              g_k = 1/(N-1) sum_i T_ki a_i,
+
+    at ``r`` solves, whatever the number of data, and vector operations that
+    grow as ``N r``. For a linear observation this is the Kalman operator
+    ``P_f H* S^-1`` of the inversion with the ensemble's Gaussian as its
+    prior. With a localization the tapered covariance is
+    of full rank and has no such factors. With fewer data than members the
+    Kalman operator is then applied through the basis ``q_k`` of the data
+    space, ``g_k = P_f H* q_k`` and ``w_k = S^-1 q^k`` with the ``q^k`` dual
+    to the ``q_k``: one application of the tapered covariance and one solve
+    for each datum. Otherwise the inversion's Kalman operator is applied to
+    one vector at a time, at one of each for each member.
+
+    The stochastic form applies ``K`` to each member's perturbed innovation.
+    The square-root form applies it to the innovation of the mean and
+    recombines the anomalies by the symmetric root of ``I - E``, with
+    ``E = B* S^-1 B / (N - 1) = T^T C T / (N - 1)`` and ``C`` the ``r`` by
+    ``r`` matrix of the ``(q_k, w_l)``: of rank at most ``r``, its
+    eigenvalues the share of the ensemble's variance the analysis removes
+    along each of its eigenvectors ``u_k``. They are found from an ``r`` by
+    ``r`` matrix, through the triangular factor of ``T^T``, an ``N`` by
+    ``r`` matrix: of the size of the members squared only where the data
+    are at least as many as the members. What is left along ``u_k``,
+    ``w_k``, is one less the share. Where the share is most of the variance
+    it is taken instead from ``E (I - E)``, which is ``T^T F T / (N - 1)``
+    with ``F`` the matrix of the ``(w_k, R w_l)``: from the error, which
+    keeps it accurate where the data are nearly exact and makes it zero
+    where they are exact. Directions whose shares are all nearly one have
+    shares equal to rounding, and ``E`` does not tell them apart as well as
+    what is left of them needs, so ``I - E`` is formed on their span as one
+    small matrix and its own eigenvectors are the ``u_k`` there. The root
+    is ``I + sum_k (sqrt(w_k) - 1) u_k u_k^T``.
     """
 
     def __init__(
@@ -852,122 +1000,193 @@ class _EnsembleUpdate:
         form: str,
         localization: Localization | None,
         solver: Any,
+        evidence: dict[str, Any] | None,
         rng: Generator,
         n_jobs: int | None,
     ) -> None:
-        from ..numerics.functional_calculus import log_determinant
-
+        """
+        Raises:
+            ValueError: if the data, or the data a member predicts, are not
+                finite.
+        """
         space = forecast.domain
         observe = forward_problem.forward_operator
         data_space = observe.codomain
         members, anomalies = forecast.members, forecast.anomalies
         size = len(members)
-        gram = data_space.apply_gram_to_columns
-
+        if not _is_finite(data_space, data):
+            raise ValueError(
+                "The data of the observation are not finite: a NaN or an "
+                "infinity among them. An analysis conditions on numbers."
+            )
         predicted = parallel_map(observe, members, n_jobs=n_jobs)
-        center = data_space.sample_expectation(predicted)
-        spread = data_space.components_of(
-            [data_space.subtract(value, center) for value in predicted]
-        )
-        paired = gram(spread)
-
+        bad = sum(not _is_finite(data_space, value) for value in predicted)
+        if bad:
+            raise ValueError(
+                f"The data predicted from {bad} of {size} members are not "
+                "finite: the forecast, or what the observation makes of it, "
+                "has overflowed or is not a number."
+            )
         error = forward_problem.error_measure if forward_problem.has_error else None
-        if localization is None:
-            cross = None
-            matrix = spread @ paired.T / (size - 1)
-        else:
-            basis = [data_space.basis_vector(j) for j in range(data_space.dim)]
-            sensed = observe.adjoint.apply_block(basis, n_jobs=n_jobs)
-            tapered = localization.covariance(anomalies)
-            cross = parallel_map(tapered, sensed, n_jobs=n_jobs)
-            matrix = data_space.components_of(observe.apply_block(cross, n_jobs=n_jobs))
+        center = data_space.sample_expectation(predicted)
+        spread = [data_space.subtract(value, center) for value in predicted]
         expected = center
-        noise = np.zeros((data_space.dim, data_space.dim))
         if error is not None:
-            noise = error.covariance.matrix(form="components")
-            matrix = matrix + noise
             expected = data_space.add(center, error.expectation)
-        galerkin = gram(matrix)
-        galerkin = 0.5 * (galerkin + galerkin.T)
-        _require_invertible(
-            galerkin, _remedies(size, data_space.dim, error, localization)
-        )
-        normal = LinearOperator.from_matrix(
-            data_space,
-            data_space,
-            galerkin,
-            form="galerkin",
-            traits=_DEFINITE,
-        )
-        inverse = resolve_solver(solver, normal, default=CholeskySolver())(normal)
-        # The inverse of the Galerkin matrix, read from the inverse the
-        # solver made so that a pseudo-inverse stays one.
-        weights = data_space.solve_gram_to_columns(
-            inverse.matrix(form="components").T
-        ).T
-        weights = 0.5 * (weights + weights.T)
-
-        if cross is None:
-            cross = _combinations(space, anomalies, paired.T / (size - 1))
-
-        def kalman(columns: np.ndarray) -> list[Any]:
-            """The Kalman operator applied to data vectors given as columns
-            of components."""
-            return _combinations(space, cross, weights @ gram(columns))
-
         innovation = data_space.subtract(data, expected)
-        residual = data_space.to_components(innovation)
-        lowered = gram(residual[:, None])[:, 0]
-        misfit = float(lowered @ weights @ lowered)
-        volume = log_determinant(normal, method="dense").value
-        self.log_evidence = -0.5 * (
-            misfit + volume + data_space.dim * math.log(2.0 * math.pi)
-        )
+
         self.forecast = forecast
         self.innovation = innovation
-        self.normal = normal
-        self.cross_vectors = tuple(cross)
         self.perturbations: tuple = ()
+        self.log_evidence: Estimate | None = None
+
+        inversion: LinearGaussianInversion | None = None
+        if localization is not None:
+            # The inversion of the observation with the tapered Gaussian as
+            # its prior: S is its normal operator, H P_f H* + R, and the
+            # one place an ensemble analysis takes an adjoint.
+            gaussian = GaussianMeasure(
+                space,
+                expectation=forecast.expectation,
+                covariance=localization.covariance(anomalies),
+                unsafe=True,
+            )
+            problem = forward_problem
+            if not isinstance(problem, LinearForwardProblem):
+                problem = LinearForwardProblem(observe, error=error)
+            inversion = LinearGaussianInversion(problem, gaussian, solver=solver)
+            normal: LinearOperator = inversion.normal_operator
+            inverse = inversion.inverse_normal_operator
+        else:
+            # S from the data the members predict, and nothing else: for a
+            # linear observation it is H P_f H* + R, with no adjoint taken.
+            normal = _sample_covariance(data_space, spread)
+            if error is not None:
+                normal = normal + error.covariance
+            normal = normal.with_traits(_DEFINITE)
+            inverse = resolve_solver(solver, normal)(normal)
+        self.normal = normal
+
+        if evidence is not None:
+            if inversion is not None:
+                self.log_evidence = inversion.log_evidence(data, **evidence)
+            else:
+                from ..numerics.functional_calculus import log_determinant
+
+                misfit = float(
+                    data_space.inner_product(innovation, inverse(innovation))
+                )
+                constant = misfit + data_space.dim * math.log(2.0 * math.pi)
+                volume = log_determinant(normal, **evidence)
+                self.log_evidence = combine_log_normalizer(
+                    [(-0.5, constant), (-0.5, volume)]
+                )
+
+        if localization is not None and not (
+            isinstance(data_space, CoordinateSpace) and data_space.dim < size
+        ):
+            # A tapered covariance is of full rank, and with no fewer
+            # members than data it is applied once for each member: the
+            # inversion's Kalman operator, one vector at a time. A block of
+            # them through a covariance held as members would be a matrix
+            # of the members by the members.
+            kalman = inversion.kalman_operator
+
+            def moves(vectors: Sequence[Any]) -> list[Any]:
+                return parallel_map(kalman, vectors, n_jobs=n_jobs)
+
+        elif localization is not None:
+            # Fewer data than members: the Kalman operator through the
+            # basis of the data space, K v = sum_k g_k (w_k, v) with
+            # g_k = P_f H* q_k and w_k = S^-1 q^k, the q^k dual to the q_k.
+            # One application of the tapered covariance and one solve for
+            # each datum, where each member would have cost as much.
+            frame, dual = _basis(data_space, spread)
+            solved = parallel_map(inverse, dual, n_jobs=n_jobs)
+            tapered = gaussian.covariance
+            cross = parallel_map(
+                lambda vector: tapered(observe.adjoint(vector)), frame, n_jobs=n_jobs
+            )
+
+            def moves(vectors: Sequence[Any]) -> list[Any]:
+                return _combinations(
+                    space, cross, _pairings(data_space, solved, vectors)
+                )
+
+        else:
+            frame, weights = _frame(data_space, spread)
+            solved = parallel_map(inverse, frame, n_jobs=n_jobs)
+            cross = (
+                _combinations(space, anomalies, weights.T / (size - 1)) if frame else []
+            )
+
+            def moves(vectors: Sequence[Any]) -> list[Any]:
+                # Members that all predict the same data have no frame: the
+                # ensemble sees nothing the data could move.
+                if not frame:
+                    return [space.zero() for _ in vectors]
+                return _combinations(
+                    space, cross, _pairings(data_space, solved, vectors)
+                )
 
         if form == "stochastic":
             draws = [data_space.zero() for _ in members]
             if error is not None:
-                draws = [error.sample(rng=stream) for stream in rng.spawn(size)]
+                draws = parallel_map(
+                    lambda stream: error.sample(rng=stream),
+                    rng.spawn(size),
+                    n_jobs=n_jobs,
+                )
                 self.perturbations = tuple(draws)
-            departures = data_space.components_of(
-                [
-                    data_space.subtract(data_space.subtract(data, value), draw)
-                    for value, draw in zip(predicted, draws)
-                ]
-            )
+            departures = [
+                data_space.subtract(data_space.subtract(data, value), draw)
+                for value, draw in zip(predicted, draws)
+            ]
             moved = [
                 space.add(member, change)
-                for member, change in zip(members, kalman(departures))
+                for member, change in zip(members, moves(departures))
             ]
         else:
             # The mean by the Kalman operator on the innovation; the
             # anomalies by the symmetric root of I - E, through the
             # eigenpairs of E that are not zero. Every anomaly of the data
-            # sums to zero over the members, so each u_k does, and the
-            # recombined anomalies still sum to zero.
-            mean = space.add(forecast.expectation, kalman(residual[:, None])[0])
-            scales, basis = np.linalg.eigh(weights)
-            factor = basis * np.sqrt(np.clip(scales, 0.0, None))
-            left = factor.T @ gram(noise) @ factor
-            kept, vectors = np.linalg.eigh(0.5 * (left + left.T))
-            thin = paired.T @ (factor @ vectors) / math.sqrt(size - 1)
-            lengths = np.linalg.norm(thin, axis=0)
-            # A squared length is an eigenvalue of E: a pure number, at
-            # most one.
-            moving = lengths**2 > _NEGLIGIBLE
+            # sums to zero over the members, so each eigenvector of E with
+            # a share does, and the recombined anomalies still sum to zero.
+            mean = space.add(forecast.expectation, moves([innovation])[0])
             moved = [space.add(mean, anomaly) for anomaly in anomalies]
+            # E = T^T C T / (N - 1) = V (U C U^T) V^T / (N - 1), with
+            # T^T = V U, V of orthonormal columns and U triangular: an r by
+            # r problem.
+            basis, triangle = np.linalg.qr(weights.T)
+            shares = np.zeros((0, 0))
+            if frame:
+                shares = triangle @ _pairings(data_space, frame, solved) @ triangle.T
+            taken, vectors = np.linalg.eigh(0.5 * (shares + shares.T) / (size - 1))
+            left = 1.0 - taken
+            mostly = taken >= _MOSTLY
+            if error is not None and frame and np.any(mostly):
+                noisy = parallel_map(error.covariance, solved, n_jobs=n_jobs)
+                products = triangle @ _pairings(data_space, solved, noisy) @ triangle.T
+                products = 0.5 * (products + products.T) / (size - 1)
+                # I - E on the span of those directions, from E (I - E):
+                # for an eigenvector u of E with share t, u^T E (I - E) u
+                # is t (1 - t). Shares that are all nearly one are equal to
+                # rounding, and E does not tell their directions apart to
+                # the accuracy that what is left of them needs: so the
+                # whole block is formed, and its own eigenvectors taken.
+                rotated = vectors[:, mostly]
+                scales = 1.0 / np.sqrt(taken[mostly])
+                block = scales[:, None] * (rotated.T @ products @ rotated) * scales
+                remaining, turn = np.linalg.eigh(0.5 * (block + block.T))
+                vectors[:, mostly] = rotated @ turn
+                left[mostly] = remaining
+            else:
+                left[mostly] = 0.0
+            moving = taken > _NEGLIGIBLE
             if np.any(moving):
-                rotation = vectors[:, moving] / lengths[moving]
-                turned = _combinations(
-                    space, cross, math.sqrt(size - 1) * (factor @ rotation)
-                )
-                change = np.sqrt(np.clip(kept[moving], 0.0, 1.0)) - 1.0
-                directions = thin[:, moving] / lengths[moving]
+                directions = basis @ vectors[:, moving]
+                change = np.sqrt(np.clip(left[moving], 0.0, 1.0)) - 1.0
+                turned = _combinations(space, anomalies, directions)
                 corrections = _combinations(space, turned, (directions * change).T)
                 moved = [
                     space.add(member, correction)
@@ -993,23 +1212,27 @@ class EnsembleFilterResult(FilterResult):
     one evolution, and nothing is read by following a member across output
     times.
 
-    **The log evidence is an estimate.** Each of *log_evidence_increments*
-    is the log density of an observation's data under the Gaussian
-    approximation of the forecast ensemble: the Gaussian whose mean is the
-    mean of the data the members predict, plus the expectation of the
-    observation's error, and whose covariance is the ``S`` of the analysis,
-    the sample covariance of those predictions, tapered if the filter
-    localizes, plus the error's. It has the sampling error of an ensemble of
-    that size and, on a problem that is not linear and Gaussian, the error
-    of the Gaussian approximation as well. It is not the evidence of the
-    record, no standard error comes with it, and inflation and localization
-    change it: it is the evidence of the model the filter analyzed with.
+    **The log evidence is an estimate, and None unless the filter was given
+    ``evidence=``.** Each of *log_evidence_increments* is the log density of
+    an observation's data under the Gaussian approximation of the forecast
+    ensemble: the Gaussian whose mean is the mean of the data the members
+    predict, plus the expectation of the observation's error, and whose
+    covariance is the ``S`` of the analysis, the sample covariance of those
+    predictions, tapered if the filter localizes, plus the error's. It has
+    the sampling error of an ensemble of that size and, on a problem that is
+    not linear and Gaussian, the error of the Gaussian approximation as
+    well. It is not the evidence of the record, and inflation and
+    localization change it: it is the evidence of the model the filter
+    analyzed with. The standard error of each
+    :class:`~pygeoinf.numerics.randomized.Estimate` is that of the
+    log-determinant of ``S`` alone, zero where it was taken from a matrix;
+    none of the above is in it.
     """
 
     def __repr__(self) -> str:
         return (
             f"EnsembleFilterResult({len(self.times)} observation times, "
-            f"log evidence estimate {self.log_evidence:.6g})"
+            f"{_evidence_text(self.log_evidence, name='log evidence estimate')})"
         )
 
 
@@ -1054,11 +1277,19 @@ class _EnsembleState(FilterState):
         times = self._filter.problem.times
         return times[self.count] if self.count < len(times) else None
 
+    def _increments(self) -> tuple[Estimate, ...] | None:
+        """The estimate of the log density of each observation's data, or
+        None where the filter computes no evidence."""
+        if self._filter._evidence is None:
+            return None
+        return tuple(cycle.update.log_evidence for cycle in self._cycles)
+
     @property
-    def log_evidence(self) -> float:
+    def log_evidence(self) -> Estimate | None:
         """The estimate of the log density of the data assimilated so far,
-        from the Gaussian approximation of each forecast ensemble."""
-        return float(sum(cycle.update.log_evidence for cycle in self._cycles))
+        from the Gaussian approximation of each forecast ensemble; None
+        unless the filter was given ``evidence=``."""
+        return _total(self._increments())
 
     def _step(self, t: float, /) -> EnsembleMeasure:
         """The forecast ensemble at ``t``; kept, so that a forecast asked
@@ -1115,8 +1346,8 @@ class _EnsembleState(FilterState):
 
         The forecast ensemble at the observation's time is moved toward the
         data by the Kalman operator of its own moments, in the filter's
-        form, and the estimate of the log density of the data is added to
-        the evidence.
+        form, and where the filter computes the evidence the estimate of
+        the log density of the data is added to it.
 
         Args:
             data: the data of the next observation in the problem's
@@ -1127,10 +1358,11 @@ class _EnsembleState(FilterState):
 
         Raises:
             ValueError: if every observation has been assimilated; or if
-                ``S`` is singular, to rounding: the observation's error
-                leaves some combination of the data certain and the
-                members do not differ in it, as when exact data outnumber
-                the members less one.
+                the data, or the data a member predicts, are not finite.
+            ConvergenceError: from the solver, or whatever else it raises,
+                where it cannot solve with ``S``: a singular ``S``, as when
+                exact data outnumber the members less one, is not looked
+                for.
         """
         ensemble = self._filter
         problem = ensemble.problem
@@ -1148,7 +1380,8 @@ class _EnsembleState(FilterState):
             data,
             form=ensemble.form,
             localization=ensemble.localization,
-            solver=ensemble.solver,
+            solver=_observation_solver(problem, index, ensemble.solver),
+            evidence=_evidence_at(ensemble._evidence, ensemble._evidence_seed, index),
             rng=ensemble._stream(_ANALYSIS, index),
             n_jobs=ensemble.n_jobs,
         )
@@ -1161,12 +1394,12 @@ class _EnsembleState(FilterState):
         """What has been assimilated so far, as an
         :class:`EnsembleFilterResult`."""
         cycles = self._cycles
-        increments = tuple(float(cycle.update.log_evidence) for cycle in cycles)
+        increments = self._increments()
         return EnsembleFilterResult(
             times=tuple(cycle.time for cycle in cycles),
             forecasts=tuple(cycle.forecast for cycle in cycles),
             analyses=tuple(cycle.analysis for cycle in cycles),
-            log_evidence=float(sum(increments)),
+            log_evidence=_total(increments),
             log_evidence_increments=increments,
         )
 
@@ -1179,10 +1412,12 @@ class EnsembleKalmanFilter(Filter):
     its expectation and covariance converge to the Kalman filter's as the
     size grows, with an error that falls as one over the square root of the
     size. It asks of the system only draws of the next state, and of an
-    observation only its values, unless it localizes.
+    observation only its values, unless the observation is linear: its
+    analysis is then a linear Gaussian inversion, which applies the adjoint
+    as well.
 
-    The observations' data spaces need coordinates; the state space needs
-    none.
+    Neither the state space nor a data space needs coordinates, unless a
+    solver does.
     """
 
     def __init__(
@@ -1196,6 +1431,7 @@ class EnsembleKalmanFilter(Filter):
         inflation: float = 1.0,
         localization: Localization | None = None,
         solver: Any = None,
+        evidence: Any = None,
         rng: Generator | None = None,
         n_jobs: int | None = None,
     ) -> None:
@@ -1227,13 +1463,30 @@ class EnsembleKalmanFilter(Filter):
                 inflated.
             localization: a taper of the forecast covariance, for the
                 stochastic form with linear observations. None by default.
-            solver: how ``S`` is inverted at each analysis: a
-                :class:`~pygeoinf.numerics.solvers.LinearSolver`, or a
-                callable taking the operator and returning one. ``S`` is
-                assembled as a matrix on the data space, and the default is
-                a Cholesky factorization of it. An ``S`` that is singular
-                to rounding is refused at the analysis, whatever the
-                solver.
+            solver: how ``S`` is inverted at the analysis of every
+                observation that carries no solver of its own
+                (:attr:`~pygeoinf.assimilation.problem.AssimilationProblem.solvers`):
+                a :class:`~pygeoinf.numerics.solvers.LinearSolver`, or a
+                callable that is handed ``S`` and returns one: the operator
+                made of the predicted data's sample covariance and the
+                error's, or under a localization the normal operator of the
+                inversion. None, the default, is conjugate gradients, with
+                nothing assembled. ``ModelSpace(...)`` is refused: an
+                ensemble's covariance has rank below its size, and no
+                inverse. An ``S`` that is singular, or nearly, is not
+                looked for, and what it does depends on the solver: see the
+                notes of :mod:`pygeoinf.assimilation`.
+            evidence: whether the evidence estimate is computed, and how.
+                None or False, the default: it is not, and the result's
+                ``log_evidence`` and ``log_evidence_increments`` are None.
+                True: with the library's defaults. A mapping: the keyword
+                arguments of
+                :func:`~pygeoinf.numerics.functional_calculus.log_determinant`,
+                which are those of
+                :meth:`~pygeoinf.inference.gaussian.LinearGaussianInversion.log_evidence`.
+                A generator given in it as ``rng`` is read for a seed when
+                the filter is built, in place of the filter's own, and is
+                never drawn from.
             rng: the generator that seeds the run. One seed is spawned
                 from it here and nothing is drawn from it afterwards; every
                 draw of a run comes from a stream fixed by that seed and by
@@ -1243,27 +1496,34 @@ class EnsembleKalmanFilter(Filter):
                 generator the seed is taken from the operating system,
                 once.
             n_jobs: workers for the loops over the members: their
-                evolution over an interval, the observation of each, and
-                the draws of the prior; and, with a localization, for its
-                loop over the data. Serial by default; see
-                :mod:`pygeoinf.parallel`. The answer does not depend on it.
+                evolution over an interval, the observation of each, the
+                draws of the prior and of each member's perturbed data; and
+                for the solves of an analysis, as many as the data or as
+                the members less one, whichever are fewer. The applications
+                of a correlation that one application of a tapered
+                covariance makes are made one after another. Serial by
+                default; see :mod:`pygeoinf.parallel`. The answer does not
+                depend on it.
 
         Raises:
             TypeError: if no form is given; if the prior is not a measure,
                 or cannot be sampled; if the process uncertainty or an
-                observation's error is a set; if an observation's data
-                space has no coordinates; if the localization is not a
+                observation's error is a set; if the localization is not a
                 :class:`Localization`, is asked of the square-root form, or
-                is asked with an observation that is not linear.
+                is asked with an observation that is not linear; if a
+                solver, the filter's or an observation's, is a
+                ``ModelSpace``, a class, or not a solver at all; or if
+                *evidence* is not one of the kinds above.
             ValueError: if the form is neither of the two; if the size is
                 missing, below two, or not that of an ensemble given as the
                 prior; if the inflation is not a positive, finite number;
                 if the prior or the localization is not on the state space;
                 if the prior is an ensemble with weights;
                 if the system has inputs and the problem no uncertainty for
-                them, or one that cannot be sampled; or if an observation's
+                them, or one that cannot be sampled; if an observation's
                 error has no covariance operator or, for the stochastic
-                form, cannot be sampled.
+                form, cannot be sampled; or if an evidence is asked for and
+                an observation has no error.
         """
         if form is None:
             raise TypeError(
@@ -1366,7 +1626,15 @@ class EnsembleKalmanFilter(Filter):
                     f"{space!r}."
                 )
         for index, forward_problem in enumerate(problem.forward_problems):
-            require_coordinates(forward_problem.data_space)
+            if isinstance(_observation_solver(problem, index, solver), ModelSpace):
+                raise TypeError(
+                    f"The analysis of observation {index} is given a "
+                    "ModelSpace(...) solver, which solves on the state "
+                    "space with the inverse of the forecast covariance. An "
+                    "ensemble's covariance has rank below its size and no "
+                    "inverse. Give the solver without the wrapper: the "
+                    "analysis is then solved in the data space."
+                )
             if localization is not None and not isinstance(
                 forward_problem.forward_operator, LinearOperator
             ):
@@ -1408,8 +1676,12 @@ class EnsembleKalmanFilter(Filter):
         self._inflation = inflation
         self._localization = localization
         self._solver = solver
+        self._evidence = _evidence_options(evidence)
+        _require_errors_for_evidence(problem, self._evidence)
+        _require_solver("The filter's solver=", solver)
         self._n_jobs = n_jobs
         self._seed = resolve_rng(rng).spawn(1)[0].bit_generator.seed_seq
+        self._evidence_seed = _evidence_seed(self._evidence, self._seed)
 
     @property
     def problem(self) -> AssimilationProblem:
@@ -1444,9 +1716,15 @@ class EnsembleKalmanFilter(Filter):
 
     @property
     def solver(self) -> Any:
-        """How ``S`` is inverted at each analysis, as given; None for the
-        default."""
+        """How the analysis of an observation that carries no solver of its
+        own is solved, as given; None for the default."""
         return self._solver
+
+    @property
+    def evidence(self) -> dict[str, Any] | None:
+        """The keyword arguments the evidence estimate is computed with,
+        none of them for the defaults; None when it is not computed."""
+        return None if self._evidence is None else dict(self._evidence)
 
     @property
     def n_jobs(self) -> int | None:

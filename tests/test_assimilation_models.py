@@ -9,9 +9,12 @@ the weak-constraint posterior of a wave observed at points, the Kalman
 recursion on matrices. The wave runs on one space for both fields and on a
 pair of different Sobolev orders, where the metrics of the two differ and an
 off-diagonal block's adjoint carries their ratio.
+
+The equations are written with the library's Laplacian, the positive one,
+and the last class holds each formula as written to what the propagators do.
 """
 
-import re
+import warnings
 
 import numpy as np
 import pytest
@@ -21,6 +24,7 @@ import pygeoinf as gi
 from pygeoinf.algebra.spaces import EuclideanSpace
 from pygeoinf.assimilation import (
     AssimilationProblem,
+    DampedAdvection,
     DampedDiffusion,
     DampedWave,
     LinearAutonomousSystem,
@@ -50,13 +54,6 @@ def smooth(eigenvalues):
 def white(eigenvalues):
     """Forcing white in space: the identity covariance, per unit time."""
     return np.ones_like(eigenvalues)
-
-
-def suggested_noise(refusal, **values):
-    """The noise spectrum a refusal suggests, as the function it writes."""
-    written = re.search(r"noise=(lambda eigenvalues: .*? \*\* -order)", str(refusal))
-    assert written is not None, str(refusal)
-    return eval(written.group(1), dict(values))
 
 
 def coefficient(space, index):
@@ -358,84 +355,196 @@ class TestTheDiffusionAgainstTheOrnsteinUhlenbeckFlow:
         )
 
 
-class TestWhatTheDiffusionRefuses:
-    def test_white_forcing_is_trace_class_on_a_circle_and_not_on_a_torus(self):
-        """``(damping - diffusivity * Laplacian)^-1`` falls off like the
-        eigenvalue to the power -1: summable in one dimension, not in two."""
-        DampedDiffusion(
-            circle.Lebesgue(POINTS), damping=0.5, diffusivity=0.05, noise=white
-        )
-        with pytest.raises(ValueError, match="not trace class") as refusal:
-            DampedDiffusion(
-                torus.Lebesgue((8, 8)), damping=0.5, diffusivity=0.05, noise=white
+class TestTheSpectrumOfTheForcing:
+    """A spectrum is a function of the Laplacian eigenvalue or the array of
+    its values on the space's own, and is taken as it is given."""
+
+    def test_a_tabulated_spectrum_is_the_function_it_tabulates(self, rng):
+        space = circle.Sobolev(POINTS, 1.0, 0.4)
+        table = smooth(space.laplacian_eigenvalues)
+        options = dict(damping=0.5, diffusivity=0.05)
+        for build in (
+            lambda noise: DampedDiffusion(space, noise=noise, **options),
+            lambda noise: DampedAdvection(space, velocity=0.7, noise=noise, **options),
+        ):
+            function, tabulated = build(smooth), build(table)
+            assert np.array_equal(tabulated.noise_spectrum, function.noise_spectrum)
+            # A list of the same values is the same spectrum.
+            assert np.array_equal(build(list(table)).noise_spectrum, table)
+            probe = function.stationary_measure.sample(rng=rng)
+            assert np.array_equal(
+                tabulated.propagator(0.37)(probe), function.propagator(0.37)(probe)
             )
-        assert "2 dimension(s)" in str(refusal.value)
-        assert "to the power -1," in str(refusal.value)
-        # A forcing that decays is accepted there.
-        DampedDiffusion(
-            torus.Lebesgue((8, 8)), damping=0.5, diffusivity=0.05, noise=smooth
+            for measure in (
+                lambda model: model.interval_noise(0.37),
+                lambda model: model.stationary_measure,
+            ):
+                assert np.array_equal(
+                    measure(tabulated).covariance.eigenvalues,
+                    measure(function).covariance.eigenvalues,
+                )
+        # The array given is not the array held.
+        model = DampedDiffusion(space, noise=table, **options)
+        table[:] = 0.0
+        assert np.all(model.noise_spectrum > 0.0)
+
+    @pytest.mark.parametrize("kind", ["one space", "two orders"])
+    def test_a_tabulated_spectrum_of_a_wave_is_on_the_velocity_space(self, kind, rng):
+        function = make_wave(kind)
+        table = smooth(function.velocity_space.laplacian_eigenvalues)
+        tabulated = make_wave(kind, noise=table)
+        assert np.array_equal(tabulated.noise_spectrum, function.noise_spectrum)
+        assert np.array_equal(
+            tabulated.mode_propagators(0.37), function.mode_propagators(0.37)
+        )
+        for index in (0, 3, POINTS - 1):
+            for measure in (
+                lambda model: model.interval_noise(0.37),
+                lambda model: model.stationary_measure,
+            ):
+                assert np.array_equal(
+                    mode_covariance(tabulated, measure(tabulated), index),
+                    mode_covariance(function, measure(function), index),
+                )
+
+    def test_a_table_that_is_not_a_spectrum_is_refused(self):
+        space = circle.Lebesgue(POINTS)
+        table = smooth(space.laplacian_eigenvalues)
+        options = dict(damping=0.5, diffusivity=0.1)
+        with pytest.raises(ValueError, match="has shape .* one value for each"):
+            DampedDiffusion(space, noise=table[:-1], **options)
+        with pytest.raises(ValueError, match="one value for each"):
+            DampedDiffusion(space, noise=np.tile(table, (2, 1)), **options)
+        with pytest.raises(ValueError, match="one value for each"):
+            DampedDiffusion(space, noise=1.0, **options)
+        for bad in (-1.0, np.nan, np.inf):
+            spoiled = table.copy()
+            spoiled[5] = bad
+            with pytest.raises(ValueError, match="finite and non-negative"):
+                DampedDiffusion(space, noise=spoiled, **options)
+            with pytest.raises(ValueError, match="finite and non-negative"):
+                make_wave("two orders", noise=spoiled)
+        with pytest.raises(TypeError, match="not real numbers"):
+            DampedDiffusion(space, noise="white", **options)
+        with pytest.raises(ValueError, match="one value for each"):
+            make_wave("one space", noise=table[:-1])
+
+    def test_advection_refuses_a_table_that_parts_a_cosine_from_its_sine(self, rng):
+        """Advection turns the cosine and the sine of a wavenumber into one
+        another, so the forcing of the pair is one number. A table that
+        gives them two is refused by name; the same table is a spectrum the
+        diffusion takes, and one that gives each pair one value, in any
+        order of the pairs, is taken by both."""
+        space = circle.Sobolev(POINTS, 1.0, 0.4)
+        options = dict(damping=0.5, diffusivity=0.05)
+        uneven = smooth(space.laplacian_eigenvalues)
+        sines = np.flatnonzero(space.phases == 1)
+        uneven[sines[2]] *= 0.25
+        with pytest.raises(ValueError, match="cosine and the sine") as refusal:
+            DampedAdvection(space, velocity=0.7, noise=uneven, **options)
+        assert "one number" in str(refusal.value)
+        DampedDiffusion(space, noise=uneven, **options)
+        # A table that is no function of the eigenvalue, and even on pairs:
+        # the stationary identity holds of it.
+        even = uneven.copy()
+        wavevectors = space.wavevectors[:, sines]
+        cosines = np.asarray(space.component_of(wavevectors, phase=0), dtype=int)
+        factors = rng.uniform(0.5, 2.0, sines.size)
+        even[sines] = factors * smooth(space.laplacian_eigenvalues)[sines]
+        even[cosines] = even[sines]
+        model = DampedAdvection(space, velocity=0.7, noise=even, **options)
+        report = check_stationary_measure(
+            model.assimilation_problem([]), model.stationary_measure, 0.6, 0.1, rng=rng
+        )
+        assert report.worst < 1e-12
+
+    def test_what_is_not_a_function_or_an_array_of_real_numbers_is_refused(self):
+        space = circle.Lebesgue(POINTS)
+        options = dict(damping=0.5, diffusivity=0.1)
+        table = smooth(space.laplacian_eigenvalues)
+        stationary = DampedDiffusion(space, noise=smooth, **options).stationary_measure
+        refused = [
+            None,
+            "white",
+            [str(value) for value in table],
+            table > 0.5,
+            table.astype(complex),
+            stationary,
+            stationary.covariance,
+            gi.LinearOperator.identity(space),
+            lambda eigenvalues: eigenvalues > 1.0,
+            lambda eigenvalues: None,
+        ]
+        for noise in refused:
+            with pytest.raises(TypeError, match="noise spectrum is a function"):
+                DampedDiffusion(space, noise=noise, **options)
+            with pytest.raises(TypeError, match="noise spectrum is a function"):
+                DampedAdvection(space, velocity=0.3, noise=noise, **options)
+            with pytest.raises(TypeError, match="noise spectrum is a function"):
+                make_wave("one space", noise=noise)
+        # Whole numbers are numbers.
+        whole = np.ones(POINTS, dtype=int)
+        assert np.array_equal(
+            DampedDiffusion(space, noise=whole, **options).noise_spectrum, whole
         )
 
-    def test_white_forcing_is_refused_on_a_sphere(self):
+    @pytest.mark.parametrize("given", ["function", "table"])
+    def test_a_spectrum_that_is_not_trace_class_is_accepted_without_comment(
+        self, given, rng
+    ):
+        """Forcing white in space on a torus, with and without diffusivity,
+        and on the two spaces of a wave: no stationary covariance here is
+        trace class, and the model is built as asked, with no error and no
+        warning. It is the one place a white covariance is put on a function
+        space, to state that the library leaves the judgment to the user."""
+        space = torus.Lebesgue((8, 8))
+
+        def spectrum(on):
+            return white if given == "function" else white(on.laplacian_eigenvalues)
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            flat = DampedDiffusion(
+                space, damping=0.5, diffusivity=0.0, noise=spectrum(space)
+            )
+            diffusing = DampedDiffusion(
+                space, damping=0.5, diffusivity=0.05, noise=spectrum(space)
+            )
+            wave = make_wave("two orders", noise=spectrum(circle.Lebesgue(POINTS)))
+            measures = [
+                model.stationary_measure for model in (flat, diffusing, wave)
+            ] + [model.interval_noise(0.3) for model in (flat, diffusing, wave)]
+        assert all(measure.can_sample for measure in measures)
+        # They are the models the formulas give: every mode with the
+        # forcing's own variance over twice its decay rate.
+        assert np.allclose(flat.stationary_measure.covariance.eigenvalues, 1.0)
+        assert np.allclose(
+            diffusing.stationary_measure.covariance.eigenvalues,
+            1.0 / (2.0 * (0.5 + 0.05 * space.laplacian_eigenvalues)),
+        )
+        for model in (flat, diffusing, wave):
+            report = check_stationary_measure(
+                model.assimilation_problem([]),
+                model.stationary_measure,
+                0.6,
+                0.1,
+                rng=rng,
+            )
+            assert report.worst < 1e-12
+
+    def test_white_forcing_is_accepted_on_a_sphere(self):
         pytest.importorskip("pyshtools")
         from pygeoinf.symmetric_space import sphere
 
-        with pytest.raises(ValueError, match="not trace class"):
-            DampedDiffusion(
-                sphere.Lebesgue(8), damping=0.5, diffusivity=0.05, noise=white
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            model = DampedDiffusion(
+                sphere.Lebesgue(6), damping=0.5, diffusivity=0.05, noise=white
             )
-        DampedDiffusion(sphere.Lebesgue(8), damping=0.5, diffusivity=0.05, noise=smooth)
+        assert np.allclose(model.noise_spectrum, 1.0)
 
-    def test_the_identity_covariance_is_refused_with_no_diffusivity(self):
-        """Every mode then keeps the forcing's own spectrum, and a constant
-        one is the identity covariance."""
-        with pytest.raises(ValueError, match="not trace class") as refusal:
-            DampedDiffusion(
-                circle.Lebesgue(POINTS), damping=0.5, diffusivity=0.0, noise=white
-            )
-        assert "to the power 0," in str(refusal.value)
-        assert "unsafe=True" in str(refusal.value)
 
-    def test_the_critical_decay_is_refused_and_just_above_it_accepted(self):
-        space = circle.Lebesgue(POINTS)
-
-        def decaying(power):
-            return lambda eigenvalues: (1.0 + eigenvalues) ** -power
-
-        with pytest.raises(ValueError, match="not trace class"):
-            DampedDiffusion(space, damping=0.5, diffusivity=0.0, noise=decaying(0.5))
-        DampedDiffusion(space, damping=0.5, diffusivity=0.0, noise=decaying(0.6))
-        # Diffusion adds a power of one to the decay.
-        with pytest.raises(ValueError, match="not trace class"):
-            DampedDiffusion(
-                torus.Lebesgue((8, 8)),
-                damping=0.5,
-                diffusivity=0.1,
-                noise=decaying(0.0),
-            )
-        DampedDiffusion(
-            torus.Lebesgue((8, 8)), damping=0.5, diffusivity=0.1, noise=decaying(0.1)
-        )
-
-    def test_a_spectrum_that_vanishes_far_out_is_trace_class(self):
-        space = torus.Lebesgue((8, 8))
-        DampedDiffusion(
-            space,
-            damping=0.5,
-            diffusivity=0.0,
-            noise=lambda eigenvalues: np.exp(-0.1 * eigenvalues),
-        )
-
-    def test_unsafe_builds_it_anyway(self, rng):
-        space = circle.Lebesgue(POINTS)
-        model = DampedDiffusion(
-            space, damping=0.5, diffusivity=0.0, noise=white, unsafe=True
-        )
-        assert np.allclose(model.stationary_measure.covariance.eigenvalues, 1.0)
-        check_stationary_measure(
-            model.assimilation_problem([]), model.stationary_measure, 0.6, 0.1, rng=rng
-        )
-
+class TestWhatTheDiffusionRefuses:
     def test_a_mode_that_does_not_decay_is_refused(self):
         space = circle.Lebesgue(POINTS)
         with pytest.raises(ValueError, match="random walk"):
@@ -445,71 +554,37 @@ class TestWhatTheDiffusionRefuses:
         with pytest.raises(ValueError, match="backward heat equation"):
             DampedDiffusion(space, damping=0.5, diffusivity=-0.1, noise=smooth)
 
+    @pytest.mark.parametrize("bad", [np.nan, np.inf, -np.inf])
+    def test_a_coefficient_that_is_not_a_finite_number_is_refused(self, bad):
+        """By name, where the model is built, for every coefficient of
+        every model."""
+        space = circle.Lebesgue(POINTS)
+        for name in ("damping", "diffusivity"):
+            options = {"damping": 0.5, "diffusivity": 0.1, name: bad}
+            with pytest.raises(ValueError, match=f"The {name} is .* finite number"):
+                DampedDiffusion(space, noise=smooth, **options)
+            with pytest.raises(ValueError, match=f"The {name} is .* finite number"):
+                DampedAdvection(space, velocity=0.3, noise=smooth, **options)
+        with pytest.raises(ValueError, match="The velocity is .* finite number"):
+            DampedAdvection(space, velocity=bad, damping=0.5, noise=smooth)
+        for name, said in (
+            ("damping", "damping"),
+            ("wave_speed", "wave speed"),
+            ("mass", "mass"),
+        ):
+            with pytest.raises(ValueError, match=f"The {said} is .* finite number"):
+                make_wave("one space", **{name: bad})
+
     def test_a_noise_that_is_not_a_spectrum_is_refused(self):
         space = circle.Lebesgue(POINTS)
         with pytest.raises(ValueError, match="non-negative"):
             DampedDiffusion(
                 space, damping=0.5, diffusivity=0.1, noise=lambda lam: 1.0 - lam
             )
-        with pytest.raises(ValueError, match="one value for each"):
+        with pytest.raises(ValueError, match="returned shape .* one value for each"):
             DampedDiffusion(
                 space, damping=0.5, diffusivity=0.1, noise=lambda lam: np.ones(3)
             )
-        # An array standing in for a function cannot be asked how it decays.
-        table = smooth(space.laplacian_eigenvalues)
-        with pytest.raises(ValueError, match="function of the Laplacian eigenvalue"):
-            DampedDiffusion(
-                space, damping=0.5, diffusivity=0.1, noise=lambda lam: table
-            )
-        DampedDiffusion(
-            space, damping=0.5, diffusivity=0.1, noise=lambda lam: table, unsafe=True
-        )
-
-    def test_the_remedy_a_refusal_names_is_accepted_as_written(self):
-        """The spectrum the message suggests, read out of it and given a
-        length scale and an order."""
-        space = torus.Lebesgue((8, 8))
-        with pytest.raises(ValueError, match="not trace class") as refusal:
-            DampedDiffusion(space, damping=0.5, diffusivity=0.05, noise=white)
-        noise = suggested_noise(refusal.value, scale=0.25, order=2.0)
-        model = DampedDiffusion(space, damping=0.5, diffusivity=0.05, noise=noise)
-        values = space.sobolev_symbol(-2.0, 0.25)
-        assert np.allclose(model.noise_spectrum, values, rtol=1e-14)
-        # The array of its values is not a function, and the refusal of it
-        # names the same remedy.
-        with pytest.raises(TypeError, match="function of the Laplacian") as refusal:
-            DampedDiffusion(space, damping=0.5, diffusivity=0.05, noise=values)
-        noise = suggested_noise(refusal.value, scale=0.25, order=2.0)
-        DampedDiffusion(space, damping=0.5, diffusivity=0.05, noise=noise)
-
-    def test_a_spectrum_still_flat_where_it_is_measured_is_refused_and_told_why(self):
-        """A spectrum that does decay, like the eigenvalue to the power -2,
-        from a length scale so far below the grid's that it has not begun
-        to where the decay is measured. On this discretization it is white.
-        The refusal says where it measured, and how to get past it."""
-        space = circle.Lebesgue(16)
-        largest = space.laplacian_eigenvalues.max()
-
-        def rolling_off(scale):
-            return lambda eigenvalues: (1.0 + scale**2 * eigenvalues) ** -2.0
-
-        options = dict(damping=0.5, diffusivity=0.0)
-        DampedDiffusion(space, noise=rolling_off(1e-2), **options)
-        with pytest.raises(ValueError, match="not trace class") as refusal:
-            DampedDiffusion(space, noise=rolling_off(1e-5), **options)
-        message = str(refusal.value)
-        # The power stated is the one measured, between the two eigenvalues
-        # named, and is nowhere near the -2 of the limit.
-        near, far = 1e6 * largest, 1e8 * largest
-        measured = np.log10(rolling_off(1e-5)(far) / rolling_off(1e-5)(near)) / 2.0
-        assert -0.3 < measured < -0.1
-        assert f"to the power {measured:.3g}," in message
-        assert f"between the Laplacian eigenvalues {near:.3g} and {far:.3g}" in message
-        assert "1e+06 and 1e+08 times the largest" in message
-        assert "not a limit" in message and "it is white" in message
-        assert "unsafe=True" in message
-        model = DampedDiffusion(space, noise=rolling_off(1e-5), unsafe=True, **options)
-        assert np.allclose(model.noise_spectrum, 1.0, rtol=1e-7)
 
     def test_a_space_with_no_laplacian_is_refused(self):
         with pytest.raises(TypeError, match="symmetric space"):
@@ -877,10 +952,7 @@ class TestWhatTheWaveRefuses:
         # too, the mode being unstable with or without it.
         with pytest.raises(ValueError, match="nothing restores it"):
             make_wave(
-                "one space",
-                mass=0.0,
-                noise=lambda lam: lam * (1.0 + lam) ** -4.0,
-                unsafe=True,
+                "one space", mass=0.0, noise=lambda lam: lam * (1.0 + lam) ** -4.0
             )
 
     def test_no_friction(self):
@@ -888,70 +960,6 @@ class TestWhatTheWaveRefuses:
             make_wave("one space", damping=0.0)
         with pytest.raises(ValueError, match="non-negative"):
             make_wave("one space", wave_speed=-1.0)
-
-    def test_a_velocity_that_does_not_stay_in_its_space(self):
-        with pytest.raises(ValueError, match="of the velocity") as refusal:
-            make_wave("one space", noise=white)
-        assert "not trace class" in str(refusal.value)
-        # The remedy it names is accepted as written.
-        make_wave(
-            "one space", noise=suggested_noise(refusal.value, scale=0.25, order=1.0)
-        )
-        with pytest.raises(TypeError, match="function of the Laplacian"):
-            make_wave(
-                "one space",
-                noise=circle.Sobolev(POINTS, 2.0, 0.4).sobolev_symbol(-1.0, 0.25),
-            )
-
-    def test_a_displacement_that_does_not_stay_in_its_space(self):
-        """Three Sobolev orders above the velocity, where the wave operator
-        buys one: the forcing has to supply the rest."""
-        displacement = circle.Sobolev(POINTS, 3.0, 0.4)
-        velocity = displacement.with_order(0.0)
-
-        def decaying(power):
-            return lambda eigenvalues: (1.0 + eigenvalues) ** -power
-
-        options = dict(damping=DAMPING, wave_speed=SPEED, mass=MASS)
-        with pytest.raises(ValueError, match="of the displacement") as refusal:
-            DampedWave(
-                displacement, velocity_space=velocity, noise=decaying(2.4), **options
-            )
-        assert "to the power -0.4," in str(refusal.value)
-        DampedWave(
-            displacement, velocity_space=velocity, noise=decaying(2.6), **options
-        )
-        # The remedy it names, with the larger order it asks for.
-        DampedWave(
-            displacement,
-            velocity_space=velocity,
-            noise=suggested_noise(refusal.value, scale=1.0, order=2.6),
-            **options,
-        )
-        # With no wave speed the operator buys nothing.
-        with pytest.raises(ValueError, match="of the displacement"):
-            DampedWave(
-                displacement,
-                velocity_space=velocity,
-                noise=decaying(3.4),
-                damping=DAMPING,
-                wave_speed=0.0,
-                mass=MASS,
-            )
-        DampedWave(
-            displacement,
-            velocity_space=velocity,
-            noise=decaying(3.6),
-            damping=DAMPING,
-            wave_speed=0.0,
-            mass=MASS,
-        )
-
-    def test_unsafe_builds_it_anyway(self, rng):
-        model = make_wave("two orders", noise=white, unsafe=True)
-        check_stationary_measure(
-            model.assimilation_problem([]), model.stationary_measure, 0.6, 0.1, rng=rng
-        )
 
     def test_spaces_that_hold_different_fields(self):
         with pytest.raises(ValueError, match="same fields"):
@@ -980,6 +988,174 @@ class TestWhatTheWaveRefuses:
                 mass=MASS,
                 noise=smooth,
             )
+
+
+def spaces_for_the_formulas():
+    """A circle whose metric weights the wavenumbers and, where pyshtools
+    is installed, a sphere."""
+    found = [pytest.param(lambda: circle.Sobolev(POINTS, 2.0, 0.4), id="circle")]
+
+    def on_a_sphere():
+        pytest.importorskip("pyshtools")
+        from pygeoinf.symmetric_space import sphere
+
+        return sphere.Sobolev(5, 2.0, 0.4)
+
+    return [*found, pytest.param(on_a_sphere, id="sphere")]
+
+
+class TestTheFormulasAreInTheLibrarysConvention:
+    """The Laplacian is the positive one. Each model's equation is read as
+    it is written, with a space's ``laplacian_eigenvalues`` for the
+    Laplacian, and the rates and frequencies it gives are those the
+    propagator has; read with the other sign they are not."""
+
+    DAMPING, DIFFUSIVITY, DURATION = 0.5, 0.05, 0.7
+
+    def test_the_eigenvalues_are_those_of_minus_the_second_derivative(self):
+        """On a circle, where a second derivative can be taken another way,
+        through numpy's transform of the grid values."""
+        space = circle.Sobolev(POINTS, 1.0, 0.4)
+        eigenvalues = space.laplacian_eigenvalues
+        assert np.all(eigenvalues >= 0.0) and eigenvalues[0] == 0.0
+        wavenumbers = 2.0 * np.pi * np.fft.fftfreq(POINTS, d=space.lengths[0] / POINTS)
+        for index in range(space.dim):
+            basis = space.basis_vector(index)
+            second = np.fft.ifft(-(wavenumbers**2) * np.fft.fft(basis)).real
+            assert np.allclose(-second, eigenvalues[index] * basis, atol=1e-9)
+            assert np.allclose(
+                space.laplacian(basis), eigenvalues[index] * basis, atol=1e-9
+            )
+
+    def test_on_a_sphere_they_are_the_degree_times_the_next(self):
+        pytest.importorskip("pyshtools")
+        from pygeoinf.symmetric_space import sphere
+
+        space = sphere.Lebesgue(5)
+        degrees = np.arange(6)
+        assert np.allclose(
+            np.unique(np.round(space.laplacian_eigenvalues, 9)),
+            degrees * (degrees + 1.0),
+        )
+
+    @pytest.mark.parametrize("build", spaces_for_the_formulas())
+    def test_a_diffusion_s_mode_decays_at_damping_plus_diffusivity_times_lambda(
+        self, build
+    ):
+        """``du = -(damping + diffusivity * Laplacian) u dt``: the factor
+        the propagator puts on a basis function is the exponential of minus
+        that rate times the elapsed time."""
+        space = build()
+        model = DampedDiffusion(
+            space, damping=self.DAMPING, diffusivity=self.DIFFUSIVITY, noise=smooth
+        )
+        eigenvalues = space.laplacian_eigenvalues
+        assert np.all(eigenvalues >= 0.0)
+        written = self.DAMPING + self.DIFFUSIVITY * eigenvalues
+        other_sign = self.DAMPING - self.DIFFUSIVITY * eigenvalues
+        propagator = model.propagator(self.DURATION)
+        measured = np.empty(space.dim)
+        for index in range(space.dim):
+            basis = space.basis_vector(index)
+            factor = space.inner_product(propagator(basis), basis) / (
+                space.squared_norm(basis)
+            )
+            measured[index] = -np.log(factor) / self.DURATION
+        assert np.allclose(measured, written, rtol=1e-12)
+        assert np.allclose(model.decay_rates, written, rtol=1e-14)
+        # Every mode but the constant one decays faster than the damping
+        # alone, which the other sign would have slower.
+        assert np.all(measured[eigenvalues > 0.0] > self.DAMPING)
+        assert not np.allclose(measured, other_sign, rtol=1e-3)
+
+    def test_a_positive_velocity_carries_a_field_toward_increasing_coordinate(self):
+        """With no diffusivity a shift by whole grid spacings is a roll of
+        the grid values, toward higher indices for a positive velocity, and
+        the other way for a negative one."""
+        space = circle.Lebesgue(21)
+        spacing = space.lengths[0] / 21
+        field = np.exp(-0.5 * ((np.arange(21) - 6.0) / 1.5) ** 2)
+        for velocity, shift in ((0.7, 2), (-0.7, -2)):
+            model = DampedAdvection(space, velocity=velocity, damping=0.3, noise=smooth)
+            duration = 2.0 * spacing / 0.7
+            carried = model.propagator(duration)(field)
+            expected = np.exp(-0.3 * duration) * np.roll(field, shift)
+            assert np.linalg.norm(carried - expected) < 1e-11 * np.linalg.norm(field)
+            assert int(np.argmax(carried)) == 6 + shift
+            # The adjoint carries it back.
+            back = model.propagator(duration).adjoint(carried)
+            assert int(np.argmax(back)) == 6
+
+    def test_an_advected_mode_decays_at_the_same_rate(self):
+        """``du = -(velocity * d/dx + damping + diffusivity * Laplacian) u
+        dt``: transport turns a cosine and its sine into one another and
+        changes the length of neither, so what the propagator takes off the
+        norm of a basis function is the diffusion's decay."""
+        space = circle.Sobolev(POINTS, 1.0, 0.4)
+        model = DampedAdvection(
+            space,
+            velocity=0.7,
+            damping=self.DAMPING,
+            diffusivity=self.DIFFUSIVITY,
+            noise=smooth,
+        )
+        eigenvalues = space.laplacian_eigenvalues
+        written = self.DAMPING + self.DIFFUSIVITY * eigenvalues
+        propagator = model.propagator(self.DURATION)
+        measured = np.array(
+            [
+                -np.log(
+                    space.norm(propagator(space.basis_vector(index)))
+                    / space.norm(space.basis_vector(index))
+                )
+                / self.DURATION
+                for index in range(space.dim)
+            ]
+        )
+        assert np.allclose(measured, written, rtol=1e-12)
+        assert not np.allclose(
+            measured, self.DAMPING - self.DIFFUSIVITY * eigenvalues, rtol=1e-3
+        )
+
+    @pytest.mark.parametrize("build", spaces_for_the_formulas())
+    def test_a_wave_s_mode_oscillates_at_mass_plus_speed_squared_times_lambda(
+        self, build
+    ):
+        """``u_tt + damping * u_t + (mass + wave_speed^2 * Laplacian) u =
+        0``: what the propagator does to a mode's displacement and velocity
+        is the exponential of that oscillator's matrix, computed by scipy."""
+        space = build()
+        model = DampedWave(
+            space, damping=DAMPING, wave_speed=SPEED, mass=MASS, noise=smooth
+        )
+        eigenvalues = space.laplacian_eigenvalues
+        assert np.all(eigenvalues >= 0.0)
+        written = MASS + SPEED**2 * eigenvalues
+        assert np.allclose(model.squared_frequencies, written, rtol=1e-14)
+        propagator = model.propagator(self.DURATION)
+        ours = model.mode_propagators(self.DURATION)
+        indices = np.unique(np.linspace(0, space.dim - 1, 12).astype(int))
+        differs = False
+        for index in indices:
+            generator = np.array([[0.0, 1.0], [-written[index], -DAMPING]])
+            expected = expm(self.DURATION * generator)
+            assert np.allclose(ours[index], expected, atol=1e-12)
+            # And through the operator itself: a unit displacement and a
+            # unit velocity on the mode, carried and read back.
+            basis = space.basis_vector(int(index))
+            for column, start in enumerate(
+                [(basis, space.zero()), (space.zero(), basis)]
+            ):
+                carried = propagator(start)
+                read = [space.to_components(part)[index] for part in carried]
+                assert np.allclose(read, expected[:, column], atol=1e-12)
+            reversed_sign = np.array(
+                [[0.0, 1.0], [-(MASS - SPEED**2 * eigenvalues[index]), -DAMPING]]
+            )
+            differs = differs or not np.allclose(
+                ours[index], expm(self.DURATION * reversed_sign), atol=1e-3
+            )
+        assert differs
 
 
 class TestTheWeakConstraintPosteriorOfAWave:

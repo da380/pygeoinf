@@ -8,33 +8,48 @@ and ``R`` the covariance of its error,
 .. code-block:: text
 
     forecast   P_f = Phi P_a Phi* + Q
-    analysis   P_a = P_f - G S^-1 G*,     G = P_f H*,   S = H G + R
+    analysis   P_a = (I - K H) P_f,       K = P_f H* S^-1,   S = H P_f H* + R
 
-Written out lazily the two nest: applying ``P_a`` applies ``P_f``, which
-applies the ``P_a`` before it between a propagator and its adjoint, and so on
-back to the prior. Something has to be decided about how the covariance is
-held between steps, and the decision trades cost against exactness in a way
-no default can guess. A filter therefore takes a **covariance
-representation**, and has no default for it. There are three:
+**The analysis is the library's linear Gaussian inversion.** The forecast is
+the prior, the observation the forward problem, and
+:class:`~pygeoinf.inference.gaussian.LinearGaussianInversion` gives the
+Kalman operator ``K``, the normal operator ``S`` and its inverse, and the
+posterior. Nothing is assembled on the data space: ``S`` is an operator,
+applied at one application each of ``H``, of its adjoint and of ``P_f``, and
+inverted by a solver, conjugate gradients unless another is given. The cost
+of an analysis is therefore counted in **solves**, each a number of
+applications of ``S`` that the solver and the conditioning of ``S`` set,
+and not in the number of data.
 
-=========================  ===========================  ===========  ==========
-representation             cost of a forecast           memory       exact
-=========================  ===========================  ===========  ==========
-:class:`ExactCovariance`   none, but each application   grows with   yes
-                           after ``k`` forecasts costs  ``k``
-                           ``2 k`` propagations
-:class:`DenseCovariance`   ``2 n`` propagations         ``n^2``      yes
-:class:`LowRankCovariance` ``r`` propagations           ``n r``      to rank
-                                                                     ``r``
-=========================  ===========================  ===========  ==========
+Written out lazily the two steps nest: applying ``P_a`` applies ``P_f``
+twice and solves with ``S``, each iteration of which applies ``P_f`` again;
+applying ``P_f`` applies the ``P_a`` before it between a propagator and its
+adjoint; and so on back to the prior. Something has to be decided about how
+the covariance is held between steps, and the decision trades cost against
+exactness in a way no default can guess. A filter therefore takes a
+**covariance representation**, and has no default for it. There are three:
 
-with ``n`` the dimension of the discretized state and ``r`` a rank. In each
-the analysis is done once, in the data space: the ``m`` vectors ``G b_j``,
-for a basis ``b_j`` of the data space, are computed and kept, at ``m``
-applications of the forecast covariance, and ``S`` is then an ``m`` by ``m``
-matrix. Keeping those vectors is what stops the nesting from doubling at
-every analysis, and it costs no more than the worst case of a single
-matrix-free solve with ``S``.
+=========================  ==================  ====================  ======  =====
+representation             a forecast          an analysis           memory  exact
+=========================  ==================  ====================  ======  =====
+:class:`ExactCovariance`   nothing when made   one solve when made;  grows   yes
+                                               every later use       with
+                                               solves again, the     the
+                                               solves nested         cycles
+:class:`DenseCovariance`   ``2 n``             ``n`` solves          ``n^2`` yes
+                           propagations
+:class:`LowRankCovariance` ``r``               a few times ``r``     ``n r`` to
+                           propagations        solves                        rank
+                                                                             ``r``
+=========================  ==================  ====================  ======  =====
+
+with ``n`` the dimension of the discretized state and ``r`` a rank. A solver
+that factorizes, a ``CholeskySolver`` given to the filter or to one
+observation, assembles ``S`` at one application of it for each datum and
+makes every solve after that a back-substitution: the choice for few data.
+``ModelSpace(...)`` solves on the state space instead, with the inverse of
+the forecast covariance, which :class:`DenseCovariance` can give: the choice
+for many data and a small state.
 
 **A plain low-rank filter fails on a function space.** Every forecast adds
 ``Q``, a trace-class ``Q`` has infinite rank, and truncating it removes the
@@ -48,28 +63,27 @@ so that the covariance held is never smaller than the exact one.
 
 from __future__ import annotations
 
+import math
 import warnings
 from abc import ABC, abstractmethod
 from functools import cached_property
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 import numpy as np
 from numpy.random import Generator, SeedSequence, default_rng
 
+from ..algebra.diagonal import DiagonalLinearOperator
 from ..algebra.operators import (
     LinearOperator,
     MatrixLinearOperator,
     require_coordinates,
 )
-from ..algebra.spaces import (
-    CoordinateSpace,
-    EuclideanSpace,
-    HilbertSpace,
-    resolve_rng,
-)
-from ..inference.problem import ForwardProblem
-from ..numerics.randomized import LowRankEig, random_eig, random_range
-from ..numerics.solvers import CholeskySolver, resolve_solver
+from ..algebra.spaces import CoordinateSpace, HilbertSpace, resolve_rng
+from ..inference.gaussian import LinearGaussianInversion
+from ..inference.problem import ForwardProblem, LinearForwardProblem
+from ..numerics.randomized import Estimate, LowRankEig, random_eig, random_range
+from ..numerics.solvers import CholeskySolver
+from ..probability.absolutely_continuous import combine_log_normalizer
 from ..probability.gaussian import GaussianMeasure
 from ..traits import Traits
 
@@ -98,84 +112,154 @@ _PASSES = 3
 #: the rounding of a positive semidefinite operator.
 _INDEFINITE = 1.0e-8
 
-#: The smallest eigenvalue of an innovation covariance, each datum scaled by
-#: its own standard deviation, as a fraction of the largest, at or below
-#: which the covariance is singular to rounding. What rounding leaves of an
-#: eigenvalue that is zero is a few units in the sixteenth place of the
-#: largest, and a solve through one this small keeps under four digits.
-_SINGULAR = 1.0e-12
+#: The key of the streams the stochastic terms of an evidence are drawn
+#: from, beside the keys of a filter's own draws.
+_EVIDENCE = 5
 
 Draw = Callable[[Generator | None, Any], Any]
 
 
-def _require_invertible(galerkin: np.ndarray, remedies: str, /) -> None:
-    """Refuse an innovation covariance ``S`` that cannot be inverted.
-
-    ``S`` is positive semidefinite, and singular exactly when some
-    combination of the data has no variance under the forecast and the
-    observation's error together. Rounding leaves such a variance a little
-    above zero or a little below it, so a factorization fails on some
-    records and divides by the residue on others. The test here is made
-    before any factorization, and on the correlation matrix of the data:
-    the Galerkin matrix of ``S`` with each row and column divided by the
-    standard deviation ``S`` gives along that basis vector of the data
-    space. Rescaling a basis vector leaves that matrix as it was: on a
-    Euclidean data space that is a change of the units of one datum, and on
-    any space a change of the units of them all. So the answer is the same
-    in any units, and a wide range of variances among the data is not taken
-    for a singularity.
-
-    It is not the same in any basis. A change of basis that is not a
-    rescaling changes the matrix, and on a data space whose basis is far
-    from orthonormal an ``S`` that is well conditioned as an operator can
-    have a matrix that is singular to rounding. That is refused as well,
-    since the matrix is what gets factored, and the refusal names both
-    causes.
-
-    Args:
-        galerkin: the Galerkin matrix of ``S`` on the data space, symmetric.
-        remedies: what can be done about a singular ``S``, in a sentence
-            that ends the refusal.
+def _evidence_options(evidence: Any, /) -> dict[str, Any] | None:
+    """What a filter's ``evidence=`` asks for: None when no evidence is
+    wanted, and otherwise the keyword arguments its log-determinants are
+    computed with, none of them for the library's defaults.
 
     Raises:
-        ValueError: if ``S`` has an entry that is not finite; if it has no
-            variance along a basis vector of the data space; or if the
-            smallest eigenvalue of the correlation matrix is no more than
-            ``1e-12`` of the largest.
+        TypeError: if it is neither None, a boolean nor a mapping.
     """
-    if not np.all(np.isfinite(galerkin)):
-        raise ValueError(
-            "The innovation covariance S has entries that are not finite: "
-            "the forecast, or what the observation predicts from it, has "
-            "overflowed or is not a number."
+    if evidence is None or evidence is False:
+        return None
+    if evidence is True:
+        return {}
+    if isinstance(evidence, Mapping):
+        return dict(evidence)
+    raise TypeError(
+        "evidence= is None or False, for no evidence; True, for the evidence "
+        "with the library's defaults; or a mapping of the keyword arguments "
+        "of LinearGaussianInversion.log_evidence, such as "
+        f"{{'method': 'stochastic', 'samples': 200}}. Got a "
+        f"{type(evidence).__name__}."
+    )
+
+
+def _evidence_seed(
+    options: Mapping[str, Any] | None, seed: SeedSequence | None, /
+) -> SeedSequence:
+    """The seed of the streams a filter's evidence is estimated from, fixed
+    when the filter is built.
+
+    It is spawned from the generator the evidence's own options carry as
+    ``rng``, where they carry one; failing that it is a child of the seed
+    the filter's own draws have, *seed*; and failing that it is entropy
+    taken from the operating system, once. A generator given is read here
+    for its seed and is never drawn from.
+
+    Raises:
+        TypeError: if the options carry an ``rng`` that is not a generator.
+    """
+    given = None if options is None else options.get("rng")
+    if given is not None:
+        if not isinstance(given, Generator):
+            raise TypeError(
+                "The rng of evidence= is a numpy Generator, the seed of the "
+                f"evidence's stochastic terms; got a {type(given).__name__}."
+            )
+        return given.spawn(1)[0].bit_generator.seed_seq
+    if seed is not None:
+        return SeedSequence(seed.entropy, spawn_key=(*seed.spawn_key, _EVIDENCE))
+    return SeedSequence()
+
+
+def _evidence_at(
+    options: Mapping[str, Any] | None, seed: SeedSequence, /, *place: int
+) -> dict[str, Any] | None:
+    """The options one term of an evidence is computed with: those given,
+    with a generator of that term's own for ``rng``, made from the seed and
+    the term's place in a run, the same whenever it is asked for. None
+    where no evidence is asked for."""
+    if options is None:
+        return None
+    stream = default_rng(
+        SeedSequence(seed.entropy, spawn_key=(*seed.spawn_key, *place))
+    )
+    return {**options, "rng": stream}
+
+
+class _Copied(LinearOperator):
+    """A linear operator applied to copies of what it is given.
+
+    An operator built from a function may work in place, overwriting its
+    argument and returning it. A filter applies its operators to vectors it
+    goes on to use, the expectation of a prior among them, and composes
+    them into sums that apply several operators to one vector. Through this
+    wrapper the operator sees only copies, in its values and in its
+    adjoint's, so what it does to them reaches nothing else.
+    """
+
+    def __init__(self, operator: LinearOperator, /) -> None:
+        super().__init__(operator.domain, operator.codomain, traits=operator.traits)
+        self._operator = operator
+
+    def _value(self, x: Any) -> Any:
+        return self._operator(self.domain.copy(x))
+
+    def _adjoint_value(self, y: Any) -> Any:
+        return self._operator.adjoint(self.codomain.copy(y))
+
+    def apply_block(
+        self, vectors: Sequence[Any], /, *, n_jobs: int | None = None
+    ) -> list[Any]:
+        """The operator's own block application, on copies of the vectors.
+
+        Args:
+            vectors: the inputs.
+            n_jobs: workers, as the operator takes them.
+
+        Returns:
+            The images, in order.
+        """
+        domain = self.domain
+        return self._operator.apply_block(
+            [domain.copy(vector) for vector in vectors], n_jobs=n_jobs
         )
-    variances = np.diag(galerkin)
-    flat = [index for index, variance in enumerate(variances) if not variance > 0.0]
-    if flat:
-        raise ValueError(
-            "The innovation covariance S has no variance along the basis "
-            f"vectors {flat} of the data space, counted from zero, which on "
-            "a Euclidean data space are those data: the forecast leaves no "
-            "doubt about what the observation measures there, or the "
-            "observation senses nothing, and no error of the data makes up "
-            f"for it. S is singular, and an analysis inverts it. {remedies}"
+
+    def _adjoint_apply_block(
+        self, vectors: Sequence[Any], /, *, n_jobs: int | None = None
+    ) -> list[Any]:
+        codomain = self.codomain
+        return self._operator.adjoint.apply_block(
+            [codomain.copy(vector) for vector in vectors], n_jobs=n_jobs
         )
-    deviations = np.sqrt(variances)
-    eigenvalues = np.linalg.eigvalsh(galerkin / np.outer(deviations, deviations))
-    smallest, largest = float(eigenvalues[0]), float(eigenvalues[-1])
-    if smallest <= _SINGULAR * largest:
-        raise ValueError(
-            "The innovation covariance S is singular to working precision in "
-            "the basis of the data space: with each basis vector scaled by "
-            "the standard deviation S gives along it, the smallest "
-            f"eigenvalue of its matrix is {smallest / largest:.3g} of the "
-            f"largest, which is zero to rounding (the threshold is "
-            f"{_SINGULAR:g}). Either some combination of the data is certain "
-            "under the forecast and the error of the data together, and an "
-            "analysis divides by its variance; or the basis of the data "
-            "space is too far from orthonormal for the matrix to be "
-            f"factored, whatever S is as an operator. {remedies}"
-        )
+
+    def __repr__(self) -> str:
+        return f"Copied({self._operator!r})"
+
+
+def _guarded(operator: LinearOperator, /) -> LinearOperator:
+    """An operator a filter may apply to vectors it keeps: the operator
+    itself where it is a matrix or a diagonal, whose products write
+    nowhere but their result, and otherwise the operator applied to
+    copies."""
+    if isinstance(operator, (MatrixLinearOperator, DiagonalLinearOperator, _Copied)):
+        return operator
+    return _Copied(operator)
+
+
+def _total(increments: Sequence[Estimate] | None, /) -> Estimate | None:
+    """The sum of the increments of a log evidence, their standard errors
+    combined as those of independent estimates; None where none was asked
+    for."""
+    if increments is None:
+        return None
+    return combine_log_normalizer([(1.0, increment) for increment in increments])
+
+
+def _is_finite(space: HilbertSpace, vector: Any, /) -> bool:
+    """Whether a vector is finite: in its components where the space has
+    them, and otherwise in its norm."""
+    if isinstance(space, CoordinateSpace):
+        return bool(np.all(np.isfinite(space.to_components(vector))))
+    return math.isfinite(float(space.squared_norm(vector)))
 
 
 def _fast(space: HilbertSpace, /) -> bool:
@@ -445,20 +529,25 @@ class _CongruenceChain(LinearOperator):
         return f"CongruenceChain({len(self._steps)} steps)"
 
 
-class _Update:
-    """One analysis in the data-space form, with what later steps reuse.
+class _Analysis:
+    """One analysis: the linear Gaussian inversion of an observation with the
+    forecast as its prior, and what the steps after it are written with.
 
-    For a basis ``b_j`` of the data space the vectors ``a_j = H* b_j`` and
-    ``g_j = P_f a_j`` are computed once, and ``S = H P_f H* + R`` is then a
-    matrix. With ``M`` the matrix of ``S^-1`` between coefficient vectors,
-    everything an analysis and a smoother need is a combination of the two
-    families:
+    With ``K`` the inversion's Kalman operator, ``H`` the observation and
+    ``P_f`` the forecast covariance, each an operator and none assembled:
 
     .. code-block:: text
 
-        G S^-1 G* = sum_ij M_ij g_i (g_j, .)       the reduction of covariance
-        H* S^-1 H = sum_ij M_ij a_i (a_j, .)       the information
-        C = I - K H = I - sum_ij M_ij g_i (a_j, .)
+        P_a = (I - K H) P_f                 the inversion's posterior covariance
+        K H P_f = P_f H* S^-1 H P_f         the reduction of covariance
+        C = I - K H                         a forecast error to an analysis error
+        W = H* S^-1                         the data to the adjoint variables
+        W H = H* S^-1 H                     the information
+
+    ``W`` is the observation's adjoint after the inverse of the normal
+    operator where the normal equations are solved in the data space, and
+    the inverse of the forecast covariance after ``K`` where they are solved
+    in the state space, which are the same operator.
     """
 
     def __init__(
@@ -469,18 +558,21 @@ class _Update:
         /,
         *,
         solver: Any,
-        n_jobs: int | None,
+        evidence: dict[str, Any] | None,
         observe: LinearOperator | None = None,
         predicted: Any = None,
     ) -> None:
         """
         Args:
-            forecast: the law of the state before the data.
+            forecast: the law of the state before the data, as the filter's
+                representation gives it to the inversion.
             forward_problem: the observation, with the error of its data.
             data: the data.
-            solver: how ``S`` is inverted; None for a Cholesky
-                factorization.
-            n_jobs: workers for the applications, one for each datum.
+            solver: how the normal equations are solved, as
+                :class:`~pygeoinf.inference.gaussian.LinearGaussianInversion`
+                takes it; None for its default.
+            evidence: the keyword arguments of the inversion's
+                ``log_evidence``, or None for no evidence.
             observe: the linear operator the analysis is made with, when it
                 is not the forward problem's own: its derivative at the
                 forecast's expectation, for an observation that is not
@@ -490,153 +582,106 @@ class _Update:
                 own value there.
 
         Raises:
-            ValueError: if ``S`` is singular, to rounding, as
-                :func:`_require_invertible` tests it.
+            ValueError: if the data, the expectation of the forecast or
+                what the observation predicts from it, or the expectation
+                of the analysis, are not finite.
         """
-        from ..numerics.functional_calculus import log_determinant
-
-        if observe is None:
-            observe = forward_problem.forward_operator
-        space, data_space = forecast.domain, observe.codomain
-        require_coordinates(data_space)
-        count = data_space.dim
-        basis = [data_space.basis_vector(index) for index in range(count)]
-        sensed = observe.adjoint.apply_block(basis, n_jobs=n_jobs)
-        crossed = forecast.covariance.apply_block(sensed, n_jobs=n_jobs)
-        matrix = data_space.components_of(observe.apply_block(crossed, n_jobs=n_jobs))
-        if predicted is None:
-            predicted = observe(forecast.expectation)
-        error = forward_problem.error_measure if forward_problem.has_error else None
-        if error is not None:
-            matrix = matrix + error.covariance.matrix(form="components")
-            predicted = data_space.add(predicted, error.expectation)
-        galerkin = data_space.apply_gram_to_columns(matrix)
-        galerkin = 0.5 * (galerkin + galerkin.T)
-        _require_invertible(
-            galerkin,
-            "Give the observation an error, with a covariance of full rank; "
-            "or leave out the data that repeat what the others say, or that "
-            "the forecast already holds certain."
-            if error is None
-            else "The error of the data has a covariance that lacks rank "
-            "there, or one too small beside the forecast's to survive the "
-            "rounding of the sum. Give the observation an error whose "
-            "covariance has full rank and is not negligible beside the "
-            "spread the forecast gives the data; or leave out the data "
-            "that repeat what the others say.",
-        )
-        normal = LinearOperator.from_matrix(
-            data_space,
-            data_space,
-            galerkin,
-            form="galerkin",
-            traits=_DEFINITE,
-        )
-        inverse = resolve_solver(solver, normal, default=CholeskySolver())(normal)
+        space = forecast.domain
+        problem = forward_problem
+        given = forward_problem.forward_operator if observe is None else observe
+        # The observation is applied to the forecast's expectation and
+        # inside every solve, so one that works in place sees copies.
+        observe = _guarded(given)
+        if observe is not problem.forward_operator or not isinstance(
+            problem, LinearForwardProblem
+        ):
+            error = forward_problem.error if forward_problem.has_error else None
+            problem = LinearForwardProblem(observe, error=error)
+        data_space = problem.data_space
+        if not _is_finite(data_space, data):
+            raise ValueError(
+                "The data of the observation are not finite: a NaN or an "
+                "infinity among them. An analysis conditions on numbers."
+            )
+        expected = observe(forecast.expectation)
+        # Asked before anything is solved: a solver given what is not a
+        # number raises in its own words, or returns it.
+        if not (
+            _is_finite(space, forecast.expectation)
+            and _is_finite(data_space, expected)
+            and (predicted is None or _is_finite(data_space, predicted))
+        ):
+            raise ValueError(
+                "The expectation of the forecast, or what the observation "
+                "predicts from it, is not finite: it has overflowed or is "
+                "not a number, and an analysis conditions numbers."
+            )
+        inversion = LinearGaussianInversion(problem, forecast, solver=solver)
+        if predicted is not None:
+            # The innovation of an observation that is not linear is the
+            # data less its own value at the forecast's expectation; the
+            # inversion takes the data less the derivative's.
+            data = data_space.add(data_space.subtract(data, predicted), expected)
+        posterior = inversion(data)
+        if not _is_finite(space, posterior.expectation):
+            raise ValueError(
+                "The expectation of the analysis is not finite: the solve "
+                "of its normal equations overflowed, or returned what is "
+                "not a number."
+            )
+        if problem.has_error:
+            expected = data_space.add(expected, problem.error_measure.expectation)
 
         self.forecast = forecast
-        self.forward_problem = forward_problem
-        self.error = error
+        self.forward_problem = problem
         self.observe = observe
         self.space = space
         self.data_space = data_space
-        self.sensed_vectors = tuple(sensed)
-        self.cross_vectors = tuple(crossed)
-        self.normal = normal
-        self.inverse = inverse
-        self.innovation = data_space.subtract(data, predicted)
-        self.solved = inverse(self.innovation)
-        self.expectation = space.add(
-            forecast.expectation,
-            self.gain(data_space.to_components(self.solved)),
-        )
-        misfit = float(data_space.inner_product(self.innovation, self.solved))
-        volume = log_determinant(normal, method="dense").value
-        self.log_evidence = -0.5 * (misfit + volume + count * np.log(2.0 * np.pi))
-
-    @cached_property
-    def gain(self) -> LinearOperator:
-        """Coefficients to the combination of the ``g_j`` they weight."""
-        return LinearOperator.from_vectors(self.space, self.cross_vectors)
-
-    @cached_property
-    def sensed(self) -> LinearOperator:
-        """Coefficients to the combination of the ``a_j`` they weight."""
-        return LinearOperator.from_vectors(self.space, self.sensed_vectors)
-
-    @cached_property
-    def inverse_matrix(self) -> np.ndarray:
-        """``M``: the matrix of ``S^-1`` between coefficient vectors, the
-        inverse of the Galerkin matrix of ``S``. Read from the inverse the
-        solver made, so that a pseudo-inverse stays one."""
-        components = self.inverse.matrix(form="components")
-        matrix = self.data_space.solve_gram_to_columns(components.T).T
-        return 0.5 * (matrix + matrix.T)
-
-    @cached_property
-    def weights(self) -> LinearOperator:
-        """``M`` as an operator on coefficient vectors."""
-        coefficients = EuclideanSpace(self.data_space.dim)
-        return LinearOperator.from_matrix(
-            coefficients,
-            coefficients,
-            self.inverse_matrix,
-            form="components",
-            traits=_COVARIANCE,
-        )
-
-    @cached_property
-    def kalman_operator(self) -> LinearOperator:
-        """``K = P_f H* S^-1``, from the data space to the state space."""
-        cross = self.gain @ self.data_space.coordinate_projection()
-        return cross @ self.inverse
-
-    @cached_property
-    def reduction(self) -> LinearOperator:
-        """``G S^-1 G*``, what the analysis takes off the covariance."""
-        return (self.gain @ self.weights @ self.gain.adjoint).with_traits(_COVARIANCE)
-
-    @cached_property
-    def information(self) -> LinearOperator:
-        """``H* S^-1 H``."""
-        return (self.sensed @ self.weights @ self.sensed.adjoint).with_traits(
-            _COVARIANCE
+        self.inversion = inversion
+        self.kalman_operator = inversion.kalman_operator
+        self.posterior = posterior
+        self.expectation = posterior.expectation
+        self.covariance = inversion.covariance
+        self.innovation = data_space.subtract(data, expected)
+        self.log_evidence: Estimate | None = (
+            None if evidence is None else inversion.log_evidence(data, **evidence)
         )
 
     @cached_property
     def residual(self) -> LinearOperator:
         """``C = I - K H``, carrying a forecast error to an analysis error."""
-        return (
-            LinearOperator.identity(self.space)
-            - self.gain @ self.weights @ self.sensed.adjoint
-        )
+        return LinearOperator.identity(self.space) - self.kalman_operator @ self.observe
 
     @cached_property
-    def covariance(self) -> LinearOperator:
-        """``P_f - G S^-1 G*``, the analysis covariance as the forecast's
-        less the reduction."""
-        return (self.forecast.covariance - self.reduction).with_traits(_COVARIANCE)
+    def reduction(self) -> LinearOperator:
+        """``K H P_f``, what the analysis takes off the covariance."""
+        return (
+            self.kalman_operator @ self.observe @ self.forecast.covariance
+        ).with_traits(_COVARIANCE)
 
-    def pull_back(self, datum: Any, /) -> Any:
-        """``H*`` applied to a data vector, through the kept ``a_j``."""
-        return self.sensed(self.data_space.to_components(datum))
+    @cached_property
+    def sensing(self) -> LinearOperator:
+        """``W = H* S^-1``, from the data space to the state space."""
+        inversion = self.inversion
+        if inversion.normal_operator.formalism == "data_space":
+            return self.observe.adjoint @ inversion.inverse_normal_operator
+        return self.forecast.precision @ self.kalman_operator
 
-    def draw(self) -> Draw | None:
-        """How a centered draw of the forecast becomes one of the analysis:
-        ``x - K (H x + e)`` with ``e`` a centered draw of the error."""
-        error, data_space = self.error, self.data_space
-        if error is not None and not error.can_sample:
-            return None
-        residual, kalman = self.residual, self.kalman_operator
+    @cached_property
+    def information(self) -> LinearOperator:
+        """``H* S^-1 H``."""
+        return (self.sensing @ self.observe).with_traits(_COVARIANCE)
 
-        def draw(rng: Generator | None, state: Any) -> Any:
-            state = residual(state)
-            if error is None:
-                return state
-            noise = data_space.subtract(error.sample(rng=rng), error.expectation)
-            return self.space.subtract(state, kalman(noise))
+    @cached_property
+    def sensed_innovation(self) -> Any:
+        """``H* S^-1 v`` for the innovation ``v``: one solve."""
+        return self.sensing(self.innovation)
 
-        return draw
+    @property
+    def rank(self) -> int:
+        """The largest rank the reduction and the information can have: the
+        smaller of the dimensions of the data and of the state."""
+        return min(self.space.dim, self.data_space.dim)
 
 
 class CovarianceRepresentation(ABC):
@@ -659,9 +704,9 @@ class CovarianceRepresentation(ABC):
         """
         Args:
             n_jobs: workers for the loops of independent applications a
-                representation makes: of the forecast covariance to one
-                vector for each datum at every analysis, and whatever the
-                representation adds. Serial by default; see
+                representation makes: of a propagator, or of an analysis
+                with its solve, to one vector for each direction the
+                representation holds. Serial by default; see
                 :mod:`pygeoinf.parallel`.
         """
         self._n_jobs = n_jobs
@@ -687,6 +732,26 @@ class CovarianceRepresentation(ABC):
     def _initial(self, prior: GaussianMeasure, /) -> GaussianMeasure:
         """The prior on the initial state, as this representation holds it."""
         return self._hold_measure(prior)
+
+    def _invertible(self, measure: GaussianMeasure, /) -> GaussianMeasure:
+        """A law this representation holds, with the inverse of its
+        covariance: what an analysis solved on the state space, with
+        ``ModelSpace(...)``, takes as its prior.
+
+        Raises:
+            ValueError: if the law carries no precision and the
+                representation has none to give it.
+        """
+        if measure.precision is None:
+            raise ValueError(
+                "ModelSpace(...) solves an analysis on the state space, with "
+                "the inverse of the forecast covariance, and a forecast held "
+                f"by {self!r} has none: its covariance is an operator that is "
+                "applied and never inverted. DenseCovariance() holds a "
+                "matrix and inverts it; or give a solver that is not "
+                "wrapped, and the analysis is solved in the data space."
+            )
+        return measure
 
     def _forecast(
         self,
@@ -714,28 +779,23 @@ class CovarianceRepresentation(ABC):
         )
         return self._hold_measure(_measure(space, expectation, chain))
 
-    def _analysis(self, update: _Update, /) -> GaussianMeasure:
-        """The forecast of *update* conditioned on its data."""
-        chain = _CongruenceChain.over_measure(
-            update.forecast,
-            outer=None,
-            addend=-update.reduction,
-            draw=update.draw(),
-        )
-        return self._hold_measure(_measure(update.space, update.expectation, chain))
+    def _analysis(self, analysis: _Analysis, /) -> GaussianMeasure:
+        """The forecast of *analysis* conditioned on its data: the
+        inversion's posterior, as this representation holds it."""
+        return self._hold_measure(analysis.posterior)
 
     def _adjoint_analysis(
-        self, adjoint: LinearOperator | None, update: _Update, /
+        self, adjoint: LinearOperator | None, analysis: _Analysis, /
     ) -> LinearOperator:
         """``H* S^-1 H + C* L C``: the adjoint covariance before the data
         of an analysis, from the one after them (None for zero)."""
         if adjoint is None:
-            return self._hold_operator(update.information)
+            return self._hold_operator(analysis.information)
         chain = _CongruenceChain.over_operator(
-            update.space,
+            analysis.space,
             adjoint,
-            outer=update.residual.adjoint,
-            addend=update.information,
+            outer=analysis.residual.adjoint,
+            addend=analysis.information,
         )
         return self._hold_operator(chain)
 
@@ -859,23 +919,32 @@ class _MatrixSampler:
 class ExactCovariance(CovarianceRepresentation):
     """The covariance as the history of the steps that made it.
 
-    Nothing is compressed and nothing is assembled on the state space. Each
-    forecast adds a propagator to the history and each analysis the ``m``
-    vectors of its Kalman operator, and the covariance is applied by running
-    down the history and back.
+    Nothing is compressed and nothing is assembled. A forecast is the law
+    before it carried through a propagator, and an analysis is the posterior
+    the linear Gaussian inversion returns, whose covariance ``(I - K H) P_f``
+    is applied through the forecast covariance and a solve with ``S``.
 
-    **The cost is deferred, and it grows.** A forecast costs nothing when it
-    is made. One application of the covariance after ``k`` forecasts costs
-    ``2 k`` propagations, one propagator and one adjoint for each, and an
-    analysis makes ``m`` of them, one for each datum. A run of ``K`` cycles
-    with ``m`` data in each therefore costs ``m K (K + 1)`` propagations,
-    beside the ``K`` that carry the expectation, and every later use of a
-    covariance pays for its history again. It is the representation for a
-    short record, and the reference the others are tested against.
+    **The cost is deferred, and it multiplies.** A forecast costs nothing
+    when it is made, and an analysis one solve, for its expectation. But one
+    application of an analysis covariance applies the forecast covariance
+    behind it twice and solves once with ``S``, each iteration of the solve
+    applying the forecast covariance again; and that covariance is the
+    analysis before it between a propagator and its adjoint. With ``i_k``
+    the iterations of the solve of analysis ``k``, an application after
+    ``K`` analyses costs on the order of the product of the ``2 + i_k``,
+    whatever the number of data. A solver that factorizes ``S`` brings each
+    factor down to two, after one application of the forecast covariance for
+    each datum, and the cost still doubles with every analysis. It is the
+    representation for a record of a few observations, and the reference
+    the others are tested against.
 
     The laws it returns can be drawn from whenever the prior, the process
-    noise and the observation errors can: a draw is carried through the same
-    history.
+    noise and the observation errors can. A draw is carried through the
+    same history: it solves once for the analysis it is of, and the Kalman
+    operator of that analysis applies the forecast covariance behind it,
+    which solves again for every analysis before. A draw's solves therefore
+    multiply as an application's do, one, three and seven of them after
+    one, two and three analyses solved by factorization.
     """
 
     def _hold_measure(self, measure: GaussianMeasure, /) -> GaussianMeasure:
@@ -893,11 +962,21 @@ class DenseCovariance(CovarianceRepresentation):
     from a factor of it made when the first draw is asked for. The state
     space must have coordinates.
 
-    **The cost is paid at each forecast**: ``2 n`` propagations, a propagator
-    and an adjoint for each basis direction, which is where ``n_jobs`` goes.
-    A smoother's backward pass costs the same again for each interval. It is
+    **The cost is paid at each step**: ``2 n`` propagations a forecast, a
+    propagator and an adjoint for each basis direction, and ``n`` solves an
+    analysis, one application of the posterior covariance for each, which is
+    where ``n_jobs`` goes. A smoother's backward pass costs the same order
+    again for each cycle. None of it grows with the number of data. It is
     the representation for a state small enough to hold ``n^2`` numbers and
-    to afford ``n`` propagations a cycle.
+    to afford ``n`` propagations and ``n`` solves a cycle.
+
+    A matrix can be inverted, so this is the representation that takes an
+    analysis solved on the state space: with ``ModelSpace(...)`` as the
+    solver, of the filter or of one observation, the normal equations are
+    those of the state's dimension, ``P_f^-1 + H* R^-1 H``, and the inverse
+    of the forecast covariance is a Cholesky factorization of the matrix
+    held. That is the form for many data and a small state; it needs the
+    forecast covariance and the error's to be invertible.
     """
 
     def _hold_measure(self, measure: GaussianMeasure, /) -> GaussianMeasure:
@@ -921,6 +1000,32 @@ class DenseCovariance(CovarianceRepresentation):
 
     def _hold_operator(self, operator: LinearOperator, /) -> LinearOperator:
         return operator.assembled(n_jobs=self._n_jobs)
+
+    def _invertible(self, measure: GaussianMeasure, /) -> GaussianMeasure:
+        if measure.precision is not None:
+            return measure
+        held = self._hold_measure(measure)
+        precision = CholeskySolver()(held.covariance.with_traits(_DEFINITE))
+        return GaussianMeasure(
+            held.domain,
+            expectation=held.expectation,
+            covariance=held.covariance,
+            precision=precision.with_traits(_DEFINITE),
+            sample=_centered(held),
+            unsafe=True,
+        )
+
+
+def _centered(measure: GaussianMeasure, /) -> Callable[[Generator | None], Any] | None:
+    """Draws of a measure less its expectation, or None when it has none."""
+    if not measure.can_sample:
+        return None
+    space = measure.domain
+
+    def fluctuation(rng: Generator | None) -> Any:
+        return space.subtract(measure.sample(rng=rng), measure.expectation)
+
+    return fluctuation
 
 
 class BackgroundPlusLowRank(LinearOperator):
@@ -995,9 +1100,38 @@ class LowRankCovariance(CovarianceRepresentation):
 
     Every law the filter carries has covariance ``P = B + U S U*``, a
     :class:`BackgroundPlusLowRank`, with ``B`` the same throughout and the
-    rank of the departure at most *rank*. An analysis adds one direction
-    for each datum, and the departure is then cut back to the *rank*
-    eigenvalues largest in magnitude.
+    rank of the departure at most *rank*. An analysis takes from it the
+    reduction of covariance ``K H P_f``, an operator of rank at most the
+    number of data, compressed without being assembled, and the departure
+    is then cut back to the *rank* eigenvalues largest in magnitude.
+
+    **An analysis costs a few times the rank in solves.** The reduction is
+    probed on an orthonormal basis ``W`` of its approximate range and
+    replaced by ``(D W) (W* D W)^+ (D W)*``, which for a non-negative
+    operator ``D`` is never larger than ``D`` whatever the basis, so the
+    covariance is not understated by it; and it is ``D`` itself when the
+    basis spans the range. The basis has ``min(r + 10, m, n)`` vectors for
+    ``m`` data and a state of dimension ``n``. Where that is the whole
+    range, as with fewer data than ``r + 10``, the reduction is found
+    exactly in two passes of that many applications; otherwise in four, the
+    range being refined by a pass through the operator and back. Each
+    application is one solve with ``S``. The probes are random, drawn as the
+    other compressions' are, from a stream fixed by the representation's
+    seed. Where the basis has the whole range the analysis does not depend
+    on them; where the rank truncates it does, so that the answer of a
+    filter at a truncating rank is that of its seed, the same each time the
+    filter is called and another for another seed.
+
+    **The compression is of what the solves returned.** The reduction is
+    applied through solves with ``S``, and "never larger" holds of the
+    operator they give. With a solver that factorizes, that is the
+    reduction to rounding. With an iterative one it is the reduction to the
+    solver's tolerance, and the covariance held can then fall below the one
+    it stands for by about that relative tolerance times a modest factor:
+    some parts in ten million with conjugate gradients at their default of
+    ``1e-8``. A loose tolerance, a hundredth say, can leave the held
+    covariance indefinite. Everything below about what is conservative is
+    said of exact solves, and holds to the accuracy of the solves made.
 
     **With a stationary background the truncation is conservative.** When
     ``B`` is the covariance of a stationary measure of the system,
@@ -1086,8 +1220,9 @@ class LowRankCovariance(CovarianceRepresentation):
                 stationary measure of the system the filter runs on, so that
                 a forecast carries it exactly. The claim is not checked here.
             rng: the generator that seeds the randomized compressions: of
-                a prior that is not the background, and of every forecast
-                when the background is not stationary. One seed is spawned
+                a prior that is not the background, of every analysis, and
+                of every forecast when the background is not stationary, as
+                of a smoother's backward steps. One seed is spawned
                 from it here, and nothing is drawn from it afterwards: each
                 compression draws its probes from a stream of its own, fixed
                 by that seed and by how many compressions lie behind the law
@@ -1097,8 +1232,8 @@ class LowRankCovariance(CovarianceRepresentation):
                 not disturb one another. With no generator the seed is
                 taken from the operating system, once.
             n_jobs: workers for the ``r`` propagations of a forecast and of
-                a smoother's backward step, and for the applications an
-                analysis makes.
+                a smoother's backward step, and for the applications, each
+                with its solve, that an analysis makes.
 
         Raises:
             TypeError: if the background is neither a Gaussian measure nor a
@@ -1152,12 +1287,15 @@ class LowRankCovariance(CovarianceRepresentation):
     #                         Holding a covariance                      #
     # ----------------------------------------------------------------- #
 
-    def _stream(self, compressions: int, /) -> Generator:
+    def _stream(self, compressions: int, /, *, backward: bool = False) -> Generator:
         """The generator for the compression of a law with that many
-        behind it: the same stream whenever it is asked for."""
+        behind it, or with *backward* for the compression a smoother's
+        backward pass makes at that law: the same stream whenever it is
+        asked for."""
         seed = self._seed
+        key = (compressions, 1) if backward else (compressions,)
         return default_rng(
-            SeedSequence(seed.entropy, spawn_key=(*seed.spawn_key, compressions))
+            SeedSequence(seed.entropy, spawn_key=(*seed.spawn_key, *key))
         )
 
     def _law(
@@ -1346,29 +1484,74 @@ class LowRankCovariance(CovarianceRepresentation):
         )
         return self._law(expectation, found, compressions + 1)
 
-    def _analysis(self, update: _Update, /) -> GaussianMeasure:
-        held, compressions = self._held(update.forecast)
-        vectors = list(update.cross_vectors)
-        core = -update.inverse_matrix
+    def _from_below(
+        self, operator: LinearOperator, rank: int, stream: Generator, /
+    ) -> tuple[list[Any], np.ndarray]:
+        """A non-negative operator of rank at most *rank*, replaced by one
+        that is never larger: vectors ``y_i`` and a symmetric matrix ``M``
+        with ``sum_ij M_ij y_i (y_j, .)`` no larger than the operator, and
+        equal to it where the basis probed spans its range.
+
+        The operator is probed on an orthonormal basis ``W`` of its
+        approximate range, of ``min(r + 10, rank)`` vectors, and replaced by
+        ``(D W) (W* D W)^+ (D W)*``. Where the basis has the whole of the
+        range one pass finds it; otherwise it is refined by one pass through
+        the operator and back.
+        """
+        space = operator.domain
+        wanted = min(self._rank + 10, rank)
+        basis = random_range(
+            operator,
+            rank=wanted,
+            oversampling=0,
+            power=0 if wanted >= rank else 1,
+            max_rank=rank,
+            rng=stream,
+            n_jobs=self._n_jobs,
+        )
+        if not basis:
+            return [], np.zeros((0, 0))
+        images = operator.apply_block(basis, n_jobs=self._n_jobs)
+        core = np.array(
+            [[space.inner_product(image, w) for image in images] for w in basis]
+        )
+        values, rotation = np.linalg.eigh(0.5 * (core + core.T))
+        kept = values > _NEGLIGIBLE * max(float(values[-1]), 0.0)
+        if not np.any(kept):
+            return [], np.zeros((0, 0))
+        inverse = (rotation[:, kept] / values[kept]) @ rotation[:, kept].T
+        return images, inverse
+
+    def _analysis(self, analysis: _Analysis, /) -> GaussianMeasure:
+        held, compressions = self._held(analysis.forecast)
+        vectors, core = self._from_below(
+            analysis.reduction, analysis.rank, self._stream(compressions)
+        )
+        core = -core
         if held is not None:
             vectors = [*held.vectors, *vectors]
             core = _block_diagonal(np.diag(held.eigenvalues), core)
-        departure = _low_rank(update.space, vectors, core, rank=self._rank)
-        return self._law(update.expectation, departure, compressions)
+        departure = _low_rank(analysis.space, vectors, core, rank=self._rank)
+        return self._law(analysis.expectation, departure, compressions + 1)
 
     def _adjoint_analysis(
-        self, adjoint: LinearOperator | None, update: _Update, /
+        self, adjoint: LinearOperator | None, analysis: _Analysis, /
     ) -> LinearOperator:
-        vectors = list(update.sensed_vectors)
-        core = update.inverse_matrix
-        if isinstance(adjoint, _Spectral):
-            back = update.residual.adjoint
-            vectors = [*(back(vector) for vector in adjoint.vectors), *vectors]
+        if adjoint is not None and not isinstance(adjoint, _Spectral):
+            return super()._adjoint_analysis(adjoint, analysis)
+        _, compressions = self._held(analysis.forecast)
+        vectors, core = self._from_below(
+            analysis.information,
+            analysis.rank,
+            self._stream(compressions, backward=True),
+        )
+        if adjoint is not None:
+            back = analysis.residual.adjoint
+            carried = back.apply_block(adjoint.vectors, n_jobs=self._n_jobs)
+            vectors = [*carried, *vectors]
             core = _block_diagonal(np.diag(adjoint.eigenvalues), core)
-        elif adjoint is not None:
-            return super()._adjoint_analysis(adjoint, update)
-        held = _low_rank(update.space, vectors, core, rank=self._rank)
-        return LinearOperator.zero(update.space) if held is None else held
+        held = _low_rank(analysis.space, vectors, core, rank=self._rank)
+        return LinearOperator.zero(analysis.space) if held is None else held
 
     def _adjoint_forecast(
         self, adjoint: LinearOperator, propagator: LinearOperator, /

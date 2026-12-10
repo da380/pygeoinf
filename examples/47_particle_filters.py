@@ -59,6 +59,13 @@ The first experiment is what particles are for: a law that is not Gaussian,
 and a few data. The second is where they stop, and where an ensemble Kalman
 filter, with its remedies, takes over.
 
+The weights need only the misfit of each member, and no filter computes the
+evidence unless it is asked to, with ``evidence=True``: the first experiment
+asks, to set the estimates beside the grid's. The observations of the
+second are given with the solver of their analyses, a Cholesky
+factorization: the optimal proposal and the ensemble Kalman filter solve
+with it, and the bootstrap filter solves nothing.
+
 Needs matplotlib.
 """
 
@@ -68,6 +75,7 @@ import matplotlib.pyplot as pyplot
 import numpy as np
 
 from pygeoinf import (
+    CholeskySolver,
     ForwardProblem,
     GaussianMeasure,
     LinearForwardProblem,
@@ -157,15 +165,20 @@ for index, datum in enumerate(truth.data):
 exact_positive = [d[grid > 0.0].sum() * cell for d in exact_densities]
 
 MEMBERS = 2000
-particle = ParticleFilter(problem, prior, size=MEMBERS, rng=np.random.default_rng(1))(
-    truth.data
-)
-ensemble = EnsembleKalmanFilter(
-    problem, prior, form="stochastic", size=MEMBERS, rng=np.random.default_rng(1)
+particle = ParticleFilter(
+    problem, prior, size=MEMBERS, evidence=True, rng=np.random.default_rng(1)
 )(truth.data)
-extended = ExtendedKalmanFilter(problem, prior, covariance=DenseCovariance())(
-    truth.data
-)
+ensemble = EnsembleKalmanFilter(
+    problem,
+    prior,
+    form="stochastic",
+    size=MEMBERS,
+    evidence=True,
+    rng=np.random.default_rng(1),
+)(truth.data)
+extended = ExtendedKalmanFilter(
+    problem, prior, covariance=DenseCovariance(), evidence=True
+)(truth.data)
 
 
 def values(law):
@@ -185,12 +198,16 @@ small_positive = [
 # The same filter from other seeds: what one run gives is one draw.
 REPEATS = 20
 repeats = [
-    ParticleFilter(problem, prior, size=MEMBERS, rng=np.random.default_rng(100 + seed))(
-        truth.data
-    )
+    ParticleFilter(
+        problem,
+        prior,
+        size=MEMBERS,
+        evidence=True,
+        rng=np.random.default_rng(100 + seed),
+    )(truth.data)
     for seed in range(REPEATS)
 ]
-repeat_evidence = np.array([run.log_evidence for run in repeats])
+repeat_evidence = np.array([run.log_evidence.value for run in repeats])
 repeat_positive = np.array(
     [run.analyses[-1].weights @ (values(run.analyses[-1]) > 0.0) for run in repeats]
 )
@@ -239,8 +256,8 @@ for name, (mean, deviation) in kalman_laws.items():
     print(f"   {name:26s}  {mean:8.3f}   {deviation:8.3f}   {inside:8.3f}")
 print(
     f"log evidence: exact {exact_evidence:.3f}; particle filter, an estimate, "
-    f"{particle.log_evidence:.3f}; ensemble Kalman filter {ensemble.log_evidence:.3f}; "
-    f"extended {extended.log_evidence:.3f}"
+    f"{particle.log_evidence.value:.3f}; ensemble Kalman filter "
+    f"{ensemble.log_evidence.value:.3f}; extended {extended.log_evidence.value:.3f}"
 )
 print(
     f"the particle filter from {REPEATS} other seeds, mean and deviation: log "
@@ -289,9 +306,12 @@ for column, count in enumerate(OBSERVED):
         form="components",
     )
     noisy = GaussianMeasure.from_standard_deviation(data_space, OBSERVATION_ERROR)
+    # The observations as a list, each with the solver of its analysis: the
+    # data at one time are at most forty, and a factorization suits them.
+    reading = LinearForwardProblem(watched, error=noisy)
     experiment = AssimilationProblem(
         lorenz,
-        [(moment, LinearForwardProblem(watched, error=noisy)) for moment in steps],
+        [(moment, reading, CholeskySolver()) for moment in steps],
         process_error=model_error,
     )
     for row in range(RECORDS):

@@ -9,11 +9,12 @@ sequential recursion on the same record.
 """
 
 import ast
+import itertools
 import pathlib
 
 import numpy as np
 import pytest
-from scipy.linalg import expm, solve_continuous_lyapunov
+from scipy.linalg import expm, solve_continuous_lyapunov, solve_discrete_lyapunov
 from scipy.stats import multivariate_normal
 
 import pygeoinf as gi
@@ -69,6 +70,118 @@ def component_covariance(measure):
 
 def components(space, vector):
     return space.to_components(vector)
+
+
+class ManyData:
+    """A stable linear system of twenty state variables on a dense metric,
+    observed once after an interval by *count* data, in a data space with a
+    dense metric of its own, through an error that is not centered and
+    whose covariance is not diagonal.
+
+    The error's covariance operator is a multiple of the identity plus
+    three directions of further variance. The normal operator of the
+    analysis, ``H P H* + R``, is then a multiple of the identity plus an
+    operator of rank at most twenty-three, whatever the number of data: a
+    solver that needs one iteration for each distinct eigenvalue needs no
+    more for ten times the data, and a count of applications that grows
+    with the data is a count of something assembled.
+
+    Every matrix is of components, as in the settings beside it.
+    """
+
+    start = 0.0
+    time = 0.4
+
+    def __init__(self, count, *, seed=0):
+        rng = np.random.default_rng([seed, count])
+        self.count = count
+        self.space = space = make_dense_metric_space(20)
+        self.data_space = data_space = make_dense_metric_space(count)
+        self.flow = 0.9 * np.linalg.qr(rng.standard_normal((20, 20)))[0]
+        self.read = rng.standard_normal((count, 20)) / np.sqrt(count)
+        self.noise_covariance = 0.05 * spd_matrix(rng, 20, shift=1.0)
+        self.prior_covariance = spd_matrix(rng, 20, shift=1.0)
+        self.prior_mean = rng.standard_normal(20)
+        # In components, the identity operator's covariance is the inverse
+        # of the Gram matrix, which is not diagonal.
+        further = rng.standard_normal((count, 3)) / np.sqrt(count)
+        self.error_covariance = 0.3**2 * np.linalg.inv(gram_of(data_space)) + (
+            further @ np.diag([0.5, 0.2, 0.1]) @ further.T
+        )
+        self.error_mean = 0.1 * rng.standard_normal(count)
+        self.prior = gaussian(space, self.prior_covariance, self.prior_mean)
+        self.noise = gaussian(space, self.noise_covariance)
+        self.error = gaussian(data_space, self.error_covariance, self.error_mean)
+        # The covariance the evolution over an interval leaves as it is.
+        self.stationary_covariance = solve_discrete_lyapunov(
+            self.flow, self.noise_covariance
+        )
+        self.stationary = gaussian(space, self.stationary_covariance)
+        self.operator = LinearOperator.from_matrix(
+            space, data_space, self.read, form="components"
+        )
+        self.system = LinearAutonomousSystem(
+            space,
+            propagator=lambda duration: LinearOperator.from_matrix(
+                space, space, self.flow, form="components"
+            ),
+        )
+        self.datum = self.problem().simulate(self.prior, rng=rng).data[0]
+
+    def problem(self, operator=None, *, solver=None, error="own"):
+        """The problem of the one observation, through *operator* in place
+        of the setting's own, with a solver of its own if one is given."""
+        forward = ForwardProblem(
+            self.operator if operator is None else operator,
+            error=self.error if isinstance(error, str) else error,
+        )
+        entry = (self.time, forward) if solver is None else (self.time, forward, solver)
+        return AssimilationProblem(
+            self.system, [entry], process_error=self.noise, start=self.start
+        )
+
+    def counted(self, operator=None):
+        """The observation, or another linear operator, counting how often
+        it is applied and how often its adjoint is: the operator, and the
+        two counts under ``"value"`` and ``"adjoint"``."""
+        inner = self.operator if operator is None else operator
+        tally = {"value": 0, "adjoint": 0}
+
+        def value(x):
+            tally["value"] += 1
+            return inner(x)
+
+        def adjoint(y):
+            tally["adjoint"] += 1
+            return inner.adjoint(y)
+
+        return (
+            LinearOperator.from_callables(
+                inner.domain, inner.codomain, value, adjoint=adjoint
+            ),
+            tally,
+        )
+
+    def kalman(self, prior_mean=None, prior_covariance=None):
+        """The forecast and the analysis of the one cycle, by hand: the two
+        expectations and the two covariances, of components. From the
+        setting's prior, or from another's moments."""
+        flow, read = self.flow, self.read
+        if prior_mean is None:
+            prior_mean = self.prior_mean
+        if prior_covariance is None:
+            prior_covariance = self.prior_covariance
+        forecast_mean = flow @ prior_mean
+        forecast = flow @ prior_covariance @ flow.T + self.noise_covariance
+        spread = read @ forecast @ read.T + self.error_covariance
+        gain = forecast @ read.T @ np.linalg.inv(spread)
+        innovation = self.datum - read @ forecast_mean - self.error_mean
+        return (
+            forecast_mean,
+            forecast,
+            forecast_mean + gain @ innovation,
+            forecast - gain @ read @ forecast,
+        )
 
 
 def filter_reference(mean, covariance, cycles):
@@ -685,6 +798,55 @@ class TestAStationaryMeasure:
         for unit in (1e-3, 1e-9):
             for axiom, defect in worst[1.0].items():
                 assert worst[unit][axiom] == pytest.approx(defect, rel=1e-6)
+
+    def test_the_sampled_check_holds_a_law_far_from_the_origin_to_its_covariance(
+        self, setting
+    ):
+        """A stationary law whose expectation is a hundred million of its
+        own deviations from the origin: the rounding allowed a covariance
+        is that of the draws' spread about their mean, and not of their
+        size, so a covariance declared at twice its value is still
+        refused."""
+        space = setting.space
+        deviation = float(np.sqrt(np.trace(setting.stationary_covariance)))
+        center = 1e8 * deviation * np.array([0.6, -0.5, 0.4])
+
+        def process_error(t, s):
+            # What keeps the expectation where it is: m = Phi m + m_q.
+            flow = setting.flow(t - s)
+            return gaussian(
+                space, setting.noise_covariance(t - s), center - flow @ center
+            )
+
+        def evolution(t, s):
+            flow = setting.flow(t - s)
+            return Operator.from_callables(
+                DirectSum([space, space]),
+                space,
+                lambda pair: flow @ pair[0] + pair[1],
+            )
+
+        problem = AssimilationProblem(
+            DrivenSystem(space, input_space=space, evolution=evolution),
+            [],
+            process_error=process_error,
+        )
+        covariance = setting.stationary_covariance
+        check_stationary_measure(
+            problem,
+            gaussian(space, covariance, center),
+            0.9,
+            0.2,
+            rng=np.random.default_rng(3),
+        )
+        with pytest.raises(AssertionError, match="covariance is unchanged"):
+            check_stationary_measure(
+                problem,
+                gaussian(space, 2.0 * covariance, center),
+                0.9,
+                0.2,
+                rng=np.random.default_rng(3),
+            )
 
     def test_a_point_mass_at_a_fixed_point_is_stationary(self, setting):
         """No variance in any direction: all that is left to allow for is
@@ -1384,6 +1546,220 @@ class TestTheProblem:
     def test_something_that_is_not_a_system_is_refused(self, setting):
         with pytest.raises(TypeError, match="DynamicalSystem"):
             AssimilationProblem(setting.propagator(0.1), [])
+
+
+class TestObservationsAndTheirSolvers:
+    """Observations are given as a list or added one at a time, and each may
+    carry the solver of its own analysis."""
+
+    def three(self, setting):
+        """Three observations of the setting's state, the middle one with a
+        solver and the last with a factory of one."""
+        first, second = (problem for _, problem in setting.observations)
+        third = LinearForwardProblem(setting.operators[0], error=setting.errors[1])
+        cholesky = gi.CholeskySolver()
+
+        def factory(normal):
+            return gi.CGSolver(rtol=1e-12)
+
+        return [(0.5, first), (0.9, second, cholesky), (1.3, third, factory)]
+
+    def build(self, setting, entries):
+        return AssimilationProblem(
+            setting.system,
+            entries,
+            process_error=setting.process_error,
+            start=setting.start,
+        )
+
+    def test_pairs_and_triples_are_mixed_in_one_list(self, setting):
+        entries = self.three(setting)
+        problem = self.build(setting, entries)
+        assert problem.times == (0.5, 0.9, 1.3)
+        assert problem.solvers == (None, entries[1][2], entries[2][2])
+        assert problem.solvers[1] is entries[1][2]
+        # The observations are the pairs they were before solvers.
+        assert [len(entry) for entry in problem.observations] == [2, 2, 2]
+        for (time, forward), entry in zip(problem.observations, entries):
+            assert time == entry[0] and forward is entry[1]
+        plain = self.build(setting, [entry[:2] for entry in entries])
+        assert plain.solvers == (None, None, None)
+
+    def test_every_kind_of_solver_an_inversion_takes_is_taken(self, setting):
+        forward = setting.observations[0][1]
+        kinds = [
+            None,
+            gi.CGSolver(),
+            gi.CholeskySolver(),
+            gi.ModelSpace(gi.CholeskySolver()),
+            gi.ModelSpace(None),
+            lambda normal: gi.CGSolver(),
+        ]
+        for kind in kinds:
+            problem = self.build(setting, [(0.5, forward, kind)])
+            assert problem.solvers == (kind,)
+            added = self.build(setting, []).with_observation(0.5, forward, solver=kind)
+            assert added.solvers == (kind,)
+
+    @pytest.mark.parametrize("order", list(itertools.permutations(range(3))))
+    def test_adding_one_at_a_time_is_the_list_in_any_order(self, setting, order):
+        entries = self.three(setting)
+        listed = self.build(setting, entries)
+        built = self.build(setting, [])
+        for index in order:
+            time, forward, *solver = entries[index]
+            built = built.with_observation(time, forward, solver=(solver or [None])[0])
+        assert built.times == listed.times
+        assert built.intervals == listed.intervals
+        assert built.start == listed.start and built.system is listed.system
+        assert all(
+            mine is theirs
+            for mine, theirs in zip(built.forward_problems, listed.forward_problems)
+        )
+        assert all(
+            mine is theirs for mine, theirs in zip(built.solvers, listed.solvers)
+        )
+        # The same problem: the same draw of a record from the same seed.
+        mine = built.simulate(setting.prior, rng=np.random.default_rng(3))
+        theirs = listed.simulate(setting.prior, rng=np.random.default_rng(3))
+        for first, second in zip(mine.data, theirs.data):
+            assert np.array_equal(first, second)
+        assert np.allclose(
+            component_covariance(built.process_error(0.9, 0.5)),
+            setting.noise_covariance(0.4),
+        )
+
+    def test_the_original_is_not_changed(self, setting):
+        entries = self.three(setting)
+        base = self.build(setting, entries[:2])
+        times, solvers = base.times, base.solvers
+        forwards, intervals = base.forward_problems, base.intervals
+        more = base.with_observation(1.3, entries[2][1], solver=entries[2][2])
+        assert more is not base and isinstance(more, AssimilationProblem)
+        assert more.times == (0.5, 0.9, 1.3) and len(more.solvers) == 3
+        assert base.times == times == (0.5, 0.9) and base.solvers == solvers
+        assert base.forward_problems == forwards and base.intervals == intervals
+        # Nor by an addition before its observations, or between them.
+        early = base.with_observation(0.3, entries[2][1])
+        assert early.times == (0.3, 0.5, 0.9) and base.times == (0.5, 0.9)
+        assert early.solvers == (None, None, entries[1][2])
+        # An observation at the start time itself is of the initial state.
+        initial = base.with_observation(setting.start, entries[2][1])
+        assert initial.times[0] == setting.start
+        assert initial.intervals == base.intervals
+
+    def test_what_an_addition_refuses_the_list_refuses(self, setting):
+        entries = self.three(setting)
+        base = self.build(setting, entries[:2])
+        forward = entries[2][1]
+        with pytest.raises(ValueError, match="already has an observation at time 0.9"):
+            base.with_observation(0.9, forward)
+        with pytest.raises(ValueError, match="strictly increasing"):
+            self.build(setting, [*entries[:2], (0.9, forward)])
+        with pytest.raises(ValueError, match="precedes the start time"):
+            base.with_observation(0.1, forward)
+        with pytest.raises(ValueError, match="start time"):
+            self.build(setting, [(0.1, forward), *entries[:2]])
+        for time in (float("nan"), float("inf"), -float("inf")):
+            with pytest.raises(ValueError, match="finite"):
+                base.with_observation(time, forward)
+        elsewhere = LinearForwardProblem(LinearOperator.identity(EuclideanSpace(3)))
+        with pytest.raises(ValueError, match="state space"):
+            base.with_observation(1.3, elsewhere)
+        with pytest.raises(TypeError, match="ForwardProblem"):
+            base.with_observation(1.3, setting.operators[0])
+        with pytest.raises(TypeError, match="ForwardProblem"):
+            self.build(setting, [(0.5, setting.operators[0])])
+        # A class is callable, and is not a solver: an instance of one is.
+        for solver in ("cholesky", 1.0e-8, gi.CholeskySolver, gi.GaussianMeasure):
+            with pytest.raises(TypeError, match="solver of observation 2"):
+                base.with_observation(1.3, forward, solver=solver)
+            with pytest.raises(TypeError, match="solver of observation 0"):
+                self.build(setting, [(0.5, forward, solver)])
+        with pytest.raises(TypeError, match=r"write CholeskySolver\(\)"):
+            base.with_observation(1.3, forward, solver=gi.CholeskySolver)
+        # Every refusal left the problem as it was.
+        assert base.times == (0.5, 0.9)
+
+    def test_a_triple_with_no_solver_is_the_pair(self, setting):
+        """None in the third place is an observation given no solver, so
+        the triples of a problem rebuild it as it is, solvers and all, where
+        its pairs alone rebuild it without them."""
+        entries = self.three(setting)
+        problem = self.build(setting, entries)
+        triples = list(zip(problem.times, problem.forward_problems, problem.solvers))
+        assert triples[0][2] is None
+        rebuilt = self.build(setting, triples)
+        assert rebuilt.times == problem.times
+        assert all(
+            mine is theirs for mine, theirs in zip(rebuilt.solvers, problem.solvers)
+        )
+        assert self.build(setting, problem.observations).solvers == (None,) * 3
+
+    def test_an_addition_has_steps_of_its_own(self, setting):
+        """A problem keeps the evolutions of its intervals once it has made
+        them. One with an observation added has other intervals, and makes
+        its own: its batch problem is the one the list gives, after the
+        original has made and kept its."""
+        entries = self.three(setting)
+        base = self.build(setting, [entries[0], entries[2]])
+        before = base.batch_problem(constraint="weak").forward_operator
+        more = base.with_observation(entries[1][0], entries[1][1])
+        listed = self.build(setting, entries)
+        mine = more.batch_problem(constraint="weak").forward_operator
+        theirs = listed.batch_problem(constraint="weak").forward_operator
+        assert mine.domain == theirs.domain and mine.domain != before.domain
+        model = listed.simulate(setting.prior, rng=np.random.default_rng(5)).model
+        for own, other in zip(mine(model), theirs(model)):
+            assert np.array_equal(own, other)
+        # And the original's is what it was.
+        again = base.batch_problem(constraint="weak").forward_operator
+        short = base.simulate(setting.prior, rng=np.random.default_rng(5)).model
+        for own, other in zip(again(short), before(short)):
+            assert np.array_equal(own, other)
+
+    def test_an_entry_is_a_pair_or_a_triple(self, setting):
+        forward = setting.observations[0][1]
+        for entry in ((0.5,), (0.5, forward, None, None), 0.5, forward):
+            with pytest.raises(TypeError, match="Observation 0 is given as"):
+                self.build(setting, [entry])
+
+    def test_the_batch_problem_does_not_read_them(self, setting):
+        """One inverse problem, whose estimator is given its own solver."""
+        entries = self.three(setting)
+        with_solvers = self.build(setting, entries)
+        without = self.build(setting, [entry[:2] for entry in entries])
+        data = with_solvers.simulate(setting.prior, rng=np.random.default_rng(4)).data
+        posteriors = [
+            gi.LinearGaussianInversion(
+                problem.batch_problem(constraint="weak"),
+                problem.batch_prior(setting.prior, constraint="weak"),
+                solver=gi.CholeskySolver(),
+            )(data)
+            for problem in (with_solvers, without)
+        ]
+        assert np.array_equal(
+            component_covariance(posteriors[0]), component_covariance(posteriors[1])
+        )
+
+    def test_a_model_s_problem_takes_them_too(self):
+        from pygeoinf.assimilation import DampedDiffusion
+        from pygeoinf.symmetric_space import circle
+
+        space = circle.Sobolev(8, 1.0, 0.3)
+        model = DampedDiffusion(
+            space,
+            damping=0.5,
+            diffusivity=0.1,
+            noise=lambda eigenvalues: (1.0 + 0.09 * eigenvalues) ** -2.0,
+        )
+        observe = space.point_evaluation_operator([0.3, 1.1])
+        error = gi.GaussianMeasure.from_standard_deviation(EuclideanSpace(2), 0.1)
+        forward = LinearForwardProblem(observe, error=error)
+        solver = gi.CholeskySolver()
+        problem = model.assimilation_problem([(0.5, forward), (1.0, forward, solver)])
+        assert problem.solvers == (None, solver)
+        assert problem.with_observation(0.2, forward).times == (0.2, 0.5, 1.0)
 
 
 def test_nothing_below_imports_the_package():

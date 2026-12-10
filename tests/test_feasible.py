@@ -25,7 +25,11 @@ from pygeoinf.numerics.solvers import ModelSpace
 from pygeoinf.traits import Traits
 
 from .conftest import (
+    DenseMetricSpace,
     WeightedSpace,
+    exact_level,
+    exact_misfit_level,
+    lens_extreme_point,
     make_dense_metric_space,
     make_weighted_space,
     spd_matrix,
@@ -1819,6 +1823,256 @@ class TestTheLevelSideOnQuadraticSets:
         assert by_distance == pytest.approx(line.extent(q, max_iterations=4), rel=1e-6)
         with pytest.raises(NotImplementedError, match="exhibiting"):
             feasible.fitting_model(via="dual")
+
+
+def _component_ellipsoid(space, shape, center=None):
+    """``{c + y : y^T S^-1 y <= 1}`` on components, as an Ellipsoid of the
+    space: its covariance operator has the component matrix ``S G``."""
+    matrix = shape @ space.gram_matrix()
+    traits = Traits.SELF_ADJOINT | Traits.POSITIVE_DEFINITE
+    return Ellipsoid(
+        space,
+        LinearOperator.from_matrix(
+            space, space, np.linalg.inv(matrix), form="components", traits=traits
+        ),
+        center=center,
+        covariance=LinearOperator.from_matrix(
+            space, space, matrix, form="components", traits=traits
+        ),
+    )
+
+
+def _pulled_inside(point, anchor, inside):
+    """The point drawn toward an interior anchor by the least of a ladder
+    of fractions that makes it a point of the set, by a test that does not
+    round; None if none does."""
+    for fraction in (0.0, *(10.0**power for power in range(-15, -3))):
+        candidate = anchor + (1.0 - fraction) * (point - anchor)
+        if inside(candidate):
+            return candidate
+    return None
+
+
+class TestTheEnclosureWhereRoundingMatters:
+    """The S-procedure ellipsoid against points of the set found another
+    way, where the two sets barely meet and where one is narrow beside the
+    other. Every level is evaluated in rational arithmetic on the floats
+    the sets hold, so a point counted as in the set is in it, and one
+    counted as outside the ellipsoid is outside it."""
+
+    @pytest.mark.parametrize("criterion", ["trace", "volume"])
+    @pytest.mark.parametrize("overlap", [1e-2, 1e-4, 1e-6, 1e-8, 1e-9, 1e-12])
+    def test_the_lens_of_two_disks(self, overlap, criterion):
+        """Two unit disks of a plane with a dense metric, their centers
+        ``2 - overlap`` apart: the tips of the lens, and points along its
+        two arcs, are in the ellipsoid, and the tips are on its edge."""
+        space = make_dense_metric_space(2)
+        gram = space.gram_matrix()
+        root = np.linalg.cholesky(gram)
+        # Two vectors orthonormal in the space's inner product.
+        along, across = np.linalg.solve(root.T, np.eye(2)).T
+        data = (2.0 - overlap) * along
+        prior, noise = Ball(space, radius=1.0), Ball(space, radius=1.0)
+        feasible = FeasiblePropertySet(
+            LinearOperator.identity(space),
+            LinearOperator.identity(space),
+            prior,
+            data,
+            noise=noise,
+        )
+        try:
+            result = feasible.outer_ellipsoid_result(
+                criterion=criterion, via="s_procedure"
+            )
+        except ValueError as refusal:
+            assert overlap < 1e-9, refusal
+            assert "empty" in str(refusal) or "arithmetic" in str(refusal)
+            return
+        ellipsoid = result.ellipsoid
+        middle = (1.0 - 0.5 * overlap) * along
+        half_angle = np.arccos(1.0 - 0.5 * overlap)
+
+        def inside(point):
+            return (
+                exact_level(prior, point) <= 1
+                and exact_misfit_level(noise, np.eye(2), data, point) <= 1
+            )
+
+        tested = 0
+        for fraction in np.linspace(-1.0, 1.0, 21):
+            angle = fraction * half_angle
+            for origin, sign in ((np.zeros(2), 1.0), (data, -1.0)):
+                arc = origin + sign * (np.cos(angle) * along + np.sin(angle) * across)
+                point = _pulled_inside(arc, middle, inside)
+                if point is None:
+                    continue
+                tested += 1
+                found = exact_level(ellipsoid, point)
+                assert found <= 1, (fraction, float(found) - 1.0)
+                if abs(fraction) == 1.0 and overlap >= 1e-9:
+                    # A tip: on the edge of the smallest ellipsoid, so a set
+                    # a part in a thousand smaller would have lost it.
+                    assert found > 1 - 1e-3
+        assert tested >= 20
+
+    @pytest.mark.parametrize(
+        "apart, outcome", [(1.9, "held"), (2.0, "unresolved"), (2.5, "none")]
+    )
+    def test_the_size_is_taken_at_the_estimate_it_is_given(self, apart, outcome):
+        """Two unit disks and equal weights, the estimate midway between
+        their centers, where the weighted sum is a quarter of the squared
+        distance and its gradient nothing. Overlapping, the squared radius
+        is one less that, and no smaller; touching, it is within rounding
+        of nothing and is refused as that; apart, no point has a weighted
+        sum of one, and that is what is said."""
+        from pygeoinf.geometry.feasible import (
+            SProcedure,
+            _NoCommonModel,
+            _quadratic_family,
+        )
+
+        space = make_dense_metric_space(2)
+        along = np.linalg.inv(np.linalg.cholesky(space.gram_matrix()).T)[:, 0]
+        feasible = FeasiblePropertySet(
+            LinearOperator.identity(space),
+            LinearOperator.identity(space),
+            Ball(space, radius=1.0),
+            apart * along,
+            noise=Ball(space, radius=1.0),
+        )
+        family = _quadratic_family(
+            feasible.structure, formalism="model_space", solver=None
+        )
+        middle = 0.5 * apart * along
+
+        def budget():
+            return SProcedure()._enclosing_budget(
+                feasible, family, 1.0, middle, middle, np.ones(2)
+            )
+
+        if outcome == "held":
+            exact = 1.0 - 0.25 * apart**2
+            assert exact <= budget() <= exact * (1.0 + 1e-11)
+        elif outcome == "unresolved":
+            with pytest.raises(ValueError, match="less than the arithmetic") as refusal:
+                budget()
+            assert not isinstance(refusal.value, _NoCommonModel)
+        else:
+            with pytest.raises(_NoCommonModel, match="No model satisfies both"):
+                budget()
+
+    def test_the_size_allows_for_an_estimate_off_the_minimum(self):
+        """The estimate moved off the minimizer of the weighted sum: the
+        radius about it still reaches every point of the lens, the gradient
+        there paying for the move."""
+        from pygeoinf.geometry.feasible import SProcedure, _quadratic_family
+
+        space = EuclideanSpace(2)
+        data = np.array([1.5, 0.0])
+        feasible = FeasiblePropertySet(
+            LinearOperator.identity(space),
+            LinearOperator.identity(space),
+            Ball(space, radius=1.0),
+            data,
+            noise=Ball(space, radius=1.0),
+        )
+        family = _quadratic_family(
+            feasible.structure, formalism="model_space", solver=None
+        )
+        # The tips of the lens, and its two ends on the line of centers.
+        height = np.sqrt(1.0 - 0.75**2)
+        lens = np.array([[0.75, height], [0.75, -height], [0.5, 0.0], [1.0, 0.0]])
+        for estimate in ([0.75, 0.0], [0.8, 0.05], [0.6, -0.2]):
+            estimate = np.array(estimate)
+            budget = SProcedure()._enclosing_budget(
+                feasible, family, 1.0, estimate, estimate, np.ones(2)
+            )
+            # At equal weights X is the identity: the radius is a distance.
+            furthest = np.max(np.linalg.norm(lens - estimate, axis=1))
+            assert furthest**2 <= budget
+        # At the minimizer the radius is the distance to the tips.
+        assert SProcedure()._enclosing_budget(
+            feasible,
+            family,
+            1.0,
+            lens[2:].mean(axis=0),
+            lens[2:].mean(axis=0),
+            np.ones(2),
+        ) == pytest.approx(height**2, rel=1e-11)
+
+    @pytest.mark.parametrize("criterion", ["trace", "volume"])
+    @pytest.mark.parametrize("orders", [2, 4, 6, 8])
+    @pytest.mark.parametrize("seed", [0, 1, 2])
+    def test_noise_orders_narrower_than_the_prior(self, seed, orders, criterion):
+        """Two data of three model coefficients, a direction unobserved, on
+        dense metrics: the furthest points of the set along the ellipsoid's
+        own axes and along others are in it, or the ellipsoid is refused."""
+        rng = np.random.default_rng([seed, orders])
+        space = make_dense_metric_space(3)
+        data_space = DenseMetricSpace(spd_matrix(rng, 2, shift=1.0))
+        shape = 0.3 * spd_matrix(rng, 3, shift=1.0)
+        center = rng.standard_normal(3)
+        error = 0.3 * 10.0 ** (-2 * orders) * spd_matrix(rng, 2, shift=1.0)
+        offset = 10.0**-orders * rng.standard_normal(2)
+        observe = rng.standard_normal((2, 3))
+        prior = _component_ellipsoid(space, shape, center)
+        noise = _component_ellipsoid(data_space, error, offset)
+        unit = rng.standard_normal(3)
+        truth = center + 0.7 * np.linalg.cholesky(shape) @ (unit / np.linalg.norm(unit))
+        unit = rng.standard_normal(2)
+        data = (
+            observe @ truth
+            + offset
+            + 0.5 * np.linalg.cholesky(error) @ (unit / np.linalg.norm(unit))
+        )
+        feasible = FeasiblePropertySet(
+            LinearOperator.from_matrix(space, data_space, observe, form="components"),
+            LinearOperator.identity(space),
+            prior,
+            data,
+            noise=noise,
+        )
+        try:
+            # At the narrowest noise the weighted sum overflows at the
+            # extreme weights the search tries, which is what it then turns
+            # away from or refuses: the overflow is expected, and what is
+            # tested is what comes back.
+            with np.errstate(over="ignore"):
+                result = feasible.outer_ellipsoid_result(
+                    criterion=criterion, via="s_procedure"
+                )
+        except ValueError:
+            # What the arithmetic does not hold is refused; it is held at
+            # these widths.
+            assert orders > (4 if criterion == "trace" else 2)
+            return
+        ellipsoid = result.ellipsoid
+
+        def inside(point):
+            return (
+                exact_level(prior, point) <= 1
+                and exact_misfit_level(noise, observe, data, point) <= 1
+            )
+
+        assert inside(truth) and exact_level(ellipsoid, truth) <= 1
+        matrix = np.array(ellipsoid.precision.matrix(form="components"), float)
+        axes = np.linalg.eigh(space.gram_matrix() @ matrix)[1]
+        directions = [sign * axes[:, k] for k in range(3) for sign in (1.0, -1.0)]
+        directions += list(rng.standard_normal((6, 3)))
+        tested = 0
+        for direction in directions:
+            extreme = lens_extreme_point(
+                center, shape, observe, data, offset, error, direction
+            )
+            if extreme is None:
+                continue
+            point = _pulled_inside(extreme, truth, inside)
+            if point is None:
+                continue
+            tested += 1
+            found = exact_level(ellipsoid, point)
+            assert found <= 1, float(found) - 1.0
+        assert tested >= 6
 
 
 def test_the_algorithms_are_exported_with_the_set():

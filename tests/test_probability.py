@@ -9,6 +9,7 @@ from pygeoinf.algebra.operators import AffineOperator, LinearOperator, Operator
 from pygeoinf.algebra.spaces import EuclideanSpace
 from pygeoinf.probability import (
     GaussianMeasure,
+    ProbabilityMeasure,
     PushForwardMeasure,
 )
 from pygeoinf.testing import check_measure, check_traits
@@ -2124,6 +2125,298 @@ class TestTheCheckSeesThePrecision:
             precision=1.2 * mu.precision,
         )
         check_measure(wrong, rng=rng, samples=2000, rtol=0.08, atol=10.0)
+
+
+class Claimed(ProbabilityMeasure):
+    """Draws of one measure under the declared moments of another."""
+
+    def __init__(self, drawn, expectation, covariance):
+        super().__init__(drawn.domain)
+        self._drawn = drawn
+        self._expectation = expectation
+        self._covariance = covariance
+
+    def sample(self, *, rng=None):
+        return self._drawn.sample(rng=rng)
+
+    @property
+    def expectation(self):
+        return self._expectation
+
+    @property
+    def covariance(self):
+        return self._covariance
+
+
+def point_mass(space, point):
+    """The measure whose every draw is *point*."""
+    return PushForwardMeasure(
+        GaussianMeasure.from_standard_deviation(space, 1.0),
+        Operator.from_callables(space, space, lambda x: point),
+    )
+
+
+def half_a_deviation(measure, direction):
+    """The shift that moves a projection on *direction* by half its standard
+    deviation under *measure*."""
+    image = measure.covariance(direction)
+    return 0.5 * image / np.sqrt(measure.domain.inner_product(image, direction))
+
+
+class TestTheMomentChecksAreTheSameInAnyUnits:
+    """``check_measure`` and ``check_scheme`` allow for sampling error and for
+    rounding at the subject's own scale, and for nothing absolute. A state
+    in units ``1e8`` or ``1e16`` times larger is then the same check: what
+    passes still passes, what fails still fails, and the defects, which are
+    ratios, are the same numbers."""
+
+    UNITS = (1.0, 1e-8, 1e-16)
+
+    @staticmethod
+    def measures(unit, *, distance=1.0):
+        """A Gaussian on a dense metric with every length scaled by *unit*,
+        and two false claims about its draws: twice its covariance, and its
+        expectation moved half a standard deviation along the first probe.
+        Its expectation is some *distance* standard deviations from the
+        origin."""
+        space = make_dense_metric_space(3)
+        mean = distance * unit * np.array([0.3, -1.1, 0.7])
+        true = GaussianMeasure.from_covariance_matrix(
+            space,
+            unit**2 * spd(np.random.default_rng(1), 3),
+            form="galerkin",
+            expectation=mean,
+        )
+        doubled = Claimed(true, mean, 2.0 * true.covariance)
+        shift = half_a_deviation(true, space.basis_vector(0))
+        return true, doubled, Claimed(true, mean + shift, true.covariance)
+
+    @staticmethod
+    def flat(unit):
+        """A Gaussian with no variance along the first basis vector and an
+        expectation that is not orthogonal to it, the full measure it was
+        projected from, and that basis vector."""
+        space = make_dense_metric_space(3)
+        first = space.basis_vector(0)
+        projector = LinearOperator.self_adjoint(
+            space,
+            lambda x: x
+            - (space.inner_product(first, x) / space.squared_norm(first)) * first,
+        )
+        full = GaussianMeasure.from_covariance_matrix(
+            space, unit**2 * spd(np.random.default_rng(1), 3), form="galerkin"
+        )
+        mean = unit * np.array([0.3, -1.1, 0.7])
+        return full.affine_map(projector, translation=mean), full, first
+
+    @staticmethod
+    def schemes(unit, *, offset=None, word="OBAB"):
+        """A Hamiltonian scheme over a Gaussian reference scaled by *unit*,
+        and the same scheme with a last flow that breaks its invariance:
+        one that halves the position's covariance, and one that moves the
+        position by *offset*, by default half a standard deviation along
+        the first basis vector."""
+        from pygeoinf.algebra.operators import Functional
+        from pygeoinf.sampling import Hamiltonian, SplittingScheme, Target
+        from pygeoinf.sampling.flows import Flow
+
+        space = make_dense_metric_space(3)
+        reference = GaussianMeasure.from_covariance_matrix(
+            space,
+            unit**2 * spd(np.random.default_rng(1), 3),
+            form="galerkin",
+            expectation=unit * np.array([0.3, -1.1, 0.7]),
+        )
+        if offset is None:
+            offset = half_a_deviation(reference, space.basis_vector(0))
+        center = reference.expectation
+
+        class Shrink(Flow):
+            def apply(self, state, time, /, *, rng=None):
+                about = center + (state.position - center) / np.sqrt(2.0)
+                return state.moved(about, state.velocity), 0.0
+
+        class Shift(Flow):
+            def apply(self, state, time, /, *, rng=None):
+                return state.moved(state.position + offset, state.velocity), 0.0
+
+        def broken(flow):
+            class Broken(Hamiltonian):
+                def _build_flows(self):
+                    return {**super()._build_flows(), "S": flow(self._target)}
+
+                def with_target(self, target, /):
+                    return Broken(target)
+
+            return Broken
+
+        target = Target(
+            Functional.from_callables(
+                space, lambda x: 0.0, gradient=lambda x: space.zero()
+            ),
+            reference,
+        )
+        return (
+            reference,
+            SplittingScheme(Hamiltonian(target), word, step=0.7),
+            SplittingScheme(broken(Shrink)(target), word + "S", step=0.7),
+            SplittingScheme(broken(Shift)(target), word + "S", step=0.7),
+        )
+
+    def test_check_measure_gives_one_verdict(self):
+        defects = {}
+        for unit in self.UNITS:
+            true, doubled, shifted = self.measures(unit)
+            defects[unit] = check_measure(
+                true, rng=np.random.default_rng(3), samples=4000
+            ).defects
+            with pytest.raises(AssertionError, match="sample covariance matches"):
+                check_measure(doubled, rng=np.random.default_rng(3), samples=4000)
+            with pytest.raises(AssertionError, match="sample mean matches"):
+                check_measure(shifted, rng=np.random.default_rng(3), samples=4000)
+        for unit in self.UNITS[1:]:
+            for axiom, defect in defects[1.0].items():
+                assert defects[unit][axiom] == pytest.approx(defect, rel=1e-6)
+
+    def test_check_measure_along_a_direction_of_no_variance(self):
+        """The projections on that direction are the expectation's, to
+        rounding and not exactly, and rounding at the size of the draws is
+        all that is allowed there: an expectation off by a part in a million
+        of that size is refused, and so is a variance of a part in a hundred
+        million of the measure's own. Over several seeds, since rounding
+        does not show on every draw."""
+        for unit in self.UNITS:
+            measure, full, first = self.flat(unit)
+            space, mean = measure.domain, measure.expectation
+            assert space.inner_product(measure.covariance(first), first) == 0.0
+            draws = measure.samples(50, rng=np.random.default_rng(0))
+            exact = space.inner_product(mean, first)
+            assert any(space.inner_product(x, first) != exact for x in draws)
+            for seed in range(6):
+                check_measure(measure, rng=np.random.default_rng(seed), samples=4000)
+            moved = Claimed(measure, mean + 1e-6 * unit * first, measure.covariance)
+            with pytest.raises(AssertionError, match="sample mean matches"):
+                check_measure(moved, rng=np.random.default_rng(0), samples=4000)
+            thick = Claimed(measure + 1e-4 * full, mean, measure.covariance)
+            with pytest.raises(AssertionError, match="sample covariance matches"):
+                check_measure(thick, rng=np.random.default_rng(0), samples=4000)
+
+    def test_a_distant_expectation_does_not_loosen_the_covariance(self):
+        """The rounding allowed a covariance entry is at the size of the
+        draws' variance and not of their norm, so a measure a hundred
+        million standard deviations from the origin is held to its
+        covariance all the same."""
+        for unit in self.UNITS:
+            true, doubled, _ = self.measures(unit, distance=1e8)
+            check_measure(true, rng=np.random.default_rng(3), samples=4000)
+            with pytest.raises(AssertionError, match="sample covariance matches"):
+                check_measure(doubled, rng=np.random.default_rng(3), samples=4000)
+
+    def test_check_measure_takes_an_absolute_allowance(self):
+        """An *atol* is in the units of what is compared: one that covers
+        the doubled covariance of a small state does nothing for the same
+        claim about a large one."""
+        _, small, _ = self.measures(1e-8)
+        space = small.domain
+        atol = max(
+            space.inner_product(small.covariance(u), u)
+            for u in (space.basis_vector(i) for i in range(3))
+        )
+        check_measure(small, rng=np.random.default_rng(3), samples=4000, atol=atol)
+        _, large, _ = self.measures(1.0)
+        with pytest.raises(AssertionError, match="sample covariance matches"):
+            check_measure(large, rng=np.random.default_rng(3), samples=4000, atol=atol)
+
+    def test_check_scheme_gives_one_verdict(self):
+        from pygeoinf.testing import check_scheme
+
+        defects = {}
+        for unit in self.UNITS:
+            _, sound, shrunk, shifted = self.schemes(unit)
+            defects[unit] = check_scheme(
+                sound, rng=np.random.default_rng(3), samples=2000
+            ).defects
+            with pytest.raises(AssertionError, match="covariance is invariant"):
+                check_scheme(shrunk, rng=np.random.default_rng(3), samples=2000)
+            with pytest.raises(AssertionError, match="mean is invariant"):
+                check_scheme(shifted, rng=np.random.default_rng(3), samples=2000)
+        for unit in self.UNITS[1:]:
+            for axiom, defect in defects[1.0].items():
+                assert defects[unit][axiom] == pytest.approx(defect, rel=1e-6)
+
+    def test_check_scheme_along_a_direction_of_no_variance(self):
+        """A reference with no variance along the probe: the step must
+        leave the projection where it was, to rounding at the size of the
+        states, and a drift of a part in a million of that size is
+        refused."""
+        from pygeoinf.algebra.operators import Functional
+        from pygeoinf.sampling import PreconditionedOU, SplittingScheme, Target
+        from pygeoinf.sampling.flows import Flow
+        from pygeoinf.testing import check_scheme
+
+        for unit in self.UNITS:
+            reference, _, first = self.flat(unit)
+            space = reference.domain
+            target = Target(
+                Functional.from_callables(
+                    space, lambda x: 0.0, gradient=lambda x: space.zero()
+                ),
+                reference,
+            )
+            probe = point_mass(space, first)
+
+            class Drift(Flow):
+                def apply(self, state, time, /, *, rng=None, unit=unit, first=first):
+                    moved = state.position + 1e-6 * unit * first
+                    return state.moved(moved, state.velocity), 0.0
+
+            class Drifting(PreconditionedOU):
+                def _build_flows(self):
+                    return {**super()._build_flows(), "S": Drift(self._target)}
+
+                def with_target(self, target, /):
+                    return Drifting(target)
+
+            for seed in range(6):
+                check_scheme(
+                    SplittingScheme(PreconditionedOU(target), "O", step=0.7),
+                    rng=np.random.default_rng(seed),
+                    measure=probe,
+                    samples=500,
+                )
+            with pytest.raises(AssertionError, match="mean is invariant"):
+                check_scheme(
+                    SplittingScheme(Drifting(target), "OS", step=0.7),
+                    rng=np.random.default_rng(0),
+                    measure=probe,
+                    samples=500,
+                )
+
+    def test_check_scheme_takes_an_absolute_allowance(self):
+        """As for a measure: an *atol* that covers the halved covariance of
+        a small reference does nothing for a large one."""
+        from pygeoinf.testing import check_scheme
+
+        reference, _, small, _ = self.schemes(1e-8)
+        space = reference.domain
+        along = reference.sample(rng=np.random.default_rng(5))
+        atol = space.inner_product(reference.covariance(along), along)
+        check_scheme(
+            small,
+            rng=np.random.default_rng(3),
+            measure=point_mass(space, along),
+            samples=2000,
+            atol=atol,
+        )
+        _, _, large, _ = self.schemes(1.0)
+        with pytest.raises(AssertionError, match="covariance is invariant"):
+            check_scheme(
+                large,
+                rng=np.random.default_rng(3),
+                measure=point_mass(space, along),
+                samples=2000,
+                atol=atol,
+            )
 
 
 class TestACovarianceMatrixIsNotSymmetrizedIntoAnotherOne:

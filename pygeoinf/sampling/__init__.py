@@ -106,7 +106,7 @@ from .flows import (
     time_from_pcn_beta,
 )
 from .moves import HMC, MALA, PCN, GeneralizedHMC, Gibbs, Move
-from .population import SMC, Chains, Sampler, StepSizeAdaptation
+from .population import SMC, Chains, Sampler, StepSizeAdaptation, systematic
 from .results import Chain, ChainDiagnostics, SampledPosterior, WeightedEnsemble
 from .schemes import SplittingScheme
 from .target import State, Target
@@ -152,6 +152,7 @@ __all__ = [
     "WeightedEnsemble",
     "crank_nicolson_delta",
     "pcn_beta",
+    "systematic",
     "time_from_crank_nicolson",
     "time_from_pcn_beta",
 ]

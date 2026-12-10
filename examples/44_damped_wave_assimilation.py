@@ -21,7 +21,9 @@ the law of the whole trajectory given the whole record.
 The state is the pair (displacement, velocity) in the wave equation's energy
 space, the displacement one Sobolev order above the velocity. The forcing is
 white in time and smooth in space: white in space too it would have the
-identity covariance, which is not trace class, and the model would refuse it.
+identity covariance, which is not trace class, and the state would not stay
+in the space. That is for whoever builds the model to see to; nothing checks
+it.
 
 At the instruments the displacement is known to within the data's error at
 every time after the first. Away from them less is known, and still more than
@@ -52,7 +54,8 @@ from pygeoinf.testing import check_propagator, check_stationary_measure
 rng = np.random.default_rng(44)
 
 # ---------------------------------------------------------------------------
-# The system. u_tt + damping u_t + (mass - speed^2 Laplacian) u = forcing,
+# The system. u_tt + damping u_t + (mass + speed^2 Laplacian) u = forcing,
+# the Laplacian being the positive one, whose eigenvalues the space holds,
 # with the displacement in H^1 and the velocity in L^2: the energy space,
 # when the Sobolev length scale is speed / sqrt(mass).
 # ---------------------------------------------------------------------------

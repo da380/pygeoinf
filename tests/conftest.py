@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import os
 import sys
+from fractions import Fraction
 from typing import Hashable
 
 import numpy as np
@@ -224,6 +225,117 @@ def make_dense_metric_space(dim: int = 3) -> DenseMetricSpace:
         generator.standard_normal((dim, dim)), -1
     )
     return DenseMetricSpace(root @ root.T)
+
+
+def _fractions(vector) -> list[Fraction]:
+    """A vector's components as rationals: floats as the rationals they
+    are, and rationals as given."""
+    if isinstance(vector, (list, tuple)) and all(
+        isinstance(value, Fraction) for value in vector
+    ):
+        return list(vector)
+    return [Fraction(float(value)) for value in np.asarray(vector, float).ravel()]
+
+
+def _exact_form(gram, matrix, vector: list[Fraction]) -> Fraction:
+    """``y^T G P y`` on the stored floats, with no rounding."""
+    count = len(vector)
+    image = [
+        sum(Fraction(float(matrix[i, j])) * vector[j] for j in range(count))
+        for i in range(count)
+    ]
+    return sum(
+        vector[i] * Fraction(float(gram[i, j])) * image[j]
+        for i in range(count)
+        for j in range(count)
+    )
+
+
+def exact_level(subset, point) -> Fraction:
+    """The level of a point in a ball or an ellipsoid, in rational arithmetic.
+
+    Evaluated on the floats the set holds, its precision as a component
+    matrix, its center and the Gram matrix of its space, each taken as the
+    rational number it is. Whether the level is at most one is then a fact
+    about the stored set, not about a rounded evaluation of it.
+    """
+    space = subset.domain
+    precision = np.array(subset.precision.matrix(form="components"), float)
+    offset = [a - b for a, b in zip(_fractions(point), _fractions(subset.center))]
+    return _exact_form(space.gram_matrix(), precision, offset)
+
+
+def exact_misfit_level(error_set, observe, data, point) -> Fraction:
+    """The level, in an observation's error set, of the error a state would
+    need to have produced the data: ``d - H x`` formed with no rounding from
+    the floats of the data, the state and the matrix of ``H``."""
+    state, datum = _fractions(point), _fractions(data)
+    residual = [
+        datum[i]
+        - sum(Fraction(float(observe[i, j])) * state[j] for j in range(len(state)))
+        for i in range(len(datum))
+    ]
+    space = error_set.domain
+    precision = np.array(error_set.precision.matrix(form="components"), float)
+    offset = [a - b for a, b in zip(residual, _fractions(error_set.center))]
+    return _exact_form(space.gram_matrix(), precision, offset)
+
+
+def lens_extreme_point(center, shape, observe, data, offset, error, direction):
+    """The point furthest along a direction among the states of one
+    ellipsoid that fit data to within another, to rounding.
+
+    The states are ``c + y`` with ``y^T S^-1 y <= 1`` and
+    ``r^T E^-1 r <= 1`` for ``r = d - e - H (c + y)``, on components. The
+    furthest point of the ellipsoid of one weight is found in closed form,
+    and the weight bisected until that point is on both boundaries; where
+    one constraint alone binds, its own furthest point is the answer.
+    Returns None where the two sets do not meet at the weights tried.
+    """
+    prior = np.linalg.inv(shape)
+    weighted = np.linalg.solve(error, observe)
+    seen = observe.T @ weighted
+    lag = data - offset - observe @ center
+
+    def point(log_odds: float):
+        theta = 1.0 / (1.0 + np.exp(-log_odds))
+        rest = 1.0 / (1.0 + np.exp(log_odds))
+        family = theta * prior + rest * seen
+        try:
+            middle = np.linalg.solve(family, rest * (weighted.T @ lag))
+            along = np.linalg.solve(family, direction)
+        except np.linalg.LinAlgError:
+            return None
+        misfit = lag - observe @ middle
+        budget = 1.0 - (
+            theta * middle @ prior @ middle
+            + rest * misfit @ np.linalg.solve(error, misfit)
+        )
+        reach = direction @ along
+        if not (budget > 0.0 and reach > 0.0):
+            return None
+        y = middle + np.sqrt(budget / reach) * along
+        misfit = lag - observe @ y
+        levels = float(y @ prior @ y), float(misfit @ np.linalg.solve(error, misfit))
+        return (y, *levels) if np.all(np.isfinite(levels)) else None
+
+    low, high = -40.0, 40.0
+    ends = point(low), point(high)
+    if ends[1] is not None and ends[1][2] <= 1.0:
+        return center + ends[1][0]
+    if ends[0] is not None and ends[0][1] <= 1.0:
+        return center + ends[0][0]
+    for _ in range(200):
+        middle = 0.5 * (low + high)
+        found = point(middle)
+        # The prior's level above the error's, or a family the error set
+        # alone leaves singular: the weight on the prior is too small.
+        if found is None or found[1] > found[2]:
+            low = middle
+        else:
+            high = middle
+    found = point(high)
+    return None if found is None else center + found[0]
 
 
 def values(space, *fields):

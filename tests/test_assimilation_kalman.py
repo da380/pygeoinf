@@ -44,6 +44,8 @@ from pygeoinf.assimilation import (
 )
 from pygeoinf.geometry import Ball
 from pygeoinf.inference import ForwardProblem, LinearForwardProblem, MeasureEstimator
+from pygeoinf.numerics.normal import NormalOperator
+from pygeoinf.numerics.randomized import Estimate
 from pygeoinf.symmetric_space import circle
 from pygeoinf.testing import check_measure, check_operator, check_traits
 from pygeoinf.traits import Traits
@@ -51,12 +53,22 @@ from pygeoinf.traits import Traits
 from .conftest import make_dense_metric_space, spd_matrix
 from .doubles import Opaque, OpaqueSpace
 from .test_assimilation import (
+    ManyData,
     Setting,
     component_covariance,
     filter_reference,
     gaussian,
+    gram_of,
 )
 from .test_assimilation_models import coefficient, coefficient_covariance, make_wave
+
+#: Every analysis solved by a factorization of its normal operator, so that
+#: a filter agrees with a reference to rounding and not to the tolerance of
+#: an iterative solver. The default, which assembles nothing, is held to its
+#: own tolerance in ``TestTheMatrixFreeDefault``.
+DIRECT = {"solver": gi.CholeskySolver()}
+#: The same, with the evidence asked for.
+EXACT = {**DIRECT, "evidence": True}
 
 
 class Record(Setting):
@@ -102,6 +114,13 @@ def galerkin(measure):
     one operator being no smaller than another is read from eigenvalues."""
     matrix = measure.covariance.matrix(form="galerkin")
     return 0.5 * (matrix + matrix.T)
+
+
+def relative(first, second):
+    """The size of the difference of two arrays, relative to the larger."""
+    first, second = np.asarray(first, dtype=float), np.asarray(second, dtype=float)
+    scale = max(np.linalg.norm(first), np.linalg.norm(second))
+    return 0.0 if scale == 0.0 else np.linalg.norm(first - second) / scale
 
 
 def smallest(first, second):
@@ -187,7 +206,7 @@ class TestTheFilterAgainstTheBatchPosterior:
         self, record, representation
     ):
         problem, prior, data = record.problem, record.prior, record.truth.data
-        result = KalmanFilter(problem, prior, covariance=representation)(data)
+        result = KalmanFilter(problem, prior, covariance=representation, **EXACT)(data)
         _, reference = batch(problem, prior, data)
         last = reference.marginal(len(data) - 1)
         analysis = result.analyses[-1]
@@ -198,21 +217,26 @@ class TestTheFilterAgainstTheBatchPosterior:
 
     def test_the_evidence_is_the_batch_evidence(self, record, representation):
         problem, prior, data = record.problem, record.prior, record.truth.data
-        result = KalmanFilter(problem, prior, covariance=representation)(data)
+        result = KalmanFilter(problem, prior, covariance=representation, **EXACT)(data)
         inversion, _ = batch(problem, prior, data)
-        assert result.log_evidence == pytest.approx(
+        assert result.log_evidence.value == pytest.approx(
             inversion.log_evidence(data).value, abs=1e-10
         )
-        assert sum(result.log_evidence_increments) == pytest.approx(
-            result.log_evidence, abs=1e-12
+        # With a factorization each increment is exact, and so is the total.
+        increments = result.log_evidence_increments
+        assert all(isinstance(increment, Estimate) for increment in increments)
+        assert all(increment.standard_error == 0.0 for increment in increments)
+        assert sum(increment.value for increment in increments) == pytest.approx(
+            result.log_evidence.value, abs=1e-12
         )
+        assert result.log_evidence.standard_error == 0.0
 
     def test_every_step_is_the_recursion_on_matrices(self, record, representation):
         """Forecast and analysis at each time, and each term of the
         evidence, against the recursion written with plain linear algebra on
         the covariances of the components."""
         problem, prior, data = record.problem, record.prior, record.truth.data
-        result = KalmanFilter(problem, prior, covariance=representation)(data)
+        result = KalmanFilter(problem, prior, covariance=representation, **EXACT)(data)
         cycles = record.cycles(data)
         mean, covariance, evidence = record.prior_mean, record.prior_covariance, 0.0
         for index, cycle in enumerate(cycles):
@@ -228,11 +252,11 @@ class TestTheFilterAgainstTheBatchPosterior:
             analysis = result.analyses[index]
             assert np.allclose(analysis.expectation, mean, atol=1e-11)
             assert np.allclose(component_covariance(analysis), covariance, atol=1e-11)
-            assert result.log_evidence_increments[index] == pytest.approx(
+            assert result.log_evidence_increments[index].value == pytest.approx(
                 step, abs=1e-10
             )
             evidence += step
-        assert result.log_evidence == pytest.approx(evidence, abs=1e-10)
+        assert result.log_evidence.value == pytest.approx(evidence, abs=1e-10)
         assert result.times == problem.times
 
     def test_a_recursion_with_transposes_is_another_answer(self, record):
@@ -241,7 +265,9 @@ class TestTheFilterAgainstTheBatchPosterior:
         and a covariance operator as the covariance of the components, and
         the recursion lands somewhere else."""
         problem, prior, data = record.problem, record.prior, record.truth.data
-        result = KalmanFilter(problem, prior, covariance=ExactCovariance())(data)
+        result = KalmanFilter(problem, prior, covariance=ExactCovariance(), **EXACT)(
+            data
+        )
         naive, _, _ = filter_reference(
             record.prior_mean,
             prior.covariance.matrix(form="components"),
@@ -264,40 +290,63 @@ class TestTheFilterAgainstTheBatchPosterior:
 
     def test_the_result_says_what_it_holds(self, record):
         kalman = KalmanFilter(
-            record.problem, record.prior, covariance=ExactCovariance()
+            record.problem, record.prior, covariance=DenseCovariance()
         )
         assert isinstance(kalman, Filter)
         assert kalman.problem is record.problem and kalman.prior is record.prior
-        assert isinstance(kalman.covariance, ExactCovariance)
-        assert kalman.solver is None
+        assert isinstance(kalman.covariance, DenseCovariance)
+        assert kalman.solver is None and kalman.evidence is None
         result = kalman(record.truth.data)
         assert isinstance(result, FilterResult)
         assert len(result.forecasts) == len(result.analyses) == 5
         assert result.output_times == () and result.outputs == ()
         assert "5 observation times" in repr(result)
-        assert "ExactCovariance" in repr(kalman)
+        assert "DenseCovariance" in repr(kalman)
+        # No evidence unless it is asked for.
+        assert result.log_evidence is None
+        assert result.log_evidence_increments is None
+        assert "no log evidence" in repr(result)
+        asked = KalmanFilter(
+            record.problem, record.prior, covariance=DenseCovariance(), evidence=True
+        )
+        assert asked.evidence == {}
+        assert "log evidence -" in repr(asked(record.truth.data))
+        options = {"method": "dense"}
+        told = KalmanFilter(
+            record.problem,
+            record.prior,
+            covariance=DenseCovariance(),
+            evidence=options,
+        )
+        assert told.evidence == options and told.evidence is not options
 
     def test_another_solver_gives_the_same_answer(self, record):
-        """The data-space system is assembled, so any solver inverts it:
-        an eigendecomposition here, and conjugate gradients to their
-        tolerance."""
+        """Any solver a linear Gaussian inversion takes inverts the normal
+        operator: an eigendecomposition here, a factory of one, and
+        conjugate gradients to their tolerance."""
         problem, prior, data = record.problem, record.prior, record.truth.data
-        reference = KalmanFilter(problem, prior, covariance=DenseCovariance())(data)
+        reference = KalmanFilter(problem, prior, covariance=DenseCovariance(), **EXACT)(
+            data
+        )
         for solver, atol in (
             (gi.EigenSolver(), 1e-10),
             (gi.CGSolver(rtol=1e-12), 1e-8),
             (lambda normal: gi.LUSolver(), 1e-10),
         ):
             result = KalmanFilter(
-                problem, prior, covariance=DenseCovariance(), solver=solver
+                problem,
+                prior,
+                covariance=DenseCovariance(),
+                solver=solver,
+                evidence=True,
             )(data)
             assert np.allclose(
                 result.analyses[-1].expectation,
                 reference.analyses[-1].expectation,
                 atol=atol,
             )
-            assert result.log_evidence == pytest.approx(
-                reference.log_evidence, abs=atol
+            assert result.log_evidence.value == pytest.approx(
+                reference.log_evidence.value, abs=atol
             )
             smoothed = KalmanSmoother(
                 problem, prior, covariance=ExactCovariance(), solver=solver
@@ -305,9 +354,9 @@ class TestTheFilterAgainstTheBatchPosterior:
             assert np.allclose(
                 component_covariance(smoothed.marginal(0)),
                 component_covariance(
-                    KalmanSmoother(problem, prior, covariance=DenseCovariance())(
-                        data
-                    ).marginal(0)
+                    KalmanSmoother(
+                        problem, prior, covariance=DenseCovariance(), **EXACT
+                    )(data).marginal(0)
                 ),
                 atol=atol,
             )
@@ -336,8 +385,8 @@ class TestTheFilterAgainstTheBatchPosterior:
         data = problem.simulate(prior, rng=rng).data
         inversion, reference = batch(problem, prior, data)
         for build in (ExactCovariance, DenseCovariance):
-            smoothed = KalmanSmoother(problem, prior, covariance=build())(data)
-            assert smoothed.log_evidence == pytest.approx(
+            smoothed = KalmanSmoother(problem, prior, covariance=build(), **EXACT)(data)
+            assert smoothed.log_evidence.value == pytest.approx(
                 inversion.log_evidence(data).value, abs=1e-10
             )
             assert np.allclose(
@@ -350,7 +399,8 @@ class TestTheFilterAgainstTheBatchPosterior:
 
     def test_exact_data_condition_the_forecast(self, record):
         """An observation with no error is an exact constraint on the state
-        at its time."""
+        at its time: to rounding with a factorization, and to the solver's
+        tolerance without one."""
         observe = record.operators[0]
         problem = AssimilationProblem(
             record.system,
@@ -360,130 +410,138 @@ class TestTheFilterAgainstTheBatchPosterior:
         )
         datum = np.array([0.3, -0.2])
         for build in (ExactCovariance, DenseCovariance):
-            result = KalmanFilter(problem, record.prior, covariance=build())([datum])
-            expected = result.forecasts[0].condition(
-                observe, datum, solver=gi.CholeskySolver(), definite=True
-            )
-            analysis = result.analyses[0]
-            assert np.allclose(analysis.expectation, expected.expectation, atol=1e-11)
-            assert np.allclose(
-                component_covariance(analysis),
-                component_covariance(expected),
-                atol=1e-11,
-            )
-            assert np.allclose(observe(analysis.expectation), datum, atol=1e-11)
+            for options, atol in ((DIRECT, 1e-11), ({}, 1e-7)):
+                result = KalmanFilter(
+                    problem, record.prior, covariance=build(), **options
+                )([datum])
+                expected = result.forecasts[0].condition(
+                    observe, datum, solver=gi.CholeskySolver(), definite=True
+                )
+                analysis = result.analyses[0]
+                assert np.allclose(
+                    analysis.expectation, expected.expectation, atol=atol
+                )
+                assert np.allclose(
+                    component_covariance(analysis),
+                    component_covariance(expected),
+                    atol=atol,
+                )
+                assert np.allclose(observe(analysis.expectation), datum, atol=atol)
+            # Exact data have no density under the forecast of them.
+            with pytest.raises(ValueError, match="observations .0. have no error"):
+                KalmanFilter(problem, record.prior, covariance=build(), evidence=True)
+            with pytest.raises(ValueError, match="observations .0. have no error"):
+                KalmanSmoother(problem, record.prior, covariance=build(), evidence=True)
 
     @pytest.mark.parametrize("build", [ExactCovariance, DenseCovariance])
     @pytest.mark.parametrize("metric", ["euclidean", "dense"])
-    def test_exact_data_that_repeat_one_another_are_refused(
+    def test_a_singular_system_is_the_solver_s_to_deal_with(
         self, record, build, metric
     ):
-        """Two readings of one functional with no error: ``S`` is singular,
-        rounding leaves its zero eigenvalue to either side of zero, and on
-        every draw the analysis is refused, whatever the units of the two
-        readings."""
+        """Two readings of one functional with no error: ``S`` is singular.
+        Nothing is assembled to show it and nothing looks for it. A solver
+        that takes a pseudo-inverse conditions on the one thing the readings
+        say; a factorization of an ``S`` with a zero pivot raises what it
+        raises."""
         space = record.space
         data_space = (
             record.data_space if metric == "euclidean" else make_dense_metric_space(2)
         )
 
-        def run(rows, datum, error=None):
-            operator = LinearOperator.from_matrix(
-                space, data_space, rows, form="components"
-            )
+        def run(operator, datum, solver, error=None, **options):
             problem = AssimilationProblem(
                 record.system,
-                [(0.9, LinearForwardProblem(operator, error=error))],
+                [(0.9, LinearForwardProblem(operator, error=error), solver)],
                 process_error=record.process_error,
                 start=record.start,
             )
-            return KalmanFilter(problem, record.prior, covariance=build())([datum])
+            return KalmanFilter(problem, record.prior, covariance=build(), **options)(
+                [datum]
+            )
 
-        for seed in range(50):
-            rng = np.random.default_rng(seed)
-            row, datum = rng.standard_normal(3), rng.standard_normal(2)
-            for units in ((1.0, 3.0), (1e-9, 1e9), (1e7, 1e7)):
-                rows = np.outer(units, row)
-                with pytest.raises(ValueError, match="S is singular") as refusal:
-                    run(rows, np.array(units) * datum)
-                assert "an error" in str(refusal.value)
-        # With an error the same readings are taken, unless the error is so
-        # small beside the forecast's spread that rounding loses it.
-        rows = np.outer((1.0, 3.0), row)
+        rng = np.random.default_rng(3)
+        row = rng.standard_normal(3)
+        single = LinearOperator.from_matrix(
+            space, EuclideanSpace(1), row[None, :], form="components"
+        )
+        # The two readings as one functional seen through two vectors of
+        # the data space: whatever its metric, they say one thing.
+        lift = LinearOperator.from_vectors(
+            data_space, [data_space.from_components(np.array([1.0, 3.0]))]
+        )
+        twice = lift @ single
+        value = np.array([0.4])
+        once = run(single, value, gi.CholeskySolver()).analyses[0]
+        with np.errstate(divide="ignore"):
+            both = run(twice, lift(value), gi.EigenSolver(rtol=1e-10)).analyses[0]
+        assert np.allclose(both.expectation, once.expectation, atol=1e-9)
+        assert np.allclose(
+            component_covariance(both), component_covariance(once), atol=1e-9
+        )
+        # With an error the same readings are taken by any solver.
         error = gi.GaussianMeasure.from_covariance_matrix(
             data_space, data_space.gram_matrix(), form="galerkin"
         )
-        assert np.isfinite(run(rows, datum, error).log_evidence)
-        with pytest.raises(ValueError, match="S is singular") as refusal:
-            run(1e8 * rows, datum, error)
-        assert "too small" in str(refusal.value)
-        # The test is of the matrix in the data space's basis, and the
-        # refusal names both of the things that make it singular.
-        assert "certain under the forecast" in str(refusal.value)
-        assert "too far from orthonormal" in str(refusal.value)
-        # A reading that senses nothing has no variance to divide by. On an
-        # orthonormal basis it is one datum; on a dense metric no basis
-        # vector of the data space is that reading alone.
-        blind = np.vstack([row, np.zeros(3)])
-        told = (
-            "no variance along the basis vectors .1."
-            if metric == "euclidean"
-            else "singular"
+        for solver in (None, gi.CholeskySolver()):
+            noisy = run(twice, lift(value), solver, error, evidence=True)
+            assert np.isfinite(noisy.log_evidence.value)
+        # A reading that senses nothing leaves a zero pivot, and the
+        # factorization says so in its own words.
+        blind = LinearOperator.from_matrix(
+            space, data_space, np.zeros((2, 3)), form="components"
         )
-        with pytest.raises(ValueError, match=told):
-            run(blind, datum)
-        # No solver makes an inverse of a singular S.
-        operator = LinearOperator.from_matrix(
-            space, data_space, rows, form="components"
-        )
-        problem = AssimilationProblem(
-            record.system,
-            [(0.9, LinearForwardProblem(operator))],
-            process_error=record.process_error,
-            start=record.start,
-        )
-        with pytest.raises(ValueError, match="S is singular"):
-            KalmanFilter(
-                problem, record.prior, covariance=build(), solver=gi.EigenSolver()
-            )([datum])
+        with pytest.raises(np.linalg.LinAlgError):
+            run(blind, np.zeros(2), gi.CholeskySolver())
 
     @pytest.mark.parametrize("build", [ExactCovariance, DenseCovariance])
-    def test_exact_data_in_other_units_are_the_same_analysis(self, record, build):
+    def test_data_in_other_units_are_the_same_analysis(self, record, build):
         """Each reading in a unit of its own, sixteen orders of magnitude
-        apart: nothing is refused for the range of the variances, and the
-        analysis is the same law."""
+        apart: the analysis is the same law, for exact data and for data
+        with an error, whose evidence moves by the logarithm of the units."""
         units = np.array([1e-8, 1e8])
         datum = np.array([0.3, -0.2])
-        results = []
-        for scale in (np.ones(2), units):
-            operator = LinearOperator.from_matrix(
-                record.space,
-                record.data_space,
-                scale[:, None] * record.observe[0],
-                form="components",
+        for noisy in (False, True):
+            results = []
+            for scale in (np.ones(2), units):
+                operator = LinearOperator.from_matrix(
+                    record.space,
+                    record.data_space,
+                    scale[:, None] * record.observe[0],
+                    form="components",
+                )
+                error = None
+                if noisy:
+                    error = gaussian(
+                        record.data_space,
+                        np.outer(scale, scale) * record.error_covariances[0],
+                    )
+                problem = AssimilationProblem(
+                    record.system,
+                    [(0.9, LinearForwardProblem(operator, error=error))],
+                    process_error=record.process_error,
+                    start=record.start,
+                )
+                options = EXACT if noisy else DIRECT
+                results.append(
+                    KalmanFilter(problem, record.prior, covariance=build(), **options)(
+                        [scale * datum]
+                    )
+                )
+            plain, scaled = results
+            mine, theirs = scaled.analyses[0], plain.analyses[0]
+            assert np.allclose(
+                mine.expectation, theirs.expectation, rtol=1e-9, atol=0.0
             )
-            problem = AssimilationProblem(
-                record.system,
-                [(0.9, LinearForwardProblem(operator))],
-                process_error=record.process_error,
-                start=record.start,
+            covariance = component_covariance(theirs)
+            assert np.allclose(
+                component_covariance(mine),
+                covariance,
+                rtol=0.0,
+                atol=1e-9 * np.abs(covariance).max(),
             )
-            results.append(
-                KalmanFilter(problem, record.prior, covariance=build())([scale * datum])
-            )
-        plain, scaled = results
-        mine, theirs = scaled.analyses[0], plain.analyses[0]
-        assert np.allclose(mine.expectation, theirs.expectation, rtol=1e-9, atol=0.0)
-        covariance = component_covariance(theirs)
-        assert np.allclose(
-            component_covariance(mine),
-            covariance,
-            rtol=0.0,
-            atol=1e-9 * np.abs(covariance).max(),
-        )
-        assert scaled.log_evidence + np.log(units).sum() == pytest.approx(
-            plain.log_evidence, rel=1e-9
-        )
+            if noisy:
+                shifted = scaled.log_evidence.value + np.log(units).sum()
+                assert shifted == pytest.approx(plain.log_evidence.value, rel=1e-9)
 
 
 # --------------------------------------------------------------------------- #
@@ -498,7 +556,11 @@ class TestTheSmootherAgainstTheBatchPosterior:
     ):
         problem, prior, data = record.problem, record.prior, record.truth.data
         smoother = KalmanSmoother(
-            problem, prior, covariance=representation, include_start=include_start
+            problem,
+            prior,
+            covariance=representation,
+            include_start=include_start,
+            **EXACT,
         )
         smoothed = smoother(data)
         _, reference = batch(problem, prior, data, include_start=include_start)
@@ -523,7 +585,11 @@ class TestTheSmootherAgainstTheBatchPosterior:
         the matrix the batch posterior gives."""
         problem, prior, data = record.problem, record.prior, record.truth.data
         smoothed = KalmanSmoother(
-            problem, prior, covariance=representation, include_start=include_start
+            problem,
+            prior,
+            covariance=representation,
+            include_start=include_start,
+            **EXACT,
         )(data)
         _, reference = batch(problem, prior, data, include_start=include_start)
         mine, theirs = component_covariance(smoothed), component_covariance(reference)
@@ -536,17 +602,30 @@ class TestTheSmootherAgainstTheBatchPosterior:
 
     def test_the_evidence_is_the_filter_s(self, record, representation):
         problem, prior, data = record.problem, record.prior, record.truth.data
-        smoother = KalmanSmoother(problem, prior, covariance=representation)
+        smoother = KalmanSmoother(problem, prior, covariance=representation, **EXACT)
         inversion, _ = batch(problem, prior, data)
         expected = inversion.log_evidence(data).value
-        assert smoother.log_evidence(data) == pytest.approx(expected, abs=1e-10)
+        assert smoother.log_evidence(data).value == pytest.approx(expected, abs=1e-10)
         smoothed = smoother(data)
-        assert smoothed.log_evidence == pytest.approx(expected, abs=1e-10)
+        assert smoothed.log_evidence.value == pytest.approx(expected, abs=1e-10)
         assert smoothed.filter_result.times == problem.times
+        # A smoother that was not asked for the evidence computes none with
+        # the trajectory, and computes it when its own method asks.
+        silent = KalmanSmoother(problem, prior, covariance=representation, **DIRECT)
+        assert silent(data).log_evidence is None
+        assert silent(data).filter_result.log_evidence_increments is None
+        asked = silent.log_evidence(data)
+        assert isinstance(asked, Estimate)
+        assert asked.value == pytest.approx(expected, abs=1e-10)
+        assert silent.log_evidence(data, method="dense").value == pytest.approx(
+            expected, abs=1e-10
+        )
 
     def test_the_last_state_is_not_changed_and_the_earlier_ones_are(self, record):
         problem, prior, data = record.problem, record.prior, record.truth.data
-        smoothed = KalmanSmoother(problem, prior, covariance=DenseCovariance())(data)
+        smoothed = KalmanSmoother(
+            problem, prior, covariance=DenseCovariance(), **EXACT
+        )(data)
         analyses = smoothed.filter_result.analyses
         assert np.allclose(
             smoothed.marginals[-1].expectation, analyses[-1].expectation, atol=1e-12
@@ -568,7 +647,7 @@ class TestTheSmootherAgainstTheBatchPosterior:
 
     def test_it_is_a_measure_estimator_on_the_batch_spaces(self, record, rng):
         problem, prior, data = record.problem, record.prior, record.truth.data
-        smoother = KalmanSmoother(problem, prior, covariance=DenseCovariance())
+        smoother = KalmanSmoother(problem, prior, covariance=DenseCovariance(), **EXACT)
         assert isinstance(smoother, MeasureEstimator)
         assert (
             smoother.data_space == problem.batch_problem(constraint="weak").data_space
@@ -612,10 +691,10 @@ class TestTheSmootherAgainstTheBatchPosterior:
         )
         prior, data = record.prior, record.truth.data[:3]
         smoothed = KalmanSmoother(
-            problem, prior, covariance=representation, include_start=True
+            problem, prior, covariance=representation, include_start=True, **EXACT
         )(data)
         inversion, reference = batch(problem, prior, data, include_start=True)
-        assert smoothed.log_evidence == pytest.approx(
+        assert smoothed.log_evidence.value == pytest.approx(
             inversion.log_evidence(data).value, abs=1e-10
         )
         assert np.allclose(
@@ -654,9 +733,9 @@ class TestOtherSystems:
         reference = inversion(data).push_forward(trajectory)
         for build in (ExactCovariance, DenseCovariance):
             smoothed = KalmanSmoother(
-                problem, prior, covariance=build(), include_start=True
+                problem, prior, covariance=build(), include_start=True, **EXACT
             )(data)
-            assert smoothed.log_evidence == pytest.approx(
+            assert smoothed.log_evidence.value == pytest.approx(
                 inversion.log_evidence(data).value, abs=1e-10
             )
             assert np.allclose(
@@ -693,8 +772,8 @@ class TestOtherSystems:
         data = problem.simulate(prior, rng=rng).data
         inversion, reference = batch(problem, prior, data)
         for build in (ExactCovariance, DenseCovariance):
-            smoothed = KalmanSmoother(problem, prior, covariance=build())(data)
-            assert smoothed.log_evidence == pytest.approx(
+            smoothed = KalmanSmoother(problem, prior, covariance=build(), **EXACT)(data)
+            assert smoothed.log_evidence.value == pytest.approx(
                 inversion.log_evidence(data).value, abs=1e-10
             )
             assert np.allclose(
@@ -723,9 +802,9 @@ class TestOtherSystems:
         inversion, reference = batch(problem, prior, data)
         for name in ("exact", "dense", "low rank, stationary", "low rank, fixed"):
             smoothed = KalmanSmoother(
-                problem, prior, covariance=REPRESENTATIONS[name](record)
+                problem, prior, covariance=REPRESENTATIONS[name](record), **EXACT
             )(data)
-            assert smoothed.log_evidence == pytest.approx(
+            assert smoothed.log_evidence.value == pytest.approx(
                 inversion.log_evidence(data).value, abs=1e-10
             )
             for mine, theirs in zip(smoothed.expectation, reference.expectation):
@@ -793,7 +872,7 @@ class TestOtherSystems:
             ExactCovariance(),
             LowRankCovariance(prior, rank=3, rng=np.random.default_rng(2)),
         ):
-            result = KalmanFilter(problem, prior, covariance=build)(data)
+            result = KalmanFilter(problem, prior, covariance=build, **EXACT)(data)
             analysis = result.analyses[-1]
             assert np.allclose(analysis.expectation.data, mean, atol=1e-10)
             # (e_i, P e_j) is (G S G)_ij.
@@ -805,11 +884,11 @@ class TestOtherSystems:
             )
             scaled = weights[:, None] * expected * weights[None, :]
             assert np.allclose(held, scaled, atol=1e-10)
-            assert result.log_evidence == pytest.approx(evidence, abs=1e-9)
-            smoothed = KalmanSmoother(problem, prior, covariance=build)(data)
+            assert result.log_evidence.value == pytest.approx(evidence, abs=1e-9)
+            smoothed = KalmanSmoother(problem, prior, covariance=build, **EXACT)(data)
             assert np.allclose(smoothed.marginal(2).expectation.data, mean, atol=1e-10)
         with pytest.raises(TypeError, match="coordinate"):
-            KalmanFilter(problem, prior, covariance=DenseCovariance())(data)
+            KalmanFilter(problem, prior, covariance=DenseCovariance(), **EXACT)(data)
 
 
 # --------------------------------------------------------------------------- #
@@ -820,12 +899,12 @@ class TestOtherSystems:
 class TestTheOnlineInterface:
     def test_stepping_by_hand_is_the_call_on_the_record(self, record, representation):
         problem, prior, data = record.problem, record.prior, record.truth.data
-        kalman = KalmanFilter(problem, prior, covariance=representation)
+        kalman = KalmanFilter(problem, prior, covariance=representation, **EXACT)
         whole = kalman(data)
         state = kalman.start()
         assert isinstance(state, FilterState)
         assert state.time == record.start and state.count == 0
-        assert state.log_evidence == 0.0
+        assert state.log_evidence == Estimate(0.0, 0.0, 0)
         assert state.next_time == problem.times[0]
         for index, datum in enumerate(data):
             time = problem.times[index]
@@ -845,14 +924,27 @@ class TestTheOnlineInterface:
                 atol=1e-13,
             )
         assert state.next_time is None and state.count == len(data)
-        assert state.log_evidence == pytest.approx(whole.log_evidence, abs=1e-13)
-        assert state.result().log_evidence_increments == pytest.approx(
-            whole.log_evidence_increments, abs=1e-13
+        assert state.log_evidence.value == pytest.approx(
+            whole.log_evidence.value, abs=1e-13
         )
+        assert [
+            increment.value for increment in state.result().log_evidence_increments
+        ] == pytest.approx(
+            [increment.value for increment in whole.log_evidence_increments],
+            abs=1e-13,
+        )
+        # Without the evidence the state has none at any point of the run.
+        silent = KalmanFilter(
+            problem, prior, covariance=representation, **DIRECT
+        ).start()
+        assert silent.log_evidence is None
+        silent.analyze(data[0])
+        assert silent.log_evidence is None
+        assert silent.result().log_evidence_increments is None
 
     def test_a_forecast_does_not_advance_the_filter(self, record):
         problem, prior, data = record.problem, record.prior, record.truth.data
-        kalman = KalmanFilter(problem, prior, covariance=DenseCovariance())
+        kalman = KalmanFilter(problem, prior, covariance=DenseCovariance(), **EXACT)
         state = kalman.start()
         state.analyze(data[0])
         held = state.measure
@@ -875,7 +967,9 @@ class TestTheOnlineInterface:
         # And the run goes on as if nothing had been asked.
         for datum in data[1:]:
             state.analyze(datum)
-        assert state.log_evidence == pytest.approx(kalman(data).log_evidence, abs=1e-13)
+        assert state.log_evidence.value == pytest.approx(
+            kalman(data).log_evidence.value, abs=1e-13
+        )
 
     def test_a_forecast_asked_for_and_then_assimilated_is_made_once(self, record):
         counting = CountingSystem(record.system)
@@ -885,7 +979,9 @@ class TestTheOnlineInterface:
             process_error=record.process_error,
             start=record.start,
         )
-        kalman = KalmanFilter(problem, record.prior, covariance=DenseCovariance())
+        kalman = KalmanFilter(
+            problem, record.prior, covariance=DenseCovariance(), **EXACT
+        )
         state = kalman.start()
         counting.count = 0
         state.forecast(problem.times[0])
@@ -897,7 +993,7 @@ class TestTheOnlineInterface:
 
     def test_outputs_are_conditioned_on_the_data_before_them(self, record):
         problem, prior, data = record.problem, record.prior, record.truth.data
-        kalman = KalmanFilter(problem, prior, covariance=DenseCovariance())
+        kalman = KalmanFilter(problem, prior, covariance=DenseCovariance(), **EXACT)
         # Given out of order: after the record, before it, at an observation
         # time, at the start, and between two observations.
         wanted = [3.0, 0.3, 1.3, record.start, 2.0]
@@ -930,21 +1026,23 @@ class TestTheOnlineInterface:
 
     def test_part_of_a_record(self, record):
         problem, prior, data = record.problem, record.prior, record.truth.data
-        kalman = KalmanFilter(problem, prior, covariance=ExactCovariance())
+        kalman = KalmanFilter(problem, prior, covariance=ExactCovariance(), **EXACT)
         whole, part = kalman(data), kalman(data[:2], output_times=[1.4])
         assert part.times == problem.times[:2]
-        assert part.log_evidence == pytest.approx(
-            sum(whole.log_evidence_increments[:2]), abs=1e-13
+        assert part.log_evidence.value == pytest.approx(
+            sum(increment.value for increment in whole.log_evidence_increments[:2]),
+            abs=1e-13,
         )
         assert np.allclose(
             part.analyses[-1].expectation, whole.analyses[1].expectation, atol=1e-13
         )
         empty = kalman([])
-        assert empty.times == () and empty.log_evidence == 0.0
+        assert empty.times == () and empty.log_evidence == Estimate(0.0, 0.0, 0)
+        assert empty.log_evidence_increments == ()
 
     def test_what_a_run_refuses(self, record):
         problem, prior, data = record.problem, record.prior, record.truth.data
-        kalman = KalmanFilter(problem, prior, covariance=ExactCovariance())
+        kalman = KalmanFilter(problem, prior, covariance=ExactCovariance(), **EXACT)
         with pytest.raises(ValueError, match="5 observations"):
             kalman([*data, data[0]])
         with pytest.raises(ValueError, match="precedes the start"):
@@ -961,7 +1059,7 @@ class TestTheOnlineInterface:
             state.analyze(data[0])
         with pytest.raises(ValueError, match="forward in time"):
             state.forecast(1.0)
-        smoother = KalmanSmoother(problem, prior, covariance=ExactCovariance())
+        smoother = KalmanSmoother(problem, prior, covariance=ExactCovariance(), **EXACT)
         with pytest.raises(ValueError, match="whole record"):
             smoother(data[:3])
         with pytest.raises(ValueError, match="whole record"):
@@ -977,7 +1075,7 @@ class TestDrawing:
     @pytest.mark.parametrize("build", [ExactCovariance, DenseCovariance])
     def test_a_filtered_law_draws_with_its_declared_moments(self, record, build, rng):
         problem, prior, data = record.problem, record.prior, record.truth.data
-        result = KalmanFilter(problem, prior, covariance=build())(data[:3])
+        result = KalmanFilter(problem, prior, covariance=build(), **EXACT)(data[:3])
         for measure in (result.forecasts[2], result.analyses[2]):
             assert measure.can_sample
             check_measure(measure, rng=rng, samples=6000, rtol=0.1, directions=3)
@@ -988,7 +1086,9 @@ class TestDrawing:
         """The control: the forecast's draws against the analysis's
         moments."""
         problem, prior, data = record.problem, record.prior, record.truth.data
-        result = KalmanFilter(problem, prior, covariance=ExactCovariance())(data[:3])
+        result = KalmanFilter(problem, prior, covariance=ExactCovariance(), **EXACT)(
+            data[:3]
+        )
         forecast, analysis = result.forecasts[2], result.analyses[2]
         space = record.space
         wrong = gi.GaussianMeasure(
@@ -1005,16 +1105,22 @@ class TestDrawing:
     def test_what_is_held_without_a_factor_says_so(self, record, rng):
         problem, prior, data = record.problem, record.prior, record.truth.data
         low = LowRankCovariance(record.stationary, rank=3, stationary=True)
-        analysis = KalmanFilter(problem, prior, covariance=low)(data).analyses[-1]
+        analysis = KalmanFilter(problem, prior, covariance=low, **EXACT)(data).analyses[
+            -1
+        ]
         assert not analysis.can_sample
         dense = analysis.with_dense_covariance()
         check_measure(dense, rng=rng, samples=6000, rtol=0.1, directions=3)
-        smoothed = KalmanSmoother(problem, prior, covariance=DenseCovariance())(data)
+        smoothed = KalmanSmoother(
+            problem, prior, covariance=DenseCovariance(), **EXACT
+        )(data)
         assert not smoothed.can_sample
         check_measure(
             smoothed.marginal(1), rng=rng, samples=6000, rtol=0.1, directions=3
         )
-        exact = KalmanSmoother(problem, prior, covariance=ExactCovariance())(data)
+        exact = KalmanSmoother(problem, prior, covariance=ExactCovariance(), **EXACT)(
+            data
+        )
         assert not exact.marginal(1).can_sample
 
 
@@ -1050,10 +1156,10 @@ class TestTheWaveOnTheCircle:
         space = model.state_space
         inversion, reference = batch(problem, prior, data, include_start=True)
         smoothed = KalmanSmoother(
-            problem, prior, covariance=build(), include_start=True
+            problem, prior, covariance=build(), include_start=True, **EXACT
         )(data)
         result = smoothed.filter_result
-        assert result.log_evidence == pytest.approx(
+        assert result.log_evidence.value == pytest.approx(
             inversion.log_evidence(data).value, abs=1e-8
         )
         scale = max(space.norm(state) for state in reference.expectation)
@@ -1083,7 +1189,7 @@ class TestTheWaveOnTheCircle:
         model, problem, prior, data = wave_record
         _, reference = batch(problem, prior, data, include_start=True)
         smoothed = KalmanSmoother(
-            problem, prior, covariance=DenseCovariance(), include_start=True
+            problem, prior, covariance=DenseCovariance(), include_start=True, **EXACT
         )(data)
         size = np.abs(component_covariance(prior)).max()
         assert np.allclose(
@@ -1183,9 +1289,9 @@ class TestTheDiffusionModeByMode:
             ),
         }[kind]
         forecasts, analyses, mean, evidence, smoothed = self.scalar(model, data)
-        answer = KalmanSmoother(problem, prior, covariance=build)(data)
+        answer = KalmanSmoother(problem, prior, covariance=build, **EXACT)(data)
         result = answer.filter_result
-        assert result.log_evidence == pytest.approx(evidence, abs=1e-9)
+        assert result.log_evidence.value == pytest.approx(evidence, abs=1e-9)
         assert np.allclose(
             space.to_components(result.analyses[-1].expectation), mean, atol=1e-11
         )
@@ -1231,7 +1337,10 @@ class TestTheDiffusionModeByMode:
 def sparse_wave():
     """A wave watched at three points on one side of the circle, at six
     times: eighteen data on a state of thirty-two numbers, so that a rank
-    below eighteen truncates."""
+    below eighteen truncates. Each observation carries a solver that
+    factorizes, so every filter on the problem solves its analyses to
+    rounding, and the reference is the dense representation, which is
+    exact."""
     rng = np.random.default_rng(31)
     model = make_wave("two orders", points=16)
     points = [0.4, 0.9, 1.5]
@@ -1239,13 +1348,18 @@ def sparse_wave():
     observe = evaluate @ model.state_space.projection("displacement")
     error = gi.GaussianMeasure.from_standard_deviation(EuclideanSpace(3), 0.05)
     times = (0.3, 0.8, 1.0, 1.7, 2.1, 2.6)
+    forward = LinearForwardProblem(observe, error=error)
     problem = model.assimilation_problem(
-        [(time, LinearForwardProblem(observe, error=error)) for time in times]
+        [(time, forward, gi.CholeskySolver()) for time in times]
     )
     prior = model.stationary_measure
     data = problem.simulate(prior, rng=rng).data
     exact = KalmanSmoother(
-        problem, prior, covariance=ExactCovariance(), include_start=True
+        problem,
+        prior,
+        covariance=DenseCovariance(),
+        include_start=True,
+        evidence=True,
     )(data)
     return model, problem, prior, data, exact
 
@@ -1261,7 +1375,7 @@ class TestTheLowRankRepresentation:
         between the exact one and the background, as operators."""
         model, problem, prior, data, exact = sparse_wave
         low = LowRankCovariance(prior, rank=rank, stationary=True)
-        result = KalmanFilter(problem, prior, covariance=low)(data)
+        result = KalmanFilter(problem, prior, covariance=low, **EXACT)(data)
         reference = exact.filter_result
         for mine, theirs in zip(
             result.forecasts + result.analyses,
@@ -1281,9 +1395,9 @@ class TestTheLowRankRepresentation:
     def test_the_smoothed_covariance_is_not_understated_either(self, sparse_wave, rank):
         model, problem, prior, data, exact = sparse_wave
         low = LowRankCovariance(prior, rank=rank, stationary=True)
-        smoothed = KalmanSmoother(problem, prior, covariance=low, include_start=True)(
-            data
-        )
+        smoothed = KalmanSmoother(
+            problem, prior, covariance=low, include_start=True, **EXACT
+        )(data)
         for mine, theirs in zip(smoothed.marginals, exact.marginals):
             assert isinstance(mine.covariance, BackgroundPlusLowRank)
             assert mine.covariance.rank <= 2 * rank
@@ -1308,7 +1422,7 @@ class TestTheLowRankRepresentation:
             return np.linalg.eigvalsh(0.5 * (difference + difference.T)).min()
 
         low = LowRankCovariance(prior, rank=4, stationary=True)
-        state = KalmanFilter(problem, prior, covariance=low).start()
+        state = KalmanFilter(problem, prior, covariance=low, **EXACT).start()
         for datum in data:
             state.analyze(datum)
         actual = matrix(prior.covariance)
@@ -1322,9 +1436,9 @@ class TestTheLowRankRepresentation:
             kalman = update.kalman_operator
             actual = matrix(update.residual) @ actual @ matrix(
                 update.residual.adjoint
-            ) + matrix(kalman) @ matrix(update.error.covariance) @ matrix(
-                kalman.adjoint
-            )
+            ) + matrix(kalman) @ matrix(
+                update.forward_problem.error_measure.covariance
+            ) @ matrix(kalman.adjoint)
             assert least(matrix(cycle.analysis.covariance), actual) > -ROUNDING
             assert least(actual, matrix(optimal.covariance)) > -ROUNDING
         # The estimate is not the optimal one: its error is larger.
@@ -1349,8 +1463,8 @@ class TestTheLowRankRepresentation:
             ]
         )
         low = LowRankCovariance(prior, rank=5, stationary=True)
-        mine = KalmanFilter(problem, prior, covariance=low)(data)
-        theirs = KalmanFilter(rescaled, prior, covariance=low)(
+        mine = KalmanFilter(problem, prior, covariance=low, **EXACT)(data)
+        theirs = KalmanFilter(rescaled, prior, covariance=low, **EXACT)(
             [factor * datum for datum in data]
         )
         space = model.state_space
@@ -1374,8 +1488,12 @@ class TestTheLowRankRepresentation:
             LinearOperator.zero(space), rank=rank, rng=np.random.default_rng(3)
         )
         kept = LowRankCovariance(prior, rank=rank, stationary=True)
-        truncated = KalmanFilter(problem, prior, covariance=plain)(data).analyses[-1]
-        backed = KalmanFilter(problem, prior, covariance=kept)(data).analyses[-1]
+        truncated = KalmanFilter(problem, prior, covariance=plain, **EXACT)(
+            data
+        ).analyses[-1]
+        backed = KalmanFilter(problem, prior, covariance=kept, **EXACT)(data).analyses[
+            -1
+        ]
         reference = exact.filter_result.analyses[-1]
         size = np.linalg.eigvalsh(galerkin(reference)).max()
         assert smallest(truncated, reference) < -0.05 * size
@@ -1408,7 +1526,7 @@ class TestTheLowRankRepresentation:
         errors, offsets, evidences = [], [], []
         for rank in (2, 6, 12, 18):
             low = LowRankCovariance(prior, rank=rank, stationary=True)
-            result = KalmanFilter(problem, prior, covariance=low)(data)
+            result = KalmanFilter(problem, prior, covariance=low, **EXACT)(data)
             errors.append(
                 np.abs(
                     galerkin(result.analyses[-1]) - galerkin(reference.analyses[-1])
@@ -1422,7 +1540,9 @@ class TestTheLowRankRepresentation:
                     )
                 )
             )
-            evidences.append(abs(result.log_evidence - reference.log_evidence))
+            evidences.append(
+                abs(result.log_evidence.value - reference.log_evidence.value)
+            )
         assert errors[0] > errors[1] > errors[2] > 1e-6 > errors[3]
         assert offsets[0] > offsets[2] > 1e-6 > offsets[3]
         assert evidences[0] > evidences[2] > 1e-6 > evidences[3]
@@ -1451,13 +1571,17 @@ class TestTheLowRankRepresentation:
             unsafe=True,
         )
         assert smallest(prior, narrowed) > -ROUNDING
-        exact = KalmanFilter(problem, narrowed, covariance=ExactCovariance())(data)
+        exact = KalmanFilter(problem, narrowed, covariance=DenseCovariance(), **EXACT)(
+            data
+        )
         for rank in (2, 5, 9):
             low = LowRankCovariance(
                 prior, rank=rank, stationary=True, rng=np.random.default_rng(rank)
             )
-            result = KalmanFilter(problem, narrowed, covariance=low)(data)
-            held = KalmanFilter(problem, narrowed, covariance=low).start().measure
+            result = KalmanFilter(problem, narrowed, covariance=low, **EXACT)(data)
+            held = (
+                KalmanFilter(problem, narrowed, covariance=low, **EXACT).start().measure
+            )
             assert held.covariance.rank <= rank
             assert smallest(held, narrowed) > -ROUNDING
             assert smallest(prior, held) > -ROUNDING
@@ -1473,16 +1597,16 @@ class TestTheLowRankRepresentation:
         model, problem, prior, data, _ = sparse_wave
         space = model.state_space
         wide = gi.GaussianMeasure(space, covariance=2.0 * prior.covariance, unsafe=True)
-        exact = KalmanFilter(problem, wide, covariance=ExactCovariance())(data)
+        exact = KalmanFilter(problem, wide, covariance=DenseCovariance(), **EXACT)(data)
         low = LowRankCovariance(
             prior, rank=4, stationary=True, rng=np.random.default_rng(1)
         )
-        result = KalmanFilter(problem, wide, covariance=low)(data)
+        result = KalmanFilter(problem, wide, covariance=low, **EXACT)(data)
         assert smallest(result.analyses[0], exact.analyses[0]) < -1e-3
         full = LowRankCovariance(
             prior, rank=space.dim, stationary=True, rng=np.random.default_rng(1)
         )
-        result = KalmanFilter(problem, wide, covariance=full)(data)
+        result = KalmanFilter(problem, wide, covariance=full, **EXACT)(data)
         assert np.allclose(
             galerkin(result.analyses[-1]), galerkin(exact.analyses[-1]), atol=1e-9
         )
@@ -1504,7 +1628,7 @@ class TestTheLowRankRepresentation:
                 background, rank=rank, rng=np.random.default_rng(rank)
             )
             assert not low.is_stationary
-            result = KalmanFilter(problem, prior, covariance=low)(data)
+            result = KalmanFilter(problem, prior, covariance=low, **EXACT)(data)
             errors.append(
                 np.abs(
                     component_covariance(result.analyses[-1])
@@ -1522,6 +1646,7 @@ class TestTheLowRankRepresentation:
                 background, rank=space.dim, rng=np.random.default_rng(0)
             ),
             include_start=True,
+            **EXACT,
         )(data)
         for mine, theirs in zip(smoothed.marginals, exact.marginals):
             assert np.allclose(galerkin(mine), galerkin(theirs), atol=1e-9)
@@ -1585,15 +1710,15 @@ class TestTheLowRankRepresentation:
             return np.linalg.eigvalsh(0.5 * (difference + difference.T)).min()
 
         low = LowRankCovariance(prior, rank=size, stationary=True)
-        held = KalmanFilter(problem, prior, covariance=low)(data).analyses[0]
+        held = KalmanFilter(problem, prior, covariance=low, **EXACT)(data).analyses[0]
         assert least(held, analysis) > -1e-12 * size_of
         assert np.allclose(component_covariance(held), analysis, atol=1e-12 * size_of)
 
-        smoothed = KalmanSmoother(problem, prior, covariance=low, include_start=True)(
-            data
-        )
+        smoothed = KalmanSmoother(
+            problem, prior, covariance=low, include_start=True, **EXACT
+        )(data)
         exact = KalmanSmoother(
-            problem, prior, covariance=DenseCovariance(), include_start=True
+            problem, prior, covariance=DenseCovariance(), include_start=True, **EXACT
         )(data)
         for mine, theirs in zip(smoothed.marginals, exact.marginals):
             reference = component_covariance(theirs)
@@ -1614,7 +1739,7 @@ class TestTheLowRankRepresentation:
 
         def same(first, second):
             return (
-                first.log_evidence == second.log_evidence
+                first.log_evidence.value == second.log_evidence.value
                 and all(
                     np.array_equal(galerkin(a), galerkin(b))
                     for a, b in zip(first.analyses, second.analyses)
@@ -1630,12 +1755,12 @@ class TestTheLowRankRepresentation:
 
         generator = np.random.default_rng(7)
         low = LowRankCovariance(background, rank=4, rng=generator)
-        kalman = KalmanFilter(problem, prior, covariance=low)
+        kalman = KalmanFilter(problem, prior, covariance=low, **EXACT)
         first = kalman(data)
         assert same(first, kalman(data))
         # Two filters that share it, stepped by turns.
         one = kalman.start()
-        other = KalmanFilter(problem, prior, covariance=low).start()
+        other = KalmanFilter(problem, prior, covariance=low, **EXACT).start()
         for datum in data:
             one.analyze(datum)
             other.forecast(other.next_time + 0.01)
@@ -1651,7 +1776,7 @@ class TestTheLowRankRepresentation:
         assert again is not ahead
         assert np.array_equal(galerkin(again), galerkin(ahead))
         # The smoother, twice.
-        smoother = KalmanSmoother(problem, prior, covariance=low)
+        smoother = KalmanSmoother(problem, prior, covariance=low, **EXACT)
         for mine, theirs in zip(smoother(data).marginals, smoother(data).marginals):
             assert np.array_equal(galerkin(mine), galerkin(theirs))
         # Nothing was drawn from the generator given, then or since.
@@ -1659,13 +1784,15 @@ class TestTheLowRankRepresentation:
         # The seed decides the answer: the same one gives it again, from
         # another representation, and another one gives another.
         again = LowRankCovariance(background, rank=4, rng=np.random.default_rng(7))
-        assert same(first, KalmanFilter(problem, prior, covariance=again)(data))
+        assert same(
+            first, KalmanFilter(problem, prior, covariance=again, **EXACT)(data)
+        )
         other = LowRankCovariance(background, rank=4, rng=np.random.default_rng(8))
-        changed = KalmanFilter(problem, prior, covariance=other)(data)
-        assert abs(changed.log_evidence - first.log_evidence) > 1e-6
+        changed = KalmanFilter(problem, prior, covariance=other, **EXACT)(data)
+        assert abs(changed.log_evidence.value - first.log_evidence.value) > 1e-6
         # With no generator the seed is taken once, when it is built.
         unseeded = LowRankCovariance(background, rank=4)
-        kalman = KalmanFilter(problem, prior, covariance=unseeded)
+        kalman = KalmanFilter(problem, prior, covariance=unseeded, **EXACT)
         assert same(kalman(data), kalman(data))
 
     def nonpositive(self, rank):
@@ -1730,7 +1857,9 @@ class TestTheLowRankRepresentation:
     @pytest.mark.parametrize("rank", [3, 6])
     def test_a_held_operator_that_is_not_positive_is_reported(self, rank):
         space, problem, prior, data, low = self.nonpositive(rank)
-        smoother = KalmanSmoother(problem, prior, covariance=low, include_start=True)
+        smoother = KalmanSmoother(
+            problem, prior, covariance=low, include_start=True, **EXACT
+        )
         with pytest.warns(RuntimeWarning, match="not positive semidefinite") as caught:
             smoothed = smoother(data)
         message = str(caught[0].message)
@@ -1762,7 +1891,7 @@ class TestTheLowRankRepresentation:
         space, problem, prior, data, low = self.nonpositive(2)
         with warnings.catch_warnings():
             warnings.simplefilter("error")
-            result = KalmanFilter(problem, prior, covariance=low)(data)
+            result = KalmanFilter(problem, prior, covariance=low, **EXACT)(data)
         shortfalls = [self.least(analysis) for analysis in result.analyses]
         assert any(smallest < -1e-3 * largest for smallest, largest in shortfalls)
 
@@ -1790,7 +1919,9 @@ class TestTheLowRankRepresentation:
                     )
                 with warnings.catch_warnings():
                     warnings.simplefilter("ignore", RuntimeWarning)
-                    result = KalmanFilter(problem, prior, covariance=build())(data)
+                    result = KalmanFilter(problem, prior, covariance=build(), **EXACT)(
+                        data
+                    )
             return count[0], result
 
         def fixed():
@@ -1821,7 +1952,9 @@ class TestTheLowRankRepresentation:
         low = LowRankCovariance(prior, rank=3, stationary=True)
         with warnings.catch_warnings():
             warnings.simplefilter("error")
-            KalmanSmoother(problem, prior, covariance=low, include_start=True)(data)
+            KalmanSmoother(problem, prior, covariance=low, include_start=True, **EXACT)(
+                data
+            )
 
     def test_the_departure_is_an_isometry_and_a_spectrum(self, sparse_wave, rng):
         model, problem, prior, data, _ = sparse_wave
@@ -1829,7 +1962,7 @@ class TestTheLowRankRepresentation:
         assert low.rank == 5 and low.is_stationary
         assert low.background is prior.covariance
         assert "rank=5" in repr(low) and "stationary" in repr(low)
-        result = KalmanFilter(problem, prior, covariance=low)(data)
+        result = KalmanFilter(problem, prior, covariance=low, **EXACT)(data)
         covariance = result.analyses[-1].covariance
         assert covariance.background is prior.covariance
         assert covariance.rank == 5 and "rank=5" in repr(covariance)
@@ -1841,7 +1974,9 @@ class TestTheLowRankRepresentation:
         assert check_operator(covariance, rng=rng, measure=prior).worst < 1e-11
         # Before any data the covariance is the background alone.
         initial = (
-            KalmanFilter(problem, prior, covariance=low).start().measure.covariance
+            KalmanFilter(problem, prior, covariance=low, **EXACT)
+            .start()
+            .measure.covariance
         )
         assert initial.rank == 0 and initial.factor is None
         assert initial.eigenvalues.size == 0 and initial.departure is None
@@ -1869,7 +2004,7 @@ class TestTheLowRankRepresentation:
             LowRankCovariance(only_precision, rank=2)
         elsewhere = LowRankCovariance(record.stationary, rank=2, stationary=True)
         with pytest.raises(ValueError, match="background is on"):
-            KalmanFilter(problem, prior, covariance=elsewhere)(data)
+            KalmanFilter(problem, prior, covariance=elsewhere, **EXACT)(data)
 
 
 # --------------------------------------------------------------------------- #
@@ -1877,54 +2012,81 @@ class TestTheLowRankRepresentation:
 # --------------------------------------------------------------------------- #
 
 
+def counting_problem(counting, model, cycles):
+    """A wave watched at three points at evenly spaced times, on a system
+    that counts its propagations."""
+    evaluate = model.displacement_space.point_evaluation_operator([0.4, 0.9, 1.5])
+    observe = evaluate @ model.state_space.projection("displacement")
+    error = gi.GaussianMeasure.from_standard_deviation(EuclideanSpace(3), 0.05)
+    times = 0.3 * np.arange(1, cycles + 1)
+    return AssimilationProblem(
+        counting,
+        [(time, LinearForwardProblem(observe, error=error)) for time in times],
+        process_error=model.process_error,
+    )
+
+
 class TestWhatARepresentationCosts:
-    """Counted in applications of a propagator or of its adjoint."""
+    """Counted in applications of a propagator or of its adjoint. No
+    analysis makes one unless the covariance it conditions is a history
+    of them, which only the exact representation's is."""
 
     DATA = 3
 
-    def run(self, sparse_wave, cycles, build, *, smooth=False):
+    def run(self, sparse_wave, cycles, build, *, smooth=False, solver=None):
         model, _, prior, _, _ = sparse_wave
         counting = CountingSystem(model)
-        evaluate = model.displacement_space.point_evaluation_operator([0.4, 0.9, 1.5])
-        observe = evaluate @ model.state_space.projection("displacement")
-        error = gi.GaussianMeasure.from_standard_deviation(EuclideanSpace(3), 0.05)
-        times = 0.3 * np.arange(1, cycles + 1)
-        problem = AssimilationProblem(
-            counting,
-            [(time, LinearForwardProblem(observe, error=error)) for time in times],
-            process_error=model.process_error,
-        )
+        problem = counting_problem(counting, model, cycles)
         data = problem.simulate(prior, rng=np.random.default_rng(cycles)).data
         counting.count = 0
-        if smooth:
-            answer = KalmanSmoother(problem, prior, covariance=build(prior))(data)
-        else:
-            answer = KalmanFilter(problem, prior, covariance=build(prior))(data)
+        estimator = KalmanSmoother if smooth else KalmanFilter
+        answer = estimator(problem, prior, covariance=build(prior), solver=solver)(data)
         return counting.count, answer, counting
 
-    def test_the_exact_representation_grows_with_the_square_of_the_record(
-        self, sparse_wave
-    ):
-        """One propagation for each forecast of the expectation, and for
-        each of the ``m`` data of cycle ``k`` an application of a covariance
-        with ``k`` forecasts behind it: ``K + m K (K + 1)`` in all."""
-        counts = []
-        for cycles in (3, 6, 12):
-            count, _, _ = self.run(sparse_wave, cycles, lambda prior: ExactCovariance())
-            assert count == cycles + self.DATA * cycles * (cycles + 1)
-            counts.append(count)
-        assert counts[2] / counts[1] > 3.5
+    def test_an_exact_forecast_costs_nothing_until_it_is_used(self, sparse_wave):
+        """One propagation carries the expectation. The covariance is a
+        history, and costs its propagations when it is applied."""
+        model, _, prior, _, _ = sparse_wave
+        _, _, counting = self.run(sparse_wave, 0, lambda prior: ExactCovariance())
+        problem = counting_problem(counting, model, 2)
+        state = KalmanFilter(problem, prior, covariance=ExactCovariance()).start()
+        counting.count = 0
+        ahead = state.forecast(0.3)
+        assert counting.count == 1
+        ahead.covariance(prior.sample(rng=np.random.default_rng(0)))
+        assert counting.count == 3
 
-    def test_an_application_of_an_exact_covariance_costs_its_history(self, sparse_wave):
-        """Two propagations for each forecast behind it, and so more for
-        every later law of the same run."""
+    def test_an_application_of_an_exact_covariance_nests_its_solves(self, sparse_wave):
+        """An analysis covariance applies the forecast covariance behind it
+        twice and solves once, and the forecast covariance is the analysis
+        before it between a propagator and its adjoint: with a solver that
+        factorizes, whose solves apply nothing, the cost in propagations
+        doubles and two are added, ``2 (c + 2)`` from ``c``; with one that
+        iterates it more than doubles, and by more at every analysis."""
         prior = sparse_wave[2]
-        _, result, counting = self.run(sparse_wave, 6, lambda prior: ExactCovariance())
         probe = prior.sample(rng=np.random.default_rng(0))
-        for index, analysis in enumerate(result.analyses):
-            before = counting.count
-            analysis.covariance(probe)
-            assert counting.count - before == 2 * (index + 1)
+        spent = {}
+        for name, solver in (("direct", gi.CholeskySolver()), ("iterative", None)):
+            _, result, counting = self.run(
+                sparse_wave, 4, lambda prior: ExactCovariance(), solver=solver
+            )
+            spent[name] = []
+            for analysis in result.analyses:
+                # The factorization is made at the first application.
+                analysis.covariance(probe)
+                before = counting.count
+                analysis.covariance(probe)
+                spent[name].append(counting.count - before)
+        expected = 0
+        for count in spent["direct"]:
+            expected = 2 * (expected + 2)
+            assert count == expected
+        for index, count in enumerate(spent["iterative"]):
+            assert count > spent["direct"][index]
+            if index:
+                assert count > 2 * (spent["iterative"][index - 1] + 2)
+        ratios = np.array(spent["iterative"]) / np.array(spent["direct"])
+        assert np.all(np.diff(ratios) > 0.0)
 
     def test_the_dense_representation_costs_the_dimension_each_cycle(self, sparse_wave):
         model = sparse_wave[0]
@@ -1990,7 +2152,7 @@ class TestWhatARepresentationCosts:
             low = LowRankCovariance(background, rank=rank, rng=np.random.default_rng(5))
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore", RuntimeWarning)
-                state = KalmanFilter(problem, prior, covariance=low).start()
+                state = KalmanFilter(problem, prior, covariance=low, **EXACT).start()
                 state.analyze(data[0])
                 carried = state.measure.covariance.rank
                 counting.count = 0
@@ -2004,10 +2166,11 @@ class TestWhatARepresentationCosts:
         if rank + 10 <= dimension:
             assert spent["stationary, unclaimed"] < passes
 
-    def test_a_long_record_does_not_run_out_of_stack(self, record):
-        """Three hundred cycles of the exact representation: the covariance
-        is a history three hundred steps deep, applied by a loop."""
-        cycles = 300
+    def test_the_exact_representation_is_the_dense_one_on_a_short_record(self, record):
+        """Eight cycles of one reading each: the history is applied through
+        eight nested analyses, and the laws are the dense representation's,
+        draws included."""
+        cycles = 8
         operator = LinearOperator.from_matrix(
             record.space,
             EuclideanSpace(1),
@@ -2024,9 +2187,15 @@ class TestWhatARepresentationCosts:
         )
         prior = record.prior
         data = problem.simulate(prior, rng=np.random.default_rng(1)).data
-        exact = KalmanFilter(problem, prior, covariance=ExactCovariance())(data)
-        dense = KalmanFilter(problem, prior, covariance=DenseCovariance())(data)
-        assert exact.log_evidence == pytest.approx(dense.log_evidence, abs=1e-7)
+        exact = KalmanFilter(problem, prior, covariance=ExactCovariance(), **EXACT)(
+            data
+        )
+        dense = KalmanFilter(problem, prior, covariance=DenseCovariance(), **EXACT)(
+            data
+        )
+        assert exact.log_evidence.value == pytest.approx(
+            dense.log_evidence.value, abs=1e-10
+        )
         assert np.allclose(
             component_covariance(exact.analyses[-1]),
             component_covariance(dense.analyses[-1]),
@@ -2037,22 +2206,1048 @@ class TestWhatARepresentationCosts:
 
     def test_workers_change_nothing(self, record):
         problem, prior, data = record.problem, record.prior, record.truth.data
-        serial = KalmanSmoother(problem, prior, covariance=DenseCovariance())(data)
+        serial = KalmanSmoother(problem, prior, covariance=DenseCovariance(), **EXACT)(
+            data
+        )
         assert DenseCovariance(n_jobs=2).n_jobs == 2
         for shared in (
             ExactCovariance(n_jobs=2),
             DenseCovariance(n_jobs=2),
             LowRankCovariance(record.stationary, rank=3, stationary=True, n_jobs=2),
         ):
-            smoothed = KalmanSmoother(problem, prior, covariance=shared)(data)
+            smoothed = KalmanSmoother(problem, prior, covariance=shared, **EXACT)(data)
             assert np.allclose(
                 component_covariance(serial),
                 component_covariance(smoothed),
                 atol=1e-11,
             )
-            assert smoothed.log_evidence == pytest.approx(
-                serial.log_evidence, abs=1e-11
+            assert smoothed.log_evidence.value == pytest.approx(
+                serial.log_evidence.value, abs=1e-11
             )
+
+
+# --------------------------------------------------------------------------- #
+#        The analysis as a linear Gaussian inversion: nothing assembled       #
+# --------------------------------------------------------------------------- #
+
+
+class CountingObservation:
+    """A linear observation that counts every application of it and of its
+    adjoint."""
+
+    def __init__(self, operator):
+        self.applications = 0
+
+        def value(x):
+            self.applications += 1
+            return operator(x)
+
+        def adjoint(y):
+            self.applications += 1
+            return operator.adjoint(y)
+
+        self.operator = LinearOperator.from_callables(
+            operator.domain, operator.codomain, value, adjoint=adjoint
+        )
+
+
+class RecordingSolver(gi.CGSolver):
+    """Conjugate gradients that note every operator they are asked to
+    invert."""
+
+    def __init__(self, name, log, **options):
+        super().__init__(**options)
+        self.name, self.log = name, log
+
+    def _invert(self, operator):
+        self.log.append((self.name, operator))
+        return super()._invert(operator)
+
+
+def many_data(record, count, *, solver=None):
+    """The record's system observed once, by *count* readings with
+    independent errors: far more data than the state has dimensions."""
+    rng = np.random.default_rng(count)
+    data_space = EuclideanSpace(count)
+    operator = LinearOperator.from_matrix(
+        record.space,
+        data_space,
+        rng.standard_normal((count, 3)) / np.sqrt(count),
+        form="components",
+    )
+    counted = CountingObservation(operator)
+    error = gi.GaussianMeasure.from_standard_deviation(data_space, 0.3)
+    forward = LinearForwardProblem(counted.operator, error=error)
+    problem = AssimilationProblem(
+        record.system,
+        [(0.9, forward) if solver is None else (0.9, forward, solver)],
+        process_error=record.process_error,
+        start=record.start,
+    )
+    datum = problem.simulate(record.prior, rng=rng).data[0]
+    return problem, counted, datum
+
+
+class TestTheMatrixFreeDefault:
+    """With no solver given an analysis is solved by conjugate gradients on
+    a normal operator that is applied and never assembled."""
+
+    @pytest.mark.parametrize("name", list(REPRESENTATIONS))
+    def test_an_analysis_does_not_cost_the_number_of_data(self, name):
+        """Thirty data and three hundred, of a state of twenty numbers, on
+        dense metrics and through an error that is not diagonal: the normal
+        operator has no more distinct eigenvalues than twenty-four whatever
+        the number of data, the solver finds them, and the observation and
+        its adjoint are applied no more often for ten times the data.
+        Smoothing included."""
+        spent = {}
+        for count in (30, 300):
+            setting = ManyData(count)
+            operator, tally = setting.counted()
+            representation = REPRESENTATIONS[name](setting)
+            smoother = KalmanSmoother(
+                setting.problem(operator), setting.prior, covariance=representation
+            )
+            smoothed = smoother([setting.datum])
+            galerkin(smoothed.marginal(0))
+            analysis = smoothed.filter_result.analyses[0]
+            spent[count] = tally["value"] + tally["adjoint"]
+            # And it is the analysis: to the default solver's tolerance.
+            _, _, mean, covariance = setting.kalman()
+            assert relative(analysis.expectation, mean) < 1e-5
+            assert relative(component_covariance(analysis), covariance) < 1e-5
+        assert spent[300] <= 1.2 * spent[30]
+        # The control: a factorization assembles the operator, at one
+        # application of the observation and one of its adjoint for each
+        # datum.
+        for count in (30, 300):
+            setting = ManyData(count)
+            operator, tally = setting.counted()
+            representation = REPRESENTATIONS[name](setting)
+            KalmanFilter(
+                setting.problem(operator, solver=gi.CholeskySolver()),
+                setting.prior,
+                covariance=representation,
+            )([setting.datum])
+            assert tally["value"] + tally["adjoint"] >= 2 * count
+
+    @pytest.mark.parametrize("name", list(REPRESENTATIONS))
+    def test_many_data_are_the_analysis_a_factorization_gives(self, record, name):
+        problem, _, datum = many_data(record, 300)
+        results = [
+            KalmanFilter(
+                problem,
+                record.prior,
+                covariance=REPRESENTATIONS[name](record),
+                solver=solver,
+            )([datum]).analyses[0]
+            for solver in (None, gi.CholeskySolver())
+        ]
+        assert np.allclose(results[0].expectation, results[1].expectation, atol=1e-7)
+        assert np.allclose(
+            component_covariance(results[0]),
+            component_covariance(results[1]),
+            atol=1e-7,
+        )
+
+    @pytest.mark.parametrize("metric", ["euclidean", "dense"])
+    def test_it_is_the_batch_posterior_to_the_solver_s_tolerance(
+        self, record, representation, metric, rng
+    ):
+        """Filter, smoother and evidence against the batch posterior, on a
+        state space with a dense Gram matrix and a data space with or
+        without one: to the default tolerance with the default solver, and
+        closer with a tighter one. The exact representation nests its
+        solves, and is given a record of three observations."""
+        data_space = (
+            record.data_space if metric == "euclidean" else make_dense_metric_space(2)
+        )
+        observations = []
+        times = record.times
+        if isinstance(representation, ExactCovariance):
+            times = times[:3]
+        for index, time in enumerate(times):
+            operator = LinearOperator.from_matrix(
+                record.space,
+                data_space,
+                rng.standard_normal((2, 3)),
+                form="components",
+            )
+            error = gaussian(data_space, 0.05 * (1 + index) * spd_matrix(rng, 2))
+            observations.append((time, LinearForwardProblem(operator, error=error)))
+        problem = AssimilationProblem(
+            record.system,
+            observations,
+            process_error=record.process_error,
+            start=record.start,
+        )
+        prior = record.prior
+        data = problem.simulate(prior, rng=rng).data
+        inversion, reference = batch(problem, prior, data)
+        expected = inversion.log_evidence(data).value
+        for solver, atol in ((None, 1e-6), (gi.CGSolver(rtol=1e-13), 1e-10)):
+            smoothed = KalmanSmoother(
+                problem,
+                prior,
+                covariance=representation,
+                solver=solver,
+                evidence=True,
+            )(data)
+            assert np.allclose(
+                component_covariance(smoothed),
+                component_covariance(reference),
+                atol=atol,
+            )
+            for mine, theirs in zip(smoothed.expectation, reference.expectation):
+                assert np.allclose(mine, theirs, atol=atol)
+            assert smoothed.log_evidence.value == pytest.approx(expected, abs=atol)
+            last = smoothed.filter_result.analyses[-1]
+            assert np.allclose(
+                component_covariance(last),
+                component_covariance(reference.marginal(len(data) - 1)),
+                atol=atol,
+            )
+
+    def test_a_data_space_with_no_coordinates(self, record, rng):
+        """Data that do no arithmetic, on a space with no component map and
+        a weighted inner product: the analysis is the one on the weighted
+        components, and the evidence, which then has no matrix to take a
+        determinant of, is a stochastic estimate with its standard error."""
+        weights = np.array([1.0, 2.0])
+        data_space = OpaqueSpace(weights)
+        rows = rng.standard_normal((2, 3))
+        gram = gram_of(record.space)
+        observe = LinearOperator.from_callables(
+            record.space,
+            data_space,
+            lambda x: Opaque(rows @ x),
+            adjoint=lambda y: np.linalg.solve(gram, rows.T @ (weights * y.data)),
+        )
+        # The covariance operator of components with covariance R is R G.
+        error_covariance = 0.04 * spd_matrix(rng, 2)
+        error = gi.GaussianMeasure(
+            data_space,
+            covariance=LinearOperator.self_adjoint(
+                data_space,
+                lambda y: Opaque(error_covariance @ (weights * y.data)),
+                traits=Traits.POSITIVE_DEFINITE,
+            ),
+        )
+        problem = AssimilationProblem(
+            record.system,
+            [(0.9, LinearForwardProblem(observe, error=error))],
+            process_error=record.process_error,
+            start=record.start,
+        )
+        datum = np.array([0.3, -0.2])
+        duration = 0.9 - record.start
+        mean, covariance, evidence = filter_reference(
+            record.prior_mean,
+            record.prior_covariance,
+            [
+                (
+                    record.flow(duration),
+                    record.noise_covariance(duration),
+                    rows,
+                    error_covariance,
+                    datum,
+                )
+            ],
+        )
+        # The density is with respect to the volume of the data space's own
+        # inner product, which is the components' times the root of det G.
+        evidence -= 0.5 * np.log(weights).sum()
+        options = {"samples": 2000, "rng": np.random.default_rng(1)}
+        for build in (ExactCovariance, DenseCovariance):
+            result = KalmanFilter(
+                problem, record.prior, covariance=build(), evidence=options
+            )([Opaque(datum)])
+            analysis = result.analyses[0]
+            assert np.allclose(analysis.expectation, mean, atol=1e-7)
+            assert np.allclose(component_covariance(analysis), covariance, atol=1e-7)
+            estimate = result.log_evidence
+            assert estimate.standard_error > 0.0 and estimate.samples == 2000
+            assert abs(estimate.value - evidence) < 4.0 * estimate.standard_error
+            assert estimate.standard_error < 0.1
+        # A solver that factorizes needs the components it has not got.
+        with pytest.raises(TypeError, match="coordinate"):
+            KalmanFilter(
+                problem,
+                record.prior,
+                covariance=ExactCovariance(),
+                solver=gi.CholeskySolver(),
+            )([Opaque(datum)])
+
+    @pytest.mark.parametrize("solver", [None, gi.CholeskySolver()])
+    @pytest.mark.parametrize("build", [ExactCovariance, DenseCovariance])
+    def test_a_forecast_that_is_not_finite_is_refused(self, record, solver, build):
+        """By name, and before a solver is given what is not a number: an
+        expectation that has overflowed, or that the propagator takes past
+        the largest number."""
+        data = record.truth.data
+        for mean in (np.array([np.inf, 0.0, 0.0]), np.array([np.nan, 0.0, 0.0])):
+            prior = gaussian(record.space, record.prior_covariance, mean)
+            kalman = KalmanFilter(
+                record.problem, prior, covariance=build(), solver=solver
+            )
+            with np.errstate(invalid="ignore"):
+                with pytest.raises(ValueError, match="expectation of the forecast"):
+                    kalman(data)
+        burst = AssimilationProblem(
+            LinearAutonomousSystem(
+                record.space,
+                propagator=lambda duration: 1e200
+                * LinearOperator.identity(record.space),
+            ),
+            record.observations,
+            start=record.start,
+        )
+        prior = gaussian(record.space, record.prior_covariance, 1e200 * np.ones(3))
+        state = KalmanFilter(burst, prior, covariance=build(), solver=solver).start()
+        with np.errstate(over="ignore", invalid="ignore"):
+            with pytest.raises(ValueError, match="expectation of the forecast"):
+                state.analyze(data[0])
+        assert state.count == 0
+
+    def test_a_solve_that_returns_what_is_not_a_number_is_refused(self, record):
+        """A solver that hands back an inverse without raising, whose
+        solves are not numbers: the analysis is refused by name."""
+
+        class Hollow(gi.CGSolver):
+            def _invert(self, operator):
+                return LinearOperator.self_adjoint(
+                    operator.domain, lambda y: np.full(np.shape(y), np.nan)
+                )
+
+        # On Euclidean spaces, where nothing between the solve and the
+        # filter looks at the numbers.
+        space, data_space = EuclideanSpace(3), EuclideanSpace(2)
+        observe = LinearOperator.from_matrix(
+            space,
+            data_space,
+            np.array([[1.0, 0.5, 0.0], [0.0, 1.0, -0.5]]),
+            form="components",
+        )
+        problem = AssimilationProblem(
+            LinearAutonomousSystem(
+                space, propagator=lambda duration: LinearOperator.identity(space)
+            ),
+            [
+                (
+                    0.0,
+                    LinearForwardProblem(
+                        observe,
+                        error=gi.GaussianMeasure.from_standard_deviation(
+                            data_space, 0.1
+                        ),
+                    ),
+                )
+            ],
+        )
+        prior = gi.GaussianMeasure.from_standard_deviation(space, 1.0)
+        datum = np.array([0.3, -0.2])
+        kalman = KalmanFilter(
+            problem, prior, covariance=ExactCovariance(), solver=Hollow()
+        )
+        with pytest.raises(ValueError, match="expectation of the analysis is not"):
+            kalman([datum])
+        # The same problem with a solver that solves is taken.
+        KalmanFilter(problem, prior, covariance=ExactCovariance())([datum])
+
+    def test_data_that_are_not_finite_are_refused(self, record):
+        problem, prior, data = record.problem, record.prior, record.truth.data
+        for bad in (np.nan, np.inf):
+            state = KalmanFilter(problem, prior, covariance=DenseCovariance()).start()
+            with pytest.raises(ValueError, match="data of the observation are not"):
+                state.analyze(np.array([bad, 0.0]))
+            # The state is where it was, and takes the data it should have had.
+            assert state.count == 0
+            state.analyze(data[0])
+            assert state.count == 1
+
+
+class TestTheSolverOfAnObservation:
+    """An observation's own solver is the one used, the filter's is the
+    fallback, and the library's default the fallback of that."""
+
+    def problem(self, record, solvers):
+        return AssimilationProblem(
+            record.system,
+            [
+                (time, forward) if solver is None else (time, forward, solver)
+                for (time, forward), solver in zip(record.observations, solvers)
+            ],
+            process_error=record.process_error,
+            start=record.start,
+        )
+
+    def test_each_analysis_is_solved_by_the_solver_it_should_be(
+        self, record, representation
+    ):
+        log, made = [], []
+        own = RecordingSolver("own", log, rtol=1e-12)
+        fallback = RecordingSolver("fallback", log, rtol=1e-12)
+
+        def factory(normal):
+            made.append(normal)
+            return RecordingSolver("made", log, rtol=1e-12)
+
+        problem = self.problem(record, [None, own, factory, None, own])
+        state = KalmanFilter(
+            problem, record.prior, covariance=representation, solver=fallback
+        ).start()
+        used = []
+        for datum in record.truth.data:
+            del log[:]
+            forecast = state.forecast(state.next_time)
+            state.analyze(datum)
+            # One inversion for each analysis, of that analysis's operator.
+            assert len(log) == 1
+            name, operator = log[0]
+            used.append(name)
+            assert isinstance(operator, NormalOperator)
+            assert operator.prior is forecast
+            index = state.count - 1
+            assert operator.forward is problem.forward_problems[index].forward_operator
+        assert used == ["fallback", "own", "made", "fallback", "own"]
+        # The factory was handed the normal operator of its own time: the
+        # one the solver it returned was then asked to invert.
+        assert len(made) == 1 and isinstance(made[0], NormalOperator)
+        assert made[0].forward is problem.forward_problems[2].forward_operator
+        assert made[0].formalism == "data_space"
+        # The answer is the one with no solver anywhere.
+        plain = KalmanFilter(
+            record.problem, record.prior, covariance=representation, **DIRECT
+        )(record.truth.data)
+        assert np.allclose(
+            component_covariance(state.measure),
+            component_covariance(plain.analyses[-1]),
+            atol=1e-9,
+        )
+        assert np.allclose(
+            state.measure.expectation, plain.analyses[-1].expectation, atol=1e-9
+        )
+
+    def test_with_no_solver_anywhere_it_is_the_inversion_s_default(self, record):
+        state = KalmanFilter(
+            record.problem, record.prior, covariance=DenseCovariance()
+        ).start()
+        state.analyze(record.truth.data[0])
+        inversion = state._cycles[0].update.inversion
+        default = gi.LinearGaussianInversion(
+            record.problem.forward_problems[0], record.prior
+        )
+        assert type(inversion.solver) is type(default.solver) is gi.CGSolver
+        assert inversion.solver.rtol == default.solver.rtol
+
+    def test_the_smoother_solves_as_the_filter_does(self, record):
+        log = []
+        own = RecordingSolver("own", log, rtol=1e-12)
+        fallback = RecordingSolver("fallback", log, rtol=1e-12)
+        problem = self.problem(record, [own, None, None, own, None])
+        smoother = KalmanSmoother(
+            problem, record.prior, covariance=DenseCovariance(), solver=fallback
+        )
+        assert smoother.filter.solver is fallback
+        smoothed = smoother(record.truth.data)
+        assert [name for name, _ in log] == ["own", "fallback", "fallback", "own"] + [
+            "fallback"
+        ]
+        _, reference = batch(record.problem, record.prior, record.truth.data)
+        assert np.allclose(
+            component_covariance(smoothed), component_covariance(reference), atol=1e-9
+        )
+
+    @pytest.mark.parametrize("where", ["filter", "observation"])
+    def test_the_state_space_equations_give_the_same_analysis(self, record, where):
+        """``ModelSpace`` solves ``P_f^-1 + H* R^-1 H`` on the state space.
+        The dense representation holds a matrix and inverts it."""
+        data = record.truth.data
+        wrapped = gi.ModelSpace(gi.CholeskySolver())
+        if where == "filter":
+            problem, options = record.problem, {"solver": wrapped}
+        else:
+            problem = self.problem(record, [wrapped] * 5)
+            options = {}
+        _, reference = batch(record.problem, record.prior, data)
+        inversion, _ = batch(record.problem, record.prior, data)
+        smoothed = KalmanSmoother(
+            problem,
+            record.prior,
+            covariance=DenseCovariance(),
+            evidence=True,
+            **options,
+        )(data)
+        assert np.allclose(
+            component_covariance(smoothed), component_covariance(reference), atol=1e-9
+        )
+        for mine, theirs in zip(smoothed.expectation, reference.expectation):
+            assert np.allclose(mine, theirs, atol=1e-9)
+        assert smoothed.log_evidence.value == pytest.approx(
+            inversion.log_evidence(data).value, abs=1e-9
+        )
+        # It was the state-space operator that was inverted.
+        state = KalmanFilter(
+            problem, record.prior, covariance=DenseCovariance(), **options
+        ).start()
+        state.analyze(data[0])
+        normal = state._cycles[0].update.inversion.normal_operator
+        assert normal.formalism == "model_space"
+        assert normal.domain == record.space
+        # And with a solver that iterates, or the default inside the wrapper.
+        for inner in (gi.CGSolver(rtol=1e-13), None):
+            result = KalmanFilter(
+                record.problem,
+                record.prior,
+                covariance=DenseCovariance(),
+                solver=gi.ModelSpace(inner),
+            )(data)
+            assert np.allclose(
+                component_covariance(result.analyses[-1]),
+                component_covariance(reference.marginal(4)),
+                atol=1e-9 if inner is not None else 1e-6,
+            )
+
+    def test_many_data_solved_on_the_state_space(self, record):
+        """Three hundred readings of three numbers: the equations of the
+        state space are three by three, and assembling them applies the
+        observation a few times, not three hundred."""
+        problem, counted, datum = many_data(
+            record, 300, solver=gi.ModelSpace(gi.CholeskySolver())
+        )
+        result = KalmanFilter(problem, record.prior, covariance=DenseCovariance())(
+            [datum]
+        )
+        assert counted.applications < 30
+        direct, _, _ = many_data(record, 300, solver=gi.CholeskySolver())
+        expected = KalmanFilter(direct, record.prior, covariance=DenseCovariance())(
+            [datum]
+        )
+        assert np.allclose(
+            component_covariance(result.analyses[0]),
+            component_covariance(expected.analyses[0]),
+            atol=1e-10,
+        )
+
+    def test_a_representation_with_no_inverse_refuses_the_state_space(self, record):
+        data = record.truth.data
+        for build in (
+            ExactCovariance(),
+            LowRankCovariance(record.stationary, rank=3, stationary=True),
+        ):
+            kalman = KalmanFilter(
+                record.problem,
+                record.prior,
+                covariance=build,
+                solver=gi.ModelSpace(gi.CholeskySolver()),
+            )
+            with pytest.raises(ValueError, match="DenseCovariance.. holds a matrix"):
+                kalman(data)
+        # Exact data have no equations on the state space, and the
+        # inversion says so.
+        exact = AssimilationProblem(
+            record.system,
+            [(0.9, LinearForwardProblem(record.operators[0]))],
+            process_error=record.process_error,
+            start=record.start,
+        )
+        with pytest.raises(ValueError, match="needs an error measure"):
+            KalmanFilter(
+                exact,
+                record.prior,
+                covariance=DenseCovariance(),
+                solver=gi.ModelSpace(None),
+            )([data[0]])
+
+
+class TestTheEvidenceIsAskedFor:
+    def count_determinants(self, monkeypatch):
+        import pygeoinf.numerics.functional_calculus as calculus
+
+        calls = []
+        original = calculus.log_determinant
+
+        def counted(operator, /, **options):
+            calls.append(options)
+            return original(operator, **options)
+
+        monkeypatch.setattr(calculus, "log_determinant", counted)
+        return calls
+
+    def test_without_it_no_determinant_is_taken(
+        self, record, representation, monkeypatch
+    ):
+        calls = self.count_determinants(monkeypatch)
+        problem, prior, data = record.problem, record.prior, record.truth.data
+        result = KalmanFilter(problem, prior, covariance=representation)(data)
+        assert result.log_evidence is None and result.log_evidence_increments is None
+        KalmanSmoother(problem, prior, covariance=representation)(data)
+        for evidence in (None, False):
+            silent = KalmanFilter(
+                problem, prior, covariance=representation, evidence=evidence
+            )
+            assert silent.evidence is None
+            assert silent(data).log_evidence is None
+        assert calls == []
+        asked = KalmanFilter(problem, prior, covariance=representation, evidence=True)(
+            data
+        )
+        assert len(calls) == len(data)
+        assert len(asked.log_evidence_increments) == len(data)
+
+    def test_it_costs_applications_that_the_analysis_does_not(self, record):
+        """Thirty readings: the determinant of the default evidence is
+        taken from the matrix of the normal operator, one application for
+        each datum, which the analysis without it never makes."""
+        spent = []
+        for evidence in (None, True):
+            problem, counted, datum = many_data(record, 30)
+            KalmanFilter(
+                problem, record.prior, covariance=DenseCovariance(), evidence=evidence
+            )([datum])
+            spent.append(counted.applications)
+        assert spent[1] >= spent[0] + 2 * 30
+
+    def test_the_options_are_those_of_the_inversion_s_evidence(
+        self, record, monkeypatch
+    ):
+        calls = self.count_determinants(monkeypatch)
+        problem, prior, data = record.problem, record.prior, record.truth.data
+        inversion, _ = batch(problem, prior, data)
+        expected = inversion.log_evidence(data).value
+        del calls[:]
+        exact = KalmanFilter(
+            problem, prior, covariance=DenseCovariance(), evidence={"method": "dense"}
+        )(data)
+        assert all(call["method"] == "dense" for call in calls)
+        assert exact.log_evidence.value == pytest.approx(expected, abs=1e-6)
+        assert exact.log_evidence.standard_error == 0.0
+        # A stochastic determinant at every analysis: an estimate with a
+        # standard error, the total's the root of the sum of their squares.
+        options = {
+            "method": "stochastic",
+            "samples": 400,
+            "rng": np.random.default_rng(3),
+        }
+        del calls[:]
+        result = KalmanFilter(
+            problem, prior, covariance=DenseCovariance(), evidence=options
+        )(data)
+        assert len(calls) == len(data)
+        assert all(call["method"] == "stochastic" for call in calls)
+        assert all(call["samples"] == 400 for call in calls)
+        increments = result.log_evidence_increments
+        errors = np.array([increment.standard_error for increment in increments])
+        assert np.all(errors > 0.0)
+        total = result.log_evidence
+        assert isinstance(total, Estimate)
+        assert total.standard_error == pytest.approx(np.sqrt(np.sum(errors**2)))
+        assert total.value == pytest.approx(
+            sum(increment.value for increment in increments)
+        )
+        assert abs(total.value - expected) < 4.0 * total.standard_error
+        assert total.standard_error < 0.2
+        for mine, theirs in zip(increments, exact.log_evidence_increments):
+            assert abs(mine.value - theirs.value) < 4.5 * mine.standard_error
+        # The analyses do not depend on how the evidence was computed.
+        assert np.allclose(
+            component_covariance(result.analyses[-1]),
+            component_covariance(exact.analyses[-1]),
+            atol=1e-12,
+        )
+
+    def test_what_is_not_a_way_to_ask(self, record):
+        for evidence in ("dense", 1, ["method"]):
+            with pytest.raises(TypeError, match="evidence= is None or False"):
+                KalmanFilter(
+                    record.problem,
+                    record.prior,
+                    covariance=DenseCovariance(),
+                    evidence=evidence,
+                )
+
+
+class TestAStochasticEvidenceIsOneAnswer:
+    """An evidence with a log-determinant that is estimated draws from
+    streams fixed when the filter is built: called again, the filter gives
+    the same evidence, and no generator is drawn from."""
+
+    def build(self, record, **options):
+        evidence = {"method": "stochastic", "samples": 30, **options}
+        return KalmanFilter(
+            record.problem,
+            record.prior,
+            covariance=DenseCovariance(),
+            evidence=evidence,
+            **DIRECT,
+        )
+
+    @pytest.mark.parametrize("seeded", [True, False])
+    def test_a_filter_called_three_times_gives_one_evidence(self, record, seeded):
+        options = {"rng": np.random.default_rng(8)} if seeded else {}
+        kalman = self.build(record, **options)
+        results = [kalman(record.truth.data) for _ in range(3)]
+        first = results[0].log_evidence
+        assert first.standard_error > 0.0
+        for result in results[1:]:
+            assert result.log_evidence.value == first.value
+            assert result.log_evidence.standard_error == first.standard_error
+            for mine, theirs in zip(
+                result.log_evidence_increments, results[0].log_evidence_increments
+            ):
+                assert mine.value == theirs.value
+
+    def test_each_observation_has_a_stream_of_its_own(self, record, monkeypatch):
+        """The generator each determinant is estimated with: another for
+        each observation, and the same ones when the filter is called
+        again."""
+        import pygeoinf.numerics.functional_calculus as calculus
+
+        handed = []
+        original = calculus.log_determinant
+
+        def noting(operator, /, **options):
+            handed.append(options["rng"].bit_generator.seed_seq.spawn_key)
+            return original(operator, **options)
+
+        monkeypatch.setattr(calculus, "log_determinant", noting)
+        kalman = self.build(record, rng=np.random.default_rng(8))
+        kalman(record.truth.data)
+        first = list(handed)
+        assert len(first) == len(record.truth.data) == len(set(first))
+        del handed[:]
+        kalman(record.truth.data)
+        assert handed == first
+
+    def test_the_seed_is_the_generator_s_and_another_gives_another(self, record):
+        data = record.truth.data
+        mine = self.build(record, rng=np.random.default_rng(8))(data).log_evidence
+        same = self.build(record, rng=np.random.default_rng(8))(data).log_evidence
+        other = self.build(record, rng=np.random.default_rng(9))(data).log_evidence
+        assert mine.value == same.value and mine.value != other.value
+        # Without a generator the seed is fresh entropy, taken once.
+        fresh = [self.build(record)(data).log_evidence.value for _ in range(2)]
+        assert fresh[0] != fresh[1]
+
+    def test_the_generator_is_read_for_a_seed_and_not_drawn_from(self, record):
+        generator = np.random.default_rng(8)
+        before = generator.bit_generator.state
+        kalman = self.build(record, rng=generator)
+        kalman(record.truth.data)
+        kalman(record.truth.data)
+        assert generator.bit_generator.state == before
+        assert kalman.evidence["rng"] is generator
+        with pytest.raises(TypeError, match="rng of evidence= is a numpy Generator"):
+            self.build(record, rng=3)
+
+    def test_the_smoother_s_evidence_repeats_itself_too(self, record):
+        data = record.truth.data
+        smoother = KalmanSmoother(
+            record.problem,
+            record.prior,
+            covariance=DenseCovariance(),
+            evidence={"method": "stochastic", "samples": 30},
+            **DIRECT,
+        )
+        values = [smoother.log_evidence(data).value for _ in range(3)]
+        assert values[0] == values[1] == values[2]
+        assert smoother(data).log_evidence.value == values[0]
+        # Options given with the call replace the smoother's own, and are
+        # the options used: a generator among them seeds that call.
+        seeded = [
+            smoother.log_evidence(
+                data, method="stochastic", samples=30, rng=np.random.default_rng(seed)
+            ).value
+            for seed in (1, 1, 2)
+        ]
+        assert seeded[0] == seeded[1] and seeded[0] != seeded[2]
+        exact = smoother.log_evidence(data, method="dense")
+        assert exact.standard_error == 0.0
+        more = smoother.log_evidence(data, method="stochastic", samples=400)
+        assert 0.0 < more.standard_error < smoother.log_evidence(data).standard_error
+        # A smoother built with no evidence computes it when it is asked.
+        plain = KalmanSmoother(
+            record.problem, record.prior, covariance=DenseCovariance(), **DIRECT
+        )
+        assert plain.log_evidence(data).value == pytest.approx(exact.value, rel=1e-12)
+        repeated = [
+            plain.log_evidence(data, method="stochastic", samples=30).value
+            for _ in range(2)
+        ]
+        assert repeated[0] == repeated[1]
+
+    def test_its_standard_error_is_the_size_of_its_error(self, record):
+        """Over sixty seeds the error of the estimate, in its own standard
+        errors, has no mean to speak of and a spread near one."""
+        data = record.truth.data[:2]
+        problem = AssimilationProblem(
+            record.system,
+            record.observations[:2],
+            process_error=record.process_error,
+            start=record.start,
+        )
+        exact = KalmanFilter(
+            problem, record.prior, covariance=DenseCovariance(), **EXACT
+        )(data).log_evidence.value
+        scores = []
+        for seed in range(60):
+            estimate = KalmanFilter(
+                problem,
+                record.prior,
+                covariance=DenseCovariance(),
+                evidence={
+                    "method": "stochastic",
+                    "samples": 40,
+                    "rng": np.random.default_rng(seed),
+                },
+                **DIRECT,
+            )(data).log_evidence
+            scores.append((estimate.value - exact) / estimate.standard_error)
+        scores = np.array(scores)
+        assert abs(scores.mean()) < 0.5
+        assert 0.6 < scores.std() < 1.5
+
+
+def spoiling(operator):
+    """The same linear operator, built from functions that overwrite the
+    vector they are given with what cannot be mistaken for it once they
+    have their answer: what an operator that works in place does to its
+    argument."""
+
+    def value(x):
+        image = np.array(operator(x.copy()))
+        x[...] = np.nan
+        return image
+
+    def adjoint(y):
+        image = np.array(operator.adjoint(y.copy()))
+        y[...] = np.nan
+        return image
+
+    return LinearOperator.from_callables(
+        operator.domain, operator.codomain, value, adjoint=adjoint
+    )
+
+
+class TestOperatorsThatWorkInPlace:
+    """A propagator, an input operator and an observation that overwrite
+    their arguments are applied to copies: the run is the one the same
+    operators make without doing so, and the prior is left as it was."""
+
+    def problems(self, record, rng):
+        """The record's problem with inputs that enter through an operator,
+        twice: with plain operators, and with ones that spoil what they are
+        given."""
+        inputs = EuclideanSpace(2)
+        enter = LinearOperator.from_matrix(
+            inputs, record.space, rng.standard_normal((3, 2)), form="components"
+        )
+        noise = gi.GaussianMeasure.from_covariance_matrix(
+            inputs, np.array([[0.3, 0.1], [0.1, 0.2]]), form="galerkin"
+        )
+        built = []
+        for wrap in (lambda operator: operator, spoiling):
+            system = AdditiveDrivenSystem(
+                LinearAutonomousSystem(
+                    record.space,
+                    propagator=lambda duration, wrap=wrap: wrap(
+                        record.propagator(duration)
+                    ),
+                ),
+                input_operator=wrap(enter),
+            )
+            observations = [
+                (
+                    time,
+                    LinearForwardProblem(wrap(forward.forward_operator), error=error),
+                )
+                for (time, forward), error in zip(record.observations, record.errors)
+            ]
+            built.append(
+                AssimilationProblem(
+                    system, observations, process_error=noise, start=record.start
+                )
+            )
+        return built
+
+    @pytest.mark.parametrize("name", list(REPRESENTATIONS))
+    @pytest.mark.parametrize("solver", [None, gi.CholeskySolver()])
+    def test_the_run_and_the_prior_are_untouched(self, record, name, solver, rng):
+        plain, spoiled = self.problems(record, rng)
+        data = plain.simulate(record.prior, rng=np.random.default_rng(6)).data
+        if name == "exact":
+            data = data[:3]
+        prior = gaussian(record.space, record.prior_covariance, record.prior_mean)
+        results = []
+        # One representation for the three runs: a low-rank one draws its
+        # probes from its own seed.
+        representation = REPRESENTATIONS[name](record)
+        for problem in (plain, spoiled, spoiled):
+            smoother = KalmanSmoother(
+                AssimilationProblem(
+                    problem.system,
+                    problem.observations[: len(data)],
+                    process_error=problem.process_error,
+                    start=problem.start,
+                ),
+                prior,
+                covariance=representation,
+                solver=solver,
+                include_start=True,
+            )
+            results.append(smoother(data))
+            assert np.array_equal(prior.expectation, record.prior_mean)
+        # The plain operators are matrices and multiply as matrices, so the
+        # two runs agree to rounding and not bit for bit; the spoiling
+        # operators run twice agree bit for bit.
+        plainly, spoiled, again = results
+        laws = [
+            *zip(spoiled.marginals, plainly.marginals),
+            *zip(spoiled.filter_result.analyses, plainly.filter_result.analyses),
+        ]
+        for mine, theirs in laws:
+            assert relative(mine.expectation, theirs.expectation) < 1e-9
+            assert relative(galerkin(mine), galerkin(theirs)) < 1e-9
+        for mine, theirs in zip(again.marginals, spoiled.marginals):
+            assert np.array_equal(mine.expectation, theirs.expectation)
+            assert np.array_equal(galerkin(mine), galerkin(theirs))
+
+    def test_the_control_spoils_what_it_is_given(self, record):
+        operator = spoiling(record.operators[0])
+        vector = record.prior_mean.copy()
+        operator(vector)
+        assert np.all(np.isnan(vector))
+
+
+class TestTheLowRankAnalysisWhereItTruncates:
+    """Forty data of a state of twenty numbers, held to a rank of two or of
+    six: the probes of an analysis span fewer directions than the reduction
+    has, so the randomized compression drops some of it. What is held is
+    still never below the exact covariance, to the accuracy of the solves,
+    and never above the background."""
+
+    def analysis(self, setting, rank, *, solver, seed=0, prior=None):
+        representation = LowRankCovariance(
+            setting.stationary,
+            rank=rank,
+            stationary=True,
+            rng=np.random.default_rng(seed),
+        )
+        prior = setting.stationary if prior is None else prior
+        result = KalmanFilter(
+            setting.problem(solver=solver), prior, covariance=representation
+        )([setting.datum])
+        return result.analyses[0]
+
+    def gap(self, setting, analysis, prior_covariance):
+        """The smallest eigenvalue of the held covariance less the exact
+        one, and the largest of the held less the background, each over the
+        largest eigenvalue of the exact covariance, in the state's own
+        metric."""
+        _, _, mean, exact = setting.kalman(
+            np.zeros(setting.space.dim), prior_covariance
+        )
+        gram = gram_of(setting.space)
+        held = galerkin(analysis)
+        scale = eigh(gram @ exact @ gram, gram, eigvals_only=True)[-1]
+        below = eigh(held - gram @ exact @ gram, gram, eigvals_only=True)[0]
+        background = gram @ setting.stationary_covariance @ gram
+        above = eigh(held - background, gram, eigvals_only=True)[-1]
+        return below / scale, above / scale, mean
+
+    @pytest.mark.parametrize("rank", [2, 6])
+    @pytest.mark.parametrize("seed", [0, 1, 2])
+    @pytest.mark.parametrize("share", [1.0, 0.5])
+    def test_it_is_conservative_with_a_factorization(self, rank, seed, share):
+        setting = ManyData(40)
+        prior_covariance = share * setting.stationary_covariance
+        prior = gaussian(setting.space, prior_covariance)
+        analysis = self.analysis(
+            setting, rank, solver=gi.CholeskySolver(), seed=seed, prior=prior
+        )
+        assert isinstance(analysis.covariance, BackgroundPlusLowRank)
+        assert analysis.covariance.rank == rank
+        below, above, _ = self.gap(setting, analysis, prior_covariance)
+        assert below > -1e-10 and above < 1e-10
+        # And it has dropped something: the exact covariance is further
+        # below it than rounding.
+        _, _, _, exact = setting.kalman(np.zeros(20), prior_covariance)
+        assert relative(component_covariance(analysis), exact) > 1e-3
+
+    @pytest.mark.parametrize("rtol", [1e-8, 1e-11])
+    def test_with_an_iterative_solver_it_is_conservative_to_its_tolerance(self, rtol):
+        """The compression is of what the solves returned: the held
+        covariance falls below the exact one by no more than the solver's
+        relative tolerance times a modest factor."""
+        setting = ManyData(40)
+        analysis = self.analysis(setting, 4, solver=gi.CGSolver(rtol=rtol))
+        below, above, _ = self.gap(setting, analysis, setting.stationary_covariance)
+        assert below > -1e3 * rtol and above < 1e3 * rtol
+        # The default is conjugate gradients at a tolerance of 1e-8.
+        default = self.analysis(setting, 4, solver=None)
+        below, _, _ = self.gap(setting, default, setting.stationary_covariance)
+        assert below > -1e-5
+
+    def test_a_loose_solve_can_break_it(self):
+        """The control: with solves good to a part in ten the held
+        covariance is below the exact one by far more than rounding."""
+        setting = ManyData(40)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            analysis = self.analysis(setting, 4, solver=gi.CGSolver(rtol=1e-1))
+        below, _, _ = self.gap(setting, analysis, setting.stationary_covariance)
+        assert below < -1e-4
+
+    def test_the_answer_is_its_seed_s(self):
+        """Where the basis does not span the range the analysis depends on
+        the probes: the same seed gives the same law, another gives another,
+        and at a rank that holds everything none of it matters."""
+        setting = ManyData(40)
+        solver = gi.CholeskySolver()
+        first = self.analysis(setting, 4, solver=solver, seed=1)
+        again = self.analysis(setting, 4, solver=solver, seed=1)
+        other = self.analysis(setting, 4, solver=solver, seed=2)
+        assert np.array_equal(galerkin(first), galerkin(again))
+        assert relative(galerkin(first), galerkin(other)) > 1e-6
+        full = [self.analysis(setting, 20, solver=solver, seed=seed) for seed in (1, 2)]
+        assert relative(galerkin(full[0]), galerkin(full[1])) < 1e-10
+        _, _, mean, exact = setting.kalman(np.zeros(20), setting.stationary_covariance)
+        assert relative(component_covariance(full[0]), exact) < 1e-9
+        assert relative(full[0].expectation, mean) < 1e-10
+
+
+class TestTheSmootherWithAnErrorThatIsNotCentered:
+    """One observation through an error with an expectation, after an
+    interval: the smoothed state at the observation is the analysis, and at
+    the start it is the prior moved by the same innovation, in which the
+    error's expectation is subtracted from the data."""
+
+    @pytest.mark.parametrize("name", list(REPRESENTATIONS))
+    def test_the_smoothed_expectations_are_those_by_hand(self, name):
+        setting = ManyData(5)
+        smoothed = KalmanSmoother(
+            setting.problem(),
+            setting.prior,
+            covariance=REPRESENTATIONS[name](setting),
+            include_start=True,
+            **DIRECT,
+        )([setting.datum])
+        forecast_mean, forecast, mean, _ = setting.kalman()
+        read, flow = setting.read, setting.flow
+        spread = read @ forecast @ read.T + setting.error_covariance
+        innovation = setting.datum - read @ forecast_mean - setting.error_mean
+        start = setting.prior_mean + setting.prior_covariance @ flow.T @ read.T @ (
+            np.linalg.solve(spread, innovation)
+        )
+        tolerance = 1e-9 if name.startswith("low rank") else 1e-10
+        assert relative(smoothed.marginal(1).expectation, mean) < tolerance
+        assert relative(smoothed.marginal(0).expectation, start) < tolerance
+        # The control: with the expectation left in the innovation the
+        # start would be moved elsewhere.
+        wrong = setting.prior_mean + setting.prior_covariance @ flow.T @ read.T @ (
+            np.linalg.solve(spread, innovation + setting.error_mean)
+        )
+        assert relative(wrong, start) > 1e-3
 
 
 # --------------------------------------------------------------------------- #
@@ -2083,7 +3278,7 @@ class TestWhatIsRefused:
             start=record.start,
         )
         with pytest.raises(TypeError, match="not all of this problem's are linear"):
-            KalmanFilter(problem, record.prior, covariance=ExactCovariance())
+            KalmanFilter(problem, record.prior, covariance=ExactCovariance(), **EXACT)
 
     def test_a_nonlinear_observation(self, record):
         space = record.space
@@ -2096,7 +3291,7 @@ class TestWhatIsRefused:
             start=record.start,
         )
         with pytest.raises(TypeError, match="linear"):
-            KalmanFilter(problem, record.prior, covariance=ExactCovariance())
+            KalmanFilter(problem, record.prior, covariance=ExactCovariance(), **EXACT)
 
     def test_an_evolution_that_is_linear_only_between_observations(self, record):
         """Linear over the problem's own intervals and not over another:
@@ -2117,7 +3312,7 @@ class TestWhatIsRefused:
             start=record.start,
         )
         state = KalmanFilter(
-            problem, record.prior, covariance=ExactCovariance()
+            problem, record.prior, covariance=ExactCovariance(), **EXACT
         ).start()
         with pytest.raises(TypeError, match="is not linear"):
             state.forecast(0.33)
@@ -2132,7 +3327,7 @@ class TestWhatIsRefused:
             start=record.start,
         )
         with pytest.raises(TypeError, match="process uncertainty") as refusal:
-            KalmanFilter(problem, record.prior, covariance=ExactCovariance())
+            KalmanFilter(problem, record.prior, covariance=ExactCovariance(), **EXACT)
         assert "Ball" in str(refusal.value)
 
         confined = LinearForwardProblem(
@@ -2145,21 +3340,25 @@ class TestWhatIsRefused:
             start=record.start,
         )
         with pytest.raises(TypeError, match="Observation 1") as refusal:
-            KalmanSmoother(problem, record.prior, covariance=DenseCovariance())
+            KalmanSmoother(problem, record.prior, covariance=DenseCovariance(), **EXACT)
         assert "set-valued" in str(refusal.value)
 
     def test_a_prior_that_is_not_a_gaussian_on_the_state_space(self, record):
         mixture = gi.GaussianMixture([record.prior, record.stationary])
         with pytest.raises(TypeError, match="GaussianMeasure"):
-            KalmanFilter(record.problem, mixture, covariance=ExactCovariance())
+            KalmanFilter(record.problem, mixture, covariance=ExactCovariance(), **EXACT)
         elsewhere = gi.GaussianMeasure.from_standard_deviation(EuclideanSpace(3), 1.0)
         with pytest.raises(ValueError, match="state space"):
-            KalmanFilter(record.problem, elsewhere, covariance=ExactCovariance())
+            KalmanFilter(
+                record.problem, elsewhere, covariance=ExactCovariance(), **EXACT
+            )
         only_precision = gi.GaussianMeasure(
             record.space, precision=LinearOperator.identity(record.space)
         )
         with pytest.raises(ValueError, match="no covariance operator"):
-            KalmanFilter(record.problem, only_precision, covariance=ExactCovariance())
+            KalmanFilter(
+                record.problem, only_precision, covariance=ExactCovariance(), **EXACT
+            )
 
     def test_an_uncertainty_given_by_its_precision_alone(self, record):
         def precision_only(space):
@@ -2172,7 +3371,7 @@ class TestWhatIsRefused:
             start=record.start,
         )
         with pytest.raises(ValueError, match="process noise"):
-            KalmanFilter(problem, record.prior, covariance=ExactCovariance())
+            KalmanFilter(problem, record.prior, covariance=ExactCovariance(), **EXACT)
         observation = LinearForwardProblem(
             record.operators[0], error=precision_only(record.data_space)
         )
@@ -2183,7 +3382,7 @@ class TestWhatIsRefused:
             start=record.start,
         )
         with pytest.raises(ValueError, match="error of observation 0"):
-            KalmanFilter(problem, record.prior, covariance=ExactCovariance())
+            KalmanFilter(problem, record.prior, covariance=ExactCovariance(), **EXACT)
 
     def test_inputs_with_no_uncertainty(self, record):
         problem = AssimilationProblem(
@@ -2192,29 +3391,12 @@ class TestWhatIsRefused:
             start=record.start,
         )
         with pytest.raises(ValueError, match="process_error"):
-            KalmanFilter(problem, record.prior, covariance=ExactCovariance())
-
-    def test_data_with_no_coordinates(self, record):
-        data_space = OpaqueSpace(np.array([1.0, 2.0]))
-        observe = LinearOperator.from_callables(
-            record.space,
-            data_space,
-            lambda x: Opaque(x[:2]),
-            adjoint=lambda y: np.array([*(y.data * np.array([1.0, 2.0])), 0.0]),
-        )
-        problem = AssimilationProblem(
-            record.system,
-            [(0.5, LinearForwardProblem(observe))],
-            process_error=record.process_error,
-            start=record.start,
-        )
-        with pytest.raises(TypeError, match="coordinate map"):
-            KalmanFilter(problem, record.prior, covariance=ExactCovariance())
+            KalmanFilter(problem, record.prior, covariance=ExactCovariance(), **EXACT)
 
     def test_a_smoother_with_nothing_to_condition_on(self, record):
         problem = AssimilationProblem(
             record.system, [], process_error=record.process_error
         )
-        KalmanFilter(problem, record.prior, covariance=ExactCovariance())
+        KalmanFilter(problem, record.prior, covariance=ExactCovariance(), **EXACT)
         with pytest.raises(ValueError, match="no observations"):
-            KalmanSmoother(problem, record.prior, covariance=ExactCovariance())
+            KalmanSmoother(problem, record.prior, covariance=ExactCovariance(), **EXACT)

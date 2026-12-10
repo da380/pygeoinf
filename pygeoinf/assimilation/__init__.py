@@ -8,11 +8,15 @@ library. A system says how a state is carried from one time to a later one
 :class:`DrivenSystem` by an evolution that also takes an input, which is how
 whatever is not known about the evolution enters. An
 :class:`AssimilationProblem` (:mod:`.problem`) joins a system to the
-uncertainty of its inputs and to observations of its state, each an ordinary
-forward problem at a time::
+uncertainty of its inputs and to observations of its state, given as a list:
+each a time and an ordinary forward problem, and with them, where one is
+wanted, the solver of that observation's analysis::
 
     system = DampedWave(space, damping=0.3, wave_speed=1.0, mass=1.0, noise=q)
-    problem = system.assimilation_problem([(t, observation) for t in times])
+    problem = system.assimilation_problem(
+        [(0.5, stations), (1.0, stations), (1.5, survey, survey_solver)]
+    )
+    problem = problem.with_observation(2.0, stations)   # a new problem
 
     forecast = problem.forecast(prior, t, 0.0)       # the law of the state at t
     truth = problem.simulate(prior, rng=rng)         # a trajectory and its data
@@ -30,15 +34,68 @@ problem is held to.
 
 For a linear problem with Gaussian measures the sequential answer is exact
 too (:mod:`.kalman`). A :class:`KalmanFilter` gives the law of the state at
-each observation time given the data up to it, and the evidence of the
-record; a :class:`KalmanSmoother` gives the law of the whole trajectory given
-all of the data, which is the batch posterior reached step by step::
+each observation time given the data up to it; a :class:`KalmanSmoother`
+gives the law of the whole trajectory given all of the data, which is the
+batch posterior reached step by step::
 
     kalman = KalmanFilter(problem, prior, covariance=DenseCovariance())
-    result = kalman(truth.data)                  # forecasts, analyses, evidence
+    result = kalman(truth.data)                  # forecasts and analyses
     smoothed = KalmanSmoother(problem, prior, covariance=DenseCovariance())(
         truth.data
     )
+
+**Every analysis is a linear Gaussian inversion.** The forecast is the
+prior, the observation the forward problem, and the analysis the posterior
+of :class:`~pygeoinf.inference.gaussian.LinearGaussianInversion`, matrix-free
+as it is there: the normal operator ``S = H P_f H* + R`` on the data space
+is applied and never assembled, and solved by conjugate gradients unless a
+solver is given. The solver is the observation's own where the problem's
+list gives it one, and otherwise the filter's ``solver=``: a direct solver
+for a few data, a preconditioned one for many, a callable that is handed
+the operator to be solved with and returns either. ``ModelSpace(...)``
+around one solves on the state space instead, for a small state under many
+data, and is taken where the forecast covariance has an inverse to give: by
+the Kalman and extended filters under a :class:`DenseCovariance`, and by the
+particle filter's optimal proposal where its noise and the error carry
+precisions. The extended filter makes its analysis this way with the
+observation linearized, and the particle filter's optimal proposal with the
+noise in place of the forecast. An ensemble filter solves with the same
+``S``, formed from the data its members predict with no adjoint of the
+observation taken, and under a localization its analysis is the inversion
+with the tapered covariance.
+
+**What the default solve gives.** Conjugate gradients stop at a relative
+tolerance on each solve, ``1e-8`` unless the solver given says otherwise,
+and what an analysis then agrees with, the batch posterior for one, it
+agrees with to that tolerance times a factor the conditioning of ``S``
+sets: some hundreds in an ordinary problem. A factorization agrees to
+rounding. Data in units many orders of magnitude apart, or errors that span
+many orders, condition ``S`` badly in the data space's inner product, and
+conjugate gradients then stop at their cap of iterations with a
+``ConvergenceError``: such a problem calls for a preconditioner or a
+factorization.
+
+**A singular ``S`` is not looked for.** Nothing is assembled that would
+show one, and what it does depends on the solver. A factorization raises
+its own error, or returns without one. Conjugate gradients solve a system
+that is consistent, and on one that is not may return a wrong answer or
+fail to converge. The filter cannot tell which has happened. ``S`` is
+singular, or nearly, where exact data repeat one another, where the
+forecast already holds a datum certain, and where an error is many orders
+smaller than the forecast's spread of the data: these are the caller's to
+avoid.
+
+**The evidence is computed when it is asked for.** It needs a
+log-determinant at every analysis, the expensive part where nothing is
+assembled, so a filter computes none unless given ``evidence=``: ``True``,
+or the keyword arguments of the inversion's ``log_evidence``. The result's
+``log_evidence`` is then an :class:`~pygeoinf.numerics.randomized.Estimate`,
+and otherwise None::
+
+    kalman = KalmanFilter(
+        problem, prior, covariance=DenseCovariance(), evidence=True
+    )
+    kalman(truth.data).log_evidence              # an Estimate
 
 How the covariance is held between steps is asked of the caller and has no
 default (:mod:`.covariance`): as the history of the steps that made it
@@ -67,8 +124,8 @@ Its two forms are the stochastic one, with perturbed observations, and the
 square-root one, the ensemble transform; a small ensemble is helped by
 inflation, and by a :class:`Localization`, which tapers the ensemble's
 covariance with a correlation function. The laws it returns are
-:class:`EnsembleMeasure` objects, and the evidence it reports is an estimate
-from the Gaussian approximation of each forecast.
+:class:`EnsembleMeasure` objects, and the evidence it reports, when asked,
+is an estimate from the Gaussian approximation of each forecast.
 
 A :class:`ParticleFilter` (:mod:`.particle`) carries a set of states too,
 and leaves them where the system took them: an analysis gives each a weight,
@@ -81,9 +138,9 @@ modes if it has them::
     analysis = result.analyses[-1]
     analysis.members, analysis.weights, analysis.effective_sample_size
 
-It resamples when the weights have concentrated, and its evidence is an
-estimate, unbiased for the evidence itself unless an analysis is taken
-through a ladder. Its limit is the number
+It resamples when the weights have concentrated, and its evidence, when
+asked for, is an estimate, unbiased for the evidence itself unless an
+analysis is taken through a ladder. Its limit is the number
 of data: the weights of one analysis collapse onto a single state unless the
 number of states grows exponentially with the effective dimension of the
 data, so it is a method for a few data at a time, and the ensemble Kalman
@@ -94,6 +151,26 @@ an analysis through a ladder of powers of the likelihood, with the moves of
 :mod:`pygeoinf.sampling` between its rungs, which is exact for a Gaussian
 forecast and an approximation, in the analysis and in the evidence, for any
 other.
+
+Where the unknowns are bounded and have no probabilities, the answer is a
+set. A :class:`SetMembershipFilter` (:mod:`.set_membership`) takes a linear
+problem whose initial state, inputs and observation errors each lie in a
+ball or an ellipsoid, and gives at each time an ellipsoid that contains the
+state whenever those bounds hold::
+
+    problem = AssimilationProblem(system, observations, process_error=input_ball)
+    membership = SetMembershipFilter(problem, initial_ball, criterion="trace")
+    result = membership(data)                    # its answers are ellipsoids
+    result.analyses[-1].contains(state), result.levels
+
+A forecast is the image of the set under the propagator, and the smallest
+ellipsoid of a family about its sum with the input's; an analysis is the
+smallest ellipsoid of a family about the states of the forecast set that fit
+the data, from :class:`~pygeoinf.geometry.feasible.FeasiblePropertySet`.
+Each is an outer bound, so the sets are conservative, and they are not
+credible sets: there is no evidence, and data that no state within the
+bounds can have produced are refused with an :class:`InconsistentDataError`.
+It holds matrices on the state space, and is for small ones.
 
 An ensemble asks of a system only that, given a state, it give the next
 (:mod:`.kernels`). ``problem.kernel(t, s)`` is that view of any system, a
@@ -138,6 +215,12 @@ from .lorenz import Lorenz96
 from .models import DampedAdvection, DampedDiffusion, DampedWave
 from .particle import ParticleFilter, ParticleFilterResult, TemperedAnalysis
 from .problem import AssimilationProblem, SimulatedTrajectory
+from .set_membership import (
+    InconsistentDataError,
+    SetMembershipFilter,
+    SetMembershipResult,
+    SetMembershipState,
+)
 from .systems import (
     AdditiveDrivenSystem,
     AutonomousSystem,
@@ -167,6 +250,7 @@ __all__ = [
     "Filter",
     "FilterResult",
     "FilterState",
+    "InconsistentDataError",
     "KalmanFilter",
     "KalmanSmoother",
     "LinearAutonomousSystem",
@@ -177,6 +261,9 @@ __all__ = [
     "MarkovKernel",
     "ParticleFilter",
     "ParticleFilterResult",
+    "SetMembershipFilter",
+    "SetMembershipResult",
+    "SetMembershipState",
     "SimulatedTrajectory",
     "SmoothedTrajectory",
     "StochasticSystem",

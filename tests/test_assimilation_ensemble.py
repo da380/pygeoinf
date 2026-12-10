@@ -41,13 +41,15 @@ from pygeoinf.assimilation import (
 )
 from pygeoinf.geometry import Ball
 from pygeoinf.inference import ForwardProblem, LinearForwardProblem
+from pygeoinf.numerics.normal import NormalOperator
+from pygeoinf.numerics.randomized import Estimate
 from pygeoinf.symmetric_space import circle
 from pygeoinf.traits import Traits
 
 from .conftest import make_dense_metric_space, spd_matrix
 from .doubles import Opaque, OpaqueSpace
-from .test_assimilation import component_covariance, gaussian
-from .test_assimilation_kalman import Record, galerkin
+from .test_assimilation import ManyData, component_covariance, gaussian
+from .test_assimilation_kalman import EXACT, Record, galerkin
 
 #: Agreement to rounding, relative to the size of what is compared.
 ROUNDING = 1e-10
@@ -158,9 +160,17 @@ def record():
 
 
 def ensemble_filter(setting, form, **options):
+    """A filter of twelve members from one seed, each analysis solved by a
+    factorization unless the test gives a solver, so that what is compared
+    with matrices agrees to rounding; and with the evidence, where every
+    observation has an error."""
     options.setdefault("size", 12)
     options.setdefault("rng", np.random.default_rng(3))
+    options.setdefault("solver", gi.CholeskySolver())
     problem = options.pop("problem", setting.problem)
+    options.setdefault(
+        "evidence", all(forward.has_error for forward in problem.forward_problems)
+    )
     return EnsembleKalmanFilter(problem, setting.prior, form=form, **options)
 
 
@@ -446,9 +456,9 @@ class TestAStochasticSystem:
                 if exact:
                     assert same_members(own, other)
                 assert difference(stacked(own), stacked(other)) < ROUNDING
-            assert abs(mine.log_evidence - theirs.log_evidence) < ROUNDING * abs(
-                mine.log_evidence
-            )
+            assert abs(
+                mine.log_evidence.value - theirs.log_evidence.value
+            ) < ROUNDING * abs(mine.log_evidence.value)
 
     def test_a_simulator_that_works_in_place_is_the_pure_one(self, dense):
         """Draws, a simulated trajectory and a filtered record: each is what
@@ -479,6 +489,7 @@ class TestAStochasticSystem:
                     problem,
                     EnsembleMeasure(dense.space, members),
                     form=form,
+                    evidence=True,
                     rng=np.random.default_rng(3),
                 )(dense.data)
                 for problem in (in_place, pure)
@@ -488,7 +499,7 @@ class TestAStochasticSystem:
                 results[1].forecasts + results[1].analyses,
             ):
                 assert same_members(own, other)
-            assert results[0].log_evidence == results[1].log_evidence
+            assert results[0].log_evidence.value == results[1].log_evidence.value
             # An analysis is not the forecast made from it.
             assert (
                 difference(
@@ -515,7 +526,7 @@ class TestAStochasticSystem:
             with pytest.raises(TypeError, match="only draws"):
                 call()
         with pytest.raises(TypeError, match="linear"):
-            KalmanFilter(problem, dense.prior, covariance=DenseCovariance())
+            KalmanFilter(problem, dense.prior, covariance=DenseCovariance(), **EXACT)
         with pytest.raises(ValueError, match="draws its own noise"):
             AssimilationProblem(simulator(dense), [], process_error=dense.noise)
         with pytest.raises(NotImplementedError, match="no sample function"):
@@ -571,10 +582,12 @@ class TestTheSquareRootAnalysis:
         result = ensemble_filter(dense, "square_root")(dense.data)
         problem = dense.problem_with(dense.operator, times=(0.0,))
         kalman = KalmanFilter(
-            problem, result.forecasts[0].gaussian, covariance=DenseCovariance()
+            problem, result.forecasts[0].gaussian, covariance=DenseCovariance(), **EXACT
         )([dense.data[0]])
-        estimate = result.log_evidence_increments[0]
-        assert abs(estimate - kalman.log_evidence) < 1e-9 * abs(kalman.log_evidence)
+        estimate = result.log_evidence_increments[0].value
+        assert abs(estimate - kalman.log_evidence.value) < 1e-9 * abs(
+            kalman.log_evidence.value
+        )
         assert (
             difference(result.analyses[0].expectation, kalman.analyses[0].expectation)
             < ROUNDING
@@ -583,8 +596,9 @@ class TestTheSquareRootAnalysis:
             difference(galerkin(result.analyses[0]), galerkin(kalman.analyses[0]))
             < 1e-8
         )
-        assert result.log_evidence == pytest.approx(
-            sum(result.log_evidence_increments), rel=1e-13
+        assert result.log_evidence.value == pytest.approx(
+            sum(increment.value for increment in result.log_evidence_increments),
+            rel=1e-13,
         )
 
     def test_the_anomalies_stay_centered_and_in_the_span_of_the_forecast_s(self, dense):
@@ -598,17 +612,23 @@ class TestTheSquareRootAnalysis:
 
     def test_data_with_no_error_are_matched_exactly(self, dense):
         """No more data than members less one: every member then predicts
-        the data, in both forms. Four members and three data is the limit."""
+        the data, in both forms. Four members and three data is the limit.
+        To rounding with a factorization, and to the solver's tolerance with
+        the default, which assembles nothing."""
         problem = dense.problem_with(dense.operator, error=None, times=(0.4,))
         data = dense.data[1]
         for form in FORMS:
             for size in (8, 4):
-                result = ensemble_filter(dense, form, problem=problem, size=size)(
-                    [data]
-                )
-                predicted = stacked(result.analyses[0]) @ dense.observe.T
-                assert difference(predicted, np.tile(data, (size, 1))) < 1e-9
-                assert np.isfinite(result.log_evidence)
+                for solver, tolerance in ((gi.CholeskySolver(), 1e-9), (None, 1e-6)):
+                    result = ensemble_filter(
+                        dense, form, problem=problem, size=size, solver=solver
+                    )([data])
+                    predicted = stacked(result.analyses[0]) @ dense.observe.T
+                    assert difference(predicted, np.tile(data, (size, 1))) < tolerance
+                    assert result.log_evidence is None
+            # Exact data have no density under the forecast of them.
+            with pytest.raises(ValueError, match="observations .0. have no error"):
+                ensemble_filter(dense, form, problem=problem, evidence=True)
 
     def test_an_observation_is_used_through_its_values_alone(self, dense):
         """The same observation given as an operator with no adjoint and no
@@ -729,9 +749,9 @@ class TestConvergenceToTheKalmanFilter:
 
     @pytest.fixture(scope="class")
     def kalman(self, record):
-        return KalmanFilter(record.problem, record.prior, covariance=DenseCovariance())(
-            record.truth.data
-        )
+        return KalmanFilter(
+            record.problem, record.prior, covariance=DenseCovariance(), **EXACT
+        )(record.truth.data)
 
     @staticmethod
     def errors(record, result, kalman):
@@ -813,14 +833,14 @@ class TestConvergenceToTheKalmanFilter:
         assert isinstance(result, EnsembleFilterResult)
         assert isinstance(result, FilterResult)
         assert "estimate" in repr(result)
-        assert abs(result.log_evidence - kalman.log_evidence) < 0.02 * abs(
-            kalman.log_evidence
+        assert abs(result.log_evidence.value - kalman.log_evidence.value) < 0.02 * abs(
+            kalman.log_evidence.value
         )
         small = ensemble_filter(record, form, size=5, rng=np.random.default_rng(0))(
             record.truth.data
         )
-        assert abs(small.log_evidence - kalman.log_evidence) > 0.02 * abs(
-            kalman.log_evidence
+        assert abs(small.log_evidence.value - kalman.log_evidence.value) > 0.02 * abs(
+            kalman.log_evidence.value
         )
 
 
@@ -882,10 +902,12 @@ class TestInflation:
 # --------------------------------------------------------------------------- #
 
 
-def exact_analysis(spaces, rows, observe, data, form, *, error=None, solver=None):
+def exact_analysis(
+    spaces, rows, observe, data, form, *, error=None, solver="direct", evidence=None
+):
     """One analysis of the ensemble whose members are the rows given, with
-    an observation at the start time: of components, and with no error
-    unless one is given."""
+    an observation at the start time: of components, with no error unless
+    one is given, and solved by a factorization unless a solver is."""
     space, data_space = spaces
     operator = LinearOperator.from_matrix(space, data_space, observe, form="components")
     system = LinearAutonomousSystem(
@@ -896,7 +918,12 @@ def exact_analysis(spaces, rows, observe, data, form, *, error=None, solver=None
     )
     prior = EnsembleMeasure(space, [row.copy() for row in rows])
     return EnsembleKalmanFilter(
-        problem, prior, form=form, solver=solver, rng=np.random.default_rng(5)
+        problem,
+        prior,
+        form=form,
+        solver=gi.CholeskySolver() if solver == "direct" else solver,
+        evidence=evidence,
+        rng=np.random.default_rng(5),
     )([data])
 
 
@@ -926,65 +953,125 @@ def data_not_told_apart(rng):
 SINGULAR = {"too many data": too_many_data, "data not told apart": data_not_told_apart}
 
 
-class TestASingularInnovationCovariance:
-    """Exact data that the ensemble cannot take: ``S`` is singular, rounding
-    leaves its zero eigenvalues a little to either side of zero, and
-    whatever the sign the analysis is refused."""
+class TestDataWithNoError:
+    """Exact data are taken where the solver can invert ``S``. Where the
+    ensemble cannot take them ``S`` is singular, which nothing assembled
+    would show and nothing looks for: it is the solver's to deal with."""
 
     @pytest.mark.parametrize("form", FORMS)
     @pytest.mark.parametrize("metric", ["euclidean", "dense"])
     @pytest.mark.parametrize("kind", list(SINGULAR))
-    def test_it_is_refused_on_every_draw(self, kind, metric, form):
-        for seed in range(200):
+    def test_a_pseudo_inverse_conditions_on_what_the_members_tell_apart(
+        self, kind, metric, form
+    ):
+        """With a solver that drops the directions ``S`` has nothing in,
+        every member of the analysis predicts the same data: the data
+        themselves in the directions the members told apart, and what they
+        all predicted before in the others."""
+        for seed in range(20):
             rng = np.random.default_rng(seed)
             rows, observe = SINGULAR[kind](rng)
             spaces = spaces_of(metric, rows.shape[1], observe.shape[0])
             data = rng.standard_normal(observe.shape[0])
-            with pytest.raises(ValueError, match="S is singular"):
-                exact_analysis(spaces, rows, observe, data, form)
+            with np.errstate(divide="ignore"):
+                result = exact_analysis(
+                    spaces, rows, observe, data, form, solver=gi.EigenSolver(rtol=1e-9)
+                )
+            before = rows @ observe.T
+            after = stacked(result.analyses[0]) @ observe.T
+            scale = np.abs(before - before.mean(axis=0)).max()
+            assert np.abs(after - after.mean(axis=0)).max() < 1e-7 * scale
+            # Along the spread of the predictions the data are matched:
+            # read on an orthonormal basis, where the pseudo-inverse of the
+            # matrix is that of the operator.
+            if metric == "euclidean":
+                anomalies = before - before.mean(axis=0)
+                residual = anomalies @ (data - after.mean(axis=0))
+                assert np.abs(residual).max() < 1e-6 * scale * np.abs(data).max()
 
-    def test_the_refusal_names_the_remedies(self):
+    def test_an_error_of_full_rank_makes_any_ensemble_take_the_data(self):
         rows, observe = too_many_data(np.random.default_rng(0))
         spaces = spaces_of("dense", 6, 5)
-        with pytest.raises(ValueError, match="S is singular") as refusal:
-            exact_analysis(spaces, rows, observe, np.zeros(5), "square_root")
-        message = str(refusal.value)
-        assert "5 data and no error" in message and "rank of at most 3" in message
-        for remedy in ("an error", "no more than 3 data", "larger ensemble"):
-            assert remedy in message
-        # No solver makes an inverse of it: a pseudo-inverse is refused too.
-        with pytest.raises(ValueError, match="S is singular"):
-            exact_analysis(
-                spaces,
-                rows,
-                observe,
-                np.zeros(5),
-                "stochastic",
-                solver=gi.EigenSolver(),
-            )
-        # With an error of full rank the same ensemble takes the same data.
         error = gaussian(spaces[1], 0.1 * np.identity(5))
         for form in FORMS:
-            result = exact_analysis(
-                spaces, rows, observe, np.zeros(5), form, error=error
-            )
-            assert np.isfinite(result.log_evidence)
-        # An error on one datum alone leaves the other four as they were.
-        plain = spaces_of("euclidean", 6, 5)
-        thin = gaussian(plain[1], np.diag([1.0, 0.0, 0.0, 0.0, 0.0]))
-        with pytest.raises(ValueError, match="does not make up the rest"):
-            exact_analysis(plain, rows, observe, np.zeros(5), "square_root", error=thin)
+            for solver in ("direct", None):
+                result = exact_analysis(
+                    spaces,
+                    rows,
+                    observe,
+                    np.zeros(5),
+                    form,
+                    error=error,
+                    solver=solver,
+                    evidence=True,
+                )
+                assert np.isfinite(result.log_evidence.value)
+                assert np.all(np.isfinite(stacked(result.analyses[0])))
 
     @pytest.mark.parametrize("form", FORMS)
-    def test_an_observation_that_senses_nothing_is_refused(self, form):
+    @pytest.mark.parametrize("metric", ["euclidean", "dense"])
+    def test_exact_data_that_repeat_one_another_and_agree_are_taken(self, metric, form):
+        """Three exact data, the third the sum of the first two in every
+        state, and data that agree with that: ``S`` is singular, of rank
+        two, and the system each solve makes is consistent, since every
+        vector solved for lies in the span of the members' predictions.
+        With the default solver the analysis is the one a pseudo-inverse of
+        ``S`` gives, and every member of it predicts the data."""
+        for seed in range(10):
+            rng = np.random.default_rng(seed)
+            rows = rng.standard_normal((8, 5)) + 1.0
+            observe = rng.standard_normal((3, 5))
+            observe[2] = observe[0] + observe[1]
+            spaces = spaces_of(metric, 5, 3)
+            data = rng.standard_normal(3)
+            data[2] = data[0] + data[1]
+            result = exact_analysis(spaces, rows, observe, data, form, solver=None)
+            after = stacked(result.analyses[0])
+            covariance = sample_covariance(rows)
+            spread = observe @ covariance @ observe.T
+            assert np.linalg.matrix_rank(spread, tol=1e-9 * np.trace(spread)) == 2
+            gain = covariance @ observe.T @ np.linalg.pinv(spread, rcond=1e-10)
+            expected = rows.mean(axis=0) + gain @ (data - observe @ rows.mean(axis=0))
+            assert difference(after.mean(axis=0), expected) < 1e-6
+            left = covariance - gain @ observe @ covariance
+            assert np.linalg.norm(left) > 0.1 * np.linalg.norm(covariance)
+            assert difference(sample_covariance(after), left) < 1e-6
+            assert difference(after @ observe.T, np.tile(data, (8, 1))) < 1e-6
+
+    def test_data_that_are_nearly_exact_leave_the_variance_their_error_has(self, dense):
+        """Three data of four state variables with an error a millionth of
+        a millionth of the forecast's spread of them, through the
+        square-root form: what is left of the variance along the data is
+        the error's, to a relative accuracy that one less a number near
+        one does not have."""
+        tiny = 1e-12 * dense.error_covariance
+        error = gaussian(dense.data_space, tiny)
+        problem = dense.problem_with(dense.operator, error=error, times=(0.0,))
+        result = ensemble_filter(dense, "square_root", problem=problem, evidence=None)(
+            [dense.data[0]]
+        )
+        observe = dense.observe
+        # The covariance of what the members predict, formed from the
+        # predictions: projected from the covariance of the states it would
+        # be a difference of numbers a million million times its size.
+        seen = sample_covariance(stacked(result.forecasts[0]) @ observe.T)
+        left = sample_covariance(stacked(result.analyses[0]) @ observe.T)
+        # H (I - K H) P H^T = R - R S^-1 R, with nothing cancelling.
+        expected = tiny - tiny @ np.linalg.solve(seen + tiny, tiny)
+        assert difference(left, expected) < 1e-6
+        assert np.linalg.norm(left) < 1e-10 * np.linalg.norm(seen)
+
+    @pytest.mark.parametrize("form", FORMS)
+    def test_a_factorization_of_a_zero_pivot_raises_what_it_raises(self, form):
+        """An observation one of whose readings senses nothing, and no
+        error: the matrix a factorization assembles has a zero row."""
         rng = np.random.default_rng(1)
         rows = rng.standard_normal((8, 5)) + 1.0
         observe = rng.standard_normal((3, 5))
         observe[1] = 0.0
         spaces = spaces_of("euclidean", 5, 3)
-        with pytest.raises(ValueError, match="no variance") as refusal:
+        with pytest.raises(np.linalg.LinAlgError):
             exact_analysis(spaces, rows, observe, np.zeros(3), form)
-        assert "[1]" in str(refusal.value)
 
     @pytest.mark.parametrize("form", FORMS)
     def test_a_forecast_that_is_not_finite_is_refused(self, form):
@@ -992,37 +1079,23 @@ class TestASingularInnovationCovariance:
         rows[0, 0] = np.inf
         spaces = spaces_of("euclidean", 5, 3)
         with np.errstate(invalid="ignore"):
-            with pytest.raises(ValueError, match="not finite"):
+            with pytest.raises(ValueError, match="1 of 8 members are not finite"):
                 exact_analysis(spaces, rows, observe, np.zeros(3), form)
 
     @pytest.mark.parametrize("form", FORMS)
-    @pytest.mark.parametrize("kind", list(SINGULAR))
-    def test_it_is_refused_in_any_units(self, kind, form):
-        """Each datum in units of its own, twenty orders of magnitude apart
-        across the data: the test is made on the correlations of the data,
-        which no change of units moves."""
-        rng = np.random.default_rng(3)
-        rows, observe = SINGULAR[kind](rng)
-        count = observe.shape[0]
-        units = 10.0 ** np.linspace(-10.0, 10.0, count)
-        spaces = spaces_of("euclidean", rows.shape[1], count)
-        data = rng.standard_normal(count)
-        for scale in (units, 1e-9 * np.ones(count), 1e12 * np.ones(count)):
-            with pytest.raises(ValueError, match="S is singular"):
-                exact_analysis(
-                    spaces, rows, scale[:, None] * observe, scale * data, form
-                )
-        # The data space's own metric, in a unit a million times larger.
-        dense = spaces_of("dense", rows.shape[1], count)
-        with pytest.raises(ValueError, match="S is singular"):
-            exact_analysis(dense, rows, 1e6 * observe, 1e6 * data, form)
+    def test_data_that_are_not_finite_are_refused(self, form):
+        rng = np.random.default_rng(2)
+        rows, observe = rng.standard_normal((8, 5)), rng.standard_normal((3, 5))
+        spaces = spaces_of("euclidean", 5, 3)
+        for bad in (np.nan, np.inf):
+            with pytest.raises(ValueError, match="data of the observation are not"):
+                exact_analysis(spaces, rows, observe, np.array([0.0, bad, 1.0]), form)
 
     @pytest.mark.parametrize("form", FORMS)
     def test_exact_data_in_other_units_are_the_same_analysis(self, form):
         """Three data that eight members tell apart, each in a unit of its
-        own: nothing is refused for the range of their variances, the
-        members are the same members, and the evidence moves by the change
-        of units alone."""
+        own, sixteen orders of magnitude apart: with a factorization the
+        members are the same members, and each predicts the data."""
         rng = np.random.default_rng(4)
         rows, observe = rng.standard_normal((8, 5)) + 1.0, rng.standard_normal((3, 5))
         data = rng.standard_normal(3)
@@ -1035,12 +1108,453 @@ class TestASingularInnovationCovariance:
         assert (
             difference(stacked(scaled.analyses[0]), stacked(plain.analyses[0])) < 1e-9
         )
-        shift = np.log(units).sum()
-        assert abs(scaled.log_evidence + shift - plain.log_evidence) < 1e-9 * max(
-            1.0, abs(plain.log_evidence)
-        )
         predicted = stacked(plain.analyses[0]) @ observe.T
         assert difference(predicted, np.tile(data, (8, 1))) < 1e-9
+
+    @pytest.mark.parametrize("form", FORMS)
+    def test_data_with_an_error_in_other_units_move_the_evidence_by_the_units(
+        self, form
+    ):
+        rng = np.random.default_rng(4)
+        rows, observe = rng.standard_normal((8, 5)) + 1.0, rng.standard_normal((3, 5))
+        data = rng.standard_normal(3)
+        units = np.array([1e-8, 1.0, 1e8])
+        spaces = spaces_of("euclidean", 5, 3)
+        covariance = 0.1 * spd_matrix(rng, 3, shift=1.0)
+        results = []
+        for scale in (np.ones(3), units):
+            # A square-root analysis draws nothing; a stochastic one draws
+            # its perturbations in the units of the data.
+            error = gaussian(spaces[1], np.outer(scale, scale) * covariance)
+            results.append(
+                exact_analysis(
+                    spaces,
+                    rows,
+                    scale[:, None] * observe,
+                    scale * data,
+                    form,
+                    error=error,
+                    evidence=True,
+                )
+            )
+        plain, scaled = results
+        if form == "square_root":
+            assert (
+                difference(stacked(scaled.analyses[0]), stacked(plain.analyses[0]))
+                < 1e-9
+            )
+        shift = np.log(units).sum()
+        assert abs(
+            scaled.log_evidence.value + shift - plain.log_evidence.value
+        ) < 1e-9 * max(1.0, abs(plain.log_evidence.value))
+
+
+# --------------------------------------------------------------------------- #
+#          The analysis as an inversion: nothing assembled, any solver        #
+# --------------------------------------------------------------------------- #
+
+
+class Recording(gi.CGSolver):
+    """Conjugate gradients that note every operator they are asked to
+    invert."""
+
+    def __init__(self, name, log):
+        super().__init__(rtol=1e-13)
+        self.name, self.log = name, log
+
+    def _invert(self, operator):
+        self.log.append((self.name, operator))
+        return super()._invert(operator)
+
+
+def counting(operator):
+    """A linear operator that counts its applications and its adjoint's,
+    and the count."""
+    tally = [0]
+
+    def value(x):
+        tally[0] += 1
+        return operator(x)
+
+    def adjoint(y):
+        tally[0] += 1
+        return operator.adjoint(y)
+
+    return (
+        LinearOperator.from_callables(
+            operator.domain, operator.codomain, value, adjoint=adjoint
+        ),
+        tally,
+    )
+
+
+def cubed(dense):
+    """``y = W x^3``, an observation with no derivative and no adjoint."""
+    return Operator.from_callables(
+        dense.space, dense.data_space, lambda x: dense.observe @ x**3
+    )
+
+
+class TestTheAnalysisIsMatrixFree:
+    @pytest.mark.parametrize("form", FORMS)
+    def test_the_default_gives_the_kalman_moments_to_its_tolerance(self, dense, form):
+        """On dense Gram matrices in the state and the data, with no solver
+        given and nothing assembled: the analyses are those a factorization
+        gives, to the solver's tolerance, and so is the evidence."""
+        mine = ensemble_filter(dense, form, solver=None)(dense.data)
+        theirs = ensemble_filter(dense, form)(dense.data)
+        for own, other in zip(mine.analyses, theirs.analyses):
+            assert difference(stacked(own), stacked(other)) < 1e-6
+        assert abs(mine.log_evidence.value - theirs.log_evidence.value) < 1e-6 * abs(
+            theirs.log_evidence.value
+        )
+        if form == "square_root":
+            for forecast, analysis, data in zip(
+                mine.forecasts, mine.analyses, dense.data
+            ):
+                _, expectation, covariance, _ = dense.kalman(stacked(forecast), data)
+                assert difference(analysis.expectation, expectation) < 1e-6
+                assert (
+                    difference(sample_covariance(stacked(analysis)), covariance) < 1e-6
+                )
+
+    @pytest.mark.parametrize("form", FORMS)
+    @pytest.mark.parametrize("solver", [None, gi.CholeskySolver()])
+    def test_an_observation_is_applied_once_to_each_member(self, form, solver):
+        """Eight members, and thirty data or three hundred of a state of
+        twenty numbers, on dense metrics and through an error that is not
+        diagonal: a linear observation is applied to each member and to
+        nothing else, and its adjoint not at all, whatever the solver and
+        whatever the number of data."""
+        for count in (30, 300):
+            setting = ManyData(count)
+            operator, tally = setting.counted()
+            problem = AssimilationProblem(
+                setting.system,
+                [(0.0, ForwardProblem(operator, error=setting.error))],
+                process_error=setting.noise,
+            )
+            state = EnsembleKalmanFilter(
+                problem,
+                setting.prior,
+                form=form,
+                size=8,
+                solver=solver,
+                rng=np.random.default_rng(3),
+            ).start()
+            tally["value"] = tally["adjoint"] = 0
+            state.analyze(setting.datum)
+            assert tally == {"value": 8, "adjoint": 0}
+
+    @pytest.mark.parametrize("form", FORMS)
+    def test_a_linear_observation_needs_no_adjoint(self, dense, form):
+        """An observation given as a linear operator with no adjoint at
+        all: the run is the one the same operator makes with its adjoint,
+        bit for bit, since neither applies one."""
+
+        def refuse(y):
+            raise AssertionError("The adjoint of the observation was applied.")
+
+        bare = LinearOperator.from_callables(
+            dense.space, dense.data_space, lambda x: dense.observe @ x
+        )
+        guarded = LinearOperator.from_callables(
+            dense.space, dense.data_space, lambda x: dense.observe @ x, adjoint=refuse
+        )
+        for solver in (None, gi.CholeskySolver()):
+            reference = ensemble_filter(dense, form, solver=solver)(dense.data)
+            for operator in (bare, guarded):
+                result = ensemble_filter(
+                    dense, form, problem=dense.problem_with(operator), solver=solver
+                )(dense.data)
+                for mine, theirs in zip(result.analyses, reference.analyses):
+                    assert same_members(mine, theirs)
+                assert result.log_evidence.value == reference.log_evidence.value
+
+    @pytest.mark.parametrize("form", FORMS)
+    @pytest.mark.parametrize("rtol", [1e-6, 1e-10])
+    def test_the_analysis_is_held_to_the_tolerance_its_solver_is_given(
+        self, dense, form, rtol
+    ):
+        """Conjugate gradients at a stated tolerance, against the run a
+        factorization makes: the members agree to that tolerance times a
+        factor of some hundreds, which the conditioning of ``S`` sets."""
+        mine = ensemble_filter(dense, form, solver=gi.CGSolver(rtol=rtol))(dense.data)
+        theirs = ensemble_filter(dense, form)(dense.data)
+        for own, other in zip(mine.analyses, theirs.analyses):
+            assert difference(stacked(own), stacked(other)) < 1e3 * rtol
+        assert abs(mine.log_evidence.value - theirs.log_evidence.value) < (
+            1e3 * rtol * abs(theirs.log_evidence.value)
+        )
+
+    @pytest.mark.parametrize("form", FORMS)
+    def test_an_observation_that_is_not_linear_is_evaluated_once_a_member(
+        self, dense, form
+    ):
+        """Whatever the solver, and whatever the number of data: the
+        operator it inverts is built from the members' predictions."""
+        evaluations = [0]
+
+        def observe(x):
+            evaluations[0] += 1
+            return dense.observe @ x**3
+
+        operator = Operator.from_callables(dense.space, dense.data_space, observe)
+        problem = dense.problem_with(operator, times=(0.0,))
+        for solver in (None, gi.CholeskySolver()):
+            state = ensemble_filter(
+                dense, form, problem=problem, size=9, solver=solver
+            ).start()
+            evaluations[0] = 0
+            state.analyze(dense.data[0])
+            assert evaluations[0] == 9
+
+    def test_a_tapered_analysis_does_not_cost_the_number_of_data(self, dense):
+        spent = {}
+        taper = componentwise(dense.space, taper_matrix(4, 1.2))
+        for count in (30, 300):
+            rng = np.random.default_rng(count)
+            data_space = EuclideanSpace(count)
+            operator, tally = counting(
+                LinearOperator.from_matrix(
+                    dense.space,
+                    data_space,
+                    rng.standard_normal((count, 4)) / np.sqrt(count),
+                    form="components",
+                )
+            )
+            error = gi.GaussianMeasure.from_standard_deviation(data_space, 0.3)
+            problem = dense.problem_with(operator, error=error, times=(0.0,))
+            datum = problem.simulate(dense.prior, rng=rng).data[0]
+            tally[0] = 0
+            state = ensemble_filter(
+                dense,
+                "stochastic",
+                problem=problem,
+                size=8,
+                solver=None,
+                evidence=None,
+                localization=taper,
+            ).start()
+            state.analyze(datum)
+            spent[count] = tally[0]
+        assert spent[300] <= 1.2 * spent[30]
+        assert spent[300] < 300
+
+    @pytest.mark.parametrize("form", FORMS)
+    def test_each_observation_s_solver_solves_its_analysis(self, dense, form):
+        """The observation's own, the filter's for one that has none, and
+        what a factory makes of the operator it is handed: the covariance
+        of the data the members predict plus the error's, for an
+        observation that is linear as for one that is not."""
+        log, made = [], []
+
+        def factory(operator):
+            made.append(operator)
+            return Recording("made", log)
+
+        linear = ForwardProblem(dense.operator, error=dense.error)
+        curved = ForwardProblem(cubed(dense), error=dense.error)
+        problem = AssimilationProblem(
+            dense.system,
+            [
+                (0.0, linear, Recording("own", log)),
+                (0.4, linear),
+                (0.9, linear, factory),
+                (1.3, curved, factory),
+                (1.7, curved),
+            ],
+            process_error=dense.noise,
+            start=dense.start,
+        )
+        data = problem.simulate(dense.prior, rng=np.random.default_rng(2)).data
+        fallback = Recording("fallback", log)
+        state = ensemble_filter(dense, form, problem=problem, solver=fallback).start()
+        for datum in data:
+            state.analyze(datum)
+        assert [name for name, _ in log] == ["own", "fallback", "made", "made"] + [
+            "fallback"
+        ]
+        assert not any(isinstance(operator, NormalOperator) for _, operator in log)
+        assert made[0] is log[2][1] and made[1] is log[3][1]
+        # The operator of either observation: the sample covariance of
+        # what the members predict, plus the error's.
+        gram = dense.data_space.gram_matrix()
+        for operator, cycle, power in ((made[0], 2, 1), (made[1], 3, 3)):
+            rows = stacked(state._cycles[cycle].forecast)
+            spread = (
+                sample_covariance(rows**power @ dense.observe.T)
+                + dense.error_covariance
+            )
+            held = np.linalg.solve(gram, operator.matrix(form="galerkin"))
+            assert difference(held @ np.linalg.inv(gram), spread) < 1e-10
+        # And the run is the one a factorization makes.
+        direct = ensemble_filter(dense, form, problem=problem)(data)
+        for own, other in zip(state.result().analyses, direct.analyses):
+            assert difference(stacked(own), stacked(other)) < 1e-8
+
+
+class TestTheEvidenceIsAskedFor:
+    def count_determinants(self, monkeypatch):
+        import pygeoinf.numerics.functional_calculus as calculus
+
+        calls = []
+        original = calculus.log_determinant
+
+        def counted(operator, /, **options):
+            calls.append(options)
+            return original(operator, **options)
+
+        monkeypatch.setattr(calculus, "log_determinant", counted)
+        return calls
+
+    @pytest.mark.parametrize("form", FORMS)
+    @pytest.mark.parametrize("kind", ["linear", "not linear"])
+    def test_without_it_no_determinant_is_taken(self, dense, form, kind, monkeypatch):
+        calls = self.count_determinants(monkeypatch)
+        operator = dense.operator if kind == "linear" else cubed(dense)
+        problem = dense.problem_with(operator)
+        for evidence in (None, False):
+            ensemble = ensemble_filter(dense, form, problem=problem, evidence=evidence)
+            assert ensemble.evidence is None
+            result = ensemble(dense.data)
+            assert result.log_evidence is None
+            assert result.log_evidence_increments is None
+            assert ensemble.start().log_evidence is None
+            assert "no log evidence estimate" in repr(result)
+        assert calls == []
+        asked = ensemble_filter(dense, form, problem=problem, evidence=True)(dense.data)
+        assert len(calls) == 3
+        assert all(isinstance(i, Estimate) for i in asked.log_evidence_increments)
+        assert asked.log_evidence.standard_error == 0.0
+        assert "log evidence estimate -" in repr(asked)
+        # The members do not depend on whether it was asked for.
+        silent = ensemble_filter(dense, form, problem=problem, evidence=None)(
+            dense.data
+        )
+        assert same_members(silent.analyses[-1], asked.analyses[-1])
+
+    @pytest.mark.parametrize("form", FORMS)
+    @pytest.mark.parametrize("kind", ["linear", "not linear"])
+    def test_a_stochastic_determinant_gives_an_estimate_with_its_error(
+        self, dense, form, kind, monkeypatch
+    ):
+        calls = self.count_determinants(monkeypatch)
+        operator = dense.operator if kind == "linear" else cubed(dense)
+        problem = dense.problem_with(operator)
+        exact = ensemble_filter(dense, form, problem=problem)(dense.data)
+        del calls[:]
+        options = {
+            "method": "stochastic",
+            "samples": 400,
+            "rng": np.random.default_rng(4),
+        }
+        result = ensemble_filter(dense, form, problem=problem, evidence=options)(
+            dense.data
+        )
+        assert len(calls) == 3 and all(c["method"] == "stochastic" for c in calls)
+        errors = np.array([i.standard_error for i in result.log_evidence_increments])
+        assert np.all(errors > 0.0)
+        total = result.log_evidence
+        assert total.standard_error == pytest.approx(np.sqrt(np.sum(errors**2)))
+        assert abs(total.value - exact.log_evidence.value) < 4.0 * total.standard_error
+        assert total.standard_error < 1.0
+        assert same_members(result.analyses[-1], exact.analyses[-1])
+
+    @pytest.mark.parametrize("form", FORMS)
+    @pytest.mark.parametrize("kind", ["linear", "not linear"])
+    def test_it_is_the_density_of_the_data_under_the_predictions_gaussian(
+        self, dense, form, kind
+    ):
+        """By hand, for an observation that is linear and for one that is
+        not: the log density of the data, with respect to the volume of the
+        data space's own inner product, under the Gaussian with the mean of
+        the data the forecast members predict and their sample covariance
+        plus the error's."""
+        power = 1 if kind == "linear" else 3
+        operator = dense.operator if kind == "linear" else cubed(dense)
+        result = ensemble_filter(dense, form, problem=dense.problem_with(operator))(
+            dense.data
+        )
+        gram = dense.data_space.gram_matrix()
+        for forecast, data, increment in zip(
+            result.forecasts, dense.data, result.log_evidence_increments
+        ):
+            predicted = stacked(forecast) ** power @ dense.observe.T
+            spread = sample_covariance(predicted) + dense.error_covariance
+            residual = data - predicted.mean(axis=0) - dense.error_mean
+            expected = (
+                -0.5 * residual @ np.linalg.solve(spread, residual)
+                - 0.5 * np.linalg.slogdet(2.0 * np.pi * spread)[1]
+                - 0.5 * np.linalg.slogdet(gram)[1]
+            )
+            assert increment.value == pytest.approx(expected, rel=1e-10)
+            assert increment.standard_error == 0.0
+            # The controls: without the constant, and without the misfit.
+            misfit = -0.5 * residual @ np.linalg.solve(spread, residual)
+            assert abs(increment.value - misfit) > 1e-2
+            assert abs(increment.value - (expected - misfit)) > 1e-3
+
+    @pytest.mark.parametrize("form", FORMS)
+    def test_each_observation_s_determinant_has_a_stream_of_its_own(
+        self, dense, form, monkeypatch
+    ):
+        calls = self.count_determinants(monkeypatch)
+        evidence = {"method": "stochastic", "samples": 30}
+        ensemble_filter(dense, form, evidence=evidence)(dense.data)
+        keys = [call["rng"].bit_generator.seed_seq.spawn_key for call in calls]
+        assert len(keys) == 3 == len(set(keys))
+
+    @pytest.mark.parametrize(
+        ("form", "kind"),
+        [
+            ("stochastic", "linear"),
+            ("stochastic", "not linear"),
+            ("stochastic", "tapered"),
+            ("square_root", "linear"),
+            ("square_root", "not linear"),
+        ],
+    )
+    def test_a_stochastic_evidence_is_the_same_each_time_the_filter_is_called(
+        self, dense, form, kind
+    ):
+        """Its draws come from streams fixed by a seed, the filter's own or
+        that of a generator given with the evidence's options, and by the
+        observation's place in the record."""
+        operator = cubed(dense) if kind == "not linear" else dense.operator
+        options = {"problem": dense.problem_with(operator)}
+        if kind == "tapered":
+            options["localization"] = componentwise(dense.space, taper_matrix(4, 1.2))
+        evidence = {"method": "stochastic", "samples": 30}
+        ensemble = ensemble_filter(dense, form, evidence=evidence, **options)
+        values = [ensemble(dense.data).log_evidence for _ in range(3)]
+        assert values[0].standard_error > 0.0
+        assert values[0].value == values[1].value == values[2].value
+        # The filter's seed is the evidence's, unless the options carry one.
+        same = ensemble_filter(dense, form, evidence=evidence, **options)(dense.data)
+        assert same.log_evidence.value == values[0].value
+        other = ensemble_filter(
+            dense, form, evidence=evidence, rng=np.random.default_rng(4), **options
+        )(dense.data)
+        assert other.log_evidence.value != values[0].value
+        generator = np.random.default_rng(9)
+        before = generator.bit_generator.state
+        seeded = [
+            ensemble_filter(
+                dense,
+                form,
+                evidence={**evidence, "rng": np.random.default_rng(9)},
+                **options,
+            )(dense.data),
+            ensemble_filter(
+                dense, form, evidence={**evidence, "rng": generator}, **options
+            )(dense.data),
+        ]
+        assert seeded[0].log_evidence.value == seeded[1].log_evidence.value
+        assert seeded[0].log_evidence.value != values[0].value
+        assert generator.bit_generator.state == before
+        # The members are those of the run with no evidence at all.
+        assert same_members(seeded[0].analyses[-1], same.analyses[-1])
 
 
 # --------------------------------------------------------------------------- #
@@ -1195,8 +1709,8 @@ class TestLocalization:
         tapered = ensemble_filter(dense, "stochastic", localization=taper)(dense.data)
         for mine, theirs in zip(plain.analyses, tapered.analyses):
             assert difference(stacked(mine), stacked(theirs)) < 1e-9
-        assert abs(plain.log_evidence - tapered.log_evidence) < 1e-9 * abs(
-            plain.log_evidence
+        assert abs(plain.log_evidence.value - tapered.log_evidence.value) < 1e-9 * abs(
+            plain.log_evidence.value
         )
 
     def test_a_constant_correlation_function_changes_nothing_on_a_circle(self):
@@ -1228,9 +1742,8 @@ class TestLocalization:
         components multiplied by the taper before the gain is formed, and
         the draws the analysis made."""
         taper = taper_matrix(4, 1.2)
-        state = ensemble_filter(
-            dense, "stochastic", localization=componentwise(dense.space, taper)
-        ).start()
+        localization = componentwise(dense.space, taper)
+        state = ensemble_filter(dense, "stochastic", localization=localization).start()
         for data in dense.data:
             state.analyze(data)
         for cycle, data in zip(state._cycles, dense.data):
@@ -1242,9 +1755,16 @@ class TestLocalization:
             untapered, _, _, _ = dense.kalman(rows, data)
             other = rows + (data - rows @ dense.observe.T - draws) @ untapered.T
             assert difference(stacked(cycle.analysis), other) > 1e-2
-            # The tapered P_f H*, vector by vector, and the tapered S.
-            cross = np.array(cycle.update.cross_vectors).T
+            # The tapered P_f H*, vector by vector, and the tapered S: the
+            # normal operator of the analysis's inversion.
+            tapered = localization.covariance(cycle.forecast.anomalies)
+            sensed = [
+                dense.operator.adjoint(dense.data_space.basis_vector(index))
+                for index in range(3)
+            ]
+            cross = np.array([tapered(vector) for vector in sensed]).T
             gram = dense.data_space.gram_matrix()
+            assert isinstance(cycle.update.normal, NormalOperator)
             claimed = (taper * sample_covariance(rows)) @ dense.observe.T
             assert difference(cross, claimed @ gram) < 1e-9
             held = np.linalg.solve(gram, cycle.update.normal.matrix(form="galerkin"))
@@ -1259,7 +1779,9 @@ class TestLocalization:
         tenth and a sixth."""
         space = circle.Sobolev(33, 1.0, 0.1)
         model, problem, prior, data = advection_record(space, cycles=8)
-        kalman = KalmanFilter(problem, prior, covariance=DenseCovariance())(data)
+        kalman = KalmanFilter(problem, prior, covariance=DenseCovariance(), **EXACT)(
+            data
+        )
         taper = Localization(space.heat_measure(0.3, pointwise_std=1.0))
 
         def error(localization, seed):
@@ -1280,9 +1802,15 @@ class TestLocalization:
         for seed in range(3):
             assert error(taper, seed) < 0.25 * error(None, seed)
 
-    def test_an_analysis_costs_members_times_data_applications_of_the_taper(
-        self, dense
-    ):
+    def test_what_an_analysis_costs_in_applications_of_the_taper(self, dense):
+        """One application of the tapered covariance is one of the
+        correlation for each member. With three data and seven members the
+        Kalman operator is applied through the basis of the data space, at
+        one application of the covariance for each datum; a factorization
+        assembles the normal operator at one more for each datum; and the
+        default solver, which assembles nothing, applies the covariance
+        once for each iteration of the three solves. With more data than
+        members each member is moved at one application and one solve."""
         calls = []
         inner = correlation_operator(dense.space, taper_matrix(4, 1.2))
 
@@ -1296,9 +1824,37 @@ class TestLocalization:
             ),
             multiplication="componentwise",
         )
-        state = ensemble_filter(dense, "stochastic", size=7, localization=taper).start()
-        state.analyze(dense.data[0])
-        assert len(calls) == 7 * dense.data_space.dim
+        size, count = 7, dense.data_space.dim
+        spent = {}
+        for name, solver in (("direct", gi.CholeskySolver()), ("default", None)):
+            state = ensemble_filter(
+                dense,
+                "stochastic",
+                size=size,
+                localization=taper,
+                solver=solver,
+                evidence=None,
+            ).start()
+            del calls[:]
+            state.analyze(dense.data[0])
+            spent[name] = len(calls)
+        assert spent["direct"] == 2 * size * count
+        assert spent["default"] % size == 0
+        # One application for each datum, and at least one and no more than
+        # a few for each of the three solves on a space of three dimensions.
+        assert 2 * size * count <= spent["default"] <= (count + 4) * size * count
+        # Two members and three data: one solve for each member.
+        few = ensemble_filter(
+            dense,
+            "stochastic",
+            size=2,
+            localization=taper,
+            solver=gi.CholeskySolver(),
+            evidence=None,
+        ).start()
+        del calls[:]
+        few.analyze(dense.data[0])
+        assert len(calls) == 2 * count + 2 * 2
 
     def test_the_square_root_form_refuses_it(self, dense):
         taper = componentwise(dense.space, taper_matrix(4, 1.2))
@@ -1433,7 +1989,7 @@ class TestReproducibility:
             first.forecasts + first.analyses, second.forecasts + second.analyses
         ):
             assert same_members(mine, theirs)
-        assert first.log_evidence == second.log_evidence
+        assert first.log_evidence.value == second.log_evidence.value
 
     @pytest.mark.parametrize("form", FORMS)
     def test_the_same_generator_gives_the_same_result_and_another_does_not(
@@ -1455,7 +2011,7 @@ class TestReproducibility:
             serial.forecasts + serial.analyses, parallel.forecasts + parallel.analyses
         ):
             assert same_members(mine, theirs)
-        assert serial.log_evidence == parallel.log_evidence
+        assert serial.log_evidence.value == parallel.log_evidence.value
 
     def test_a_tapered_result_does_not_depend_on_the_workers(self, dense):
         taper = componentwise(dense.space, taper_matrix(4, 1.2))
@@ -1503,7 +2059,11 @@ class TestReproducibility:
         assert state.next_time is None
         stepped = state.result()
         assert same_members(stepped.analyses[-1], whole.analyses[-1])
-        assert stepped.log_evidence == whole.log_evidence == state.log_evidence
+        assert (
+            stepped.log_evidence.value
+            == whole.log_evidence.value
+            == state.log_evidence.value
+        )
         assert same_members(state.forecast(1.5), whole.outputs[1])
         assert whole.output_times == (0.6, 1.5) and whole.times == dense.times
         with pytest.raises(ValueError, match="no next one"):
@@ -1653,7 +2213,13 @@ class TestItIsTheSameFilterInOtherUnits:
         prior = gaussian(
             space, state_unit**2 * dense.prior_covariance, state_unit * dense.prior_mean
         )
-        options = dict(form=form, size=10, inflation=1.1)
+        options = dict(
+            form=form,
+            size=10,
+            inflation=1.1,
+            solver=gi.CholeskySolver(),
+            evidence=True,
+        )
         scaled = EnsembleKalmanFilter(
             problem, prior, rng=np.random.default_rng(3), **options
         )([data_unit * datum for datum in dense.data])
@@ -1663,9 +2229,9 @@ class TestItIsTheSameFilterInOtherUnits:
         for mine, theirs in zip(scaled.analyses, plain.analyses):
             assert difference(stacked(mine), state_unit * stacked(theirs)) < 1e-8
         shift = len(dense.times) * data_space.dim * np.log(data_unit)
-        assert abs(scaled.log_evidence + shift - plain.log_evidence) < 1e-8 * abs(
-            plain.log_evidence
-        )
+        assert abs(
+            scaled.log_evidence.value + shift - plain.log_evidence.value
+        ) < 1e-8 * abs(plain.log_evidence.value)
 
 
 class TestOnASpaceWithNoCoordinates:
@@ -1734,6 +2300,65 @@ class TestOnASpaceWithNoCoordinates:
         )
         scaled = weights[:, None] * sample_covariance(after) * weights[None, :]
         assert difference(held, scaled) < 1e-9
+
+    @pytest.mark.parametrize("form", FORMS)
+    @pytest.mark.parametrize("count", [2, 9])
+    def test_a_data_space_needs_no_coordinates_either(self, dense, form, count, rng):
+        """Data that refuse arithmetic, in a space with no component map
+        and a weighted inner product, fewer than the members and more: the
+        analysis is the one by hand on the weighted components."""
+        weights = np.linspace(1.0, 2.5, count)
+        data_space = OpaqueSpace(weights)
+        observe = rng.standard_normal((count, 4))
+        # Components with covariance R have the covariance operator R W.
+        error_covariance = 0.1 * spd_matrix(rng, count, shift=1.0)
+        root = np.linalg.cholesky(error_covariance)
+        error = gi.GaussianMeasure(
+            data_space,
+            covariance=LinearOperator.self_adjoint(
+                data_space,
+                lambda y: Opaque(error_covariance @ (weights * y.data)),
+                traits=Traits.POSITIVE_DEFINITE,
+            ),
+            sample=lambda rng: Opaque(root @ rng.standard_normal(count)),
+        )
+        observation = Operator.from_callables(
+            dense.space, data_space, lambda x: Opaque(observe @ x)
+        )
+        problem = AssimilationProblem(
+            dense.system,
+            [(0.4, ForwardProblem(observation, error=error))],
+            process_error=dense.noise,
+            start=dense.start,
+        )
+        datum = rng.standard_normal(count)
+        state = EnsembleKalmanFilter(
+            problem,
+            dense.prior,
+            form=form,
+            size=7,
+            solver=gi.CGSolver(rtol=1e-12),
+            rng=np.random.default_rng(1),
+        ).start()
+        state.analyze(Opaque(datum))
+        cycle = state._cycles[0]
+        rows, after = stacked(cycle.forecast), stacked(cycle.analysis)
+        covariance = sample_covariance(rows)
+        spread = observe @ covariance @ observe.T + error_covariance
+        gain = covariance @ observe.T @ np.linalg.inv(spread)
+        if form == "square_root":
+            expected = rows.mean(axis=0) + gain @ (datum - observe @ rows.mean(axis=0))
+            assert difference(after.mean(axis=0), expected) < 1e-8
+            assert (
+                difference(
+                    sample_covariance(after), covariance - gain @ spread @ gain.T
+                )
+                < 1e-8
+            )
+        else:
+            draws = np.array([draw.data for draw in cycle.update.perturbations])
+            expected = rows + (datum - rows @ observe.T - draws) @ gain.T
+            assert difference(after, expected) < 1e-8
 
     @pytest.mark.parametrize("form", FORMS)
     def test_an_analysis_costs_vector_operations_in_proportion_to_the_members(
@@ -1941,19 +2566,34 @@ class TestWhatTheEnsembleFilterRefuses:
         result = ensemble_filter(dense, "square_root", problem=problem)(dense.data)
         assert len(result.analyses) == 3
 
-    def test_a_data_space_with_no_coordinates_is_refused(self, dense):
-        opaque = OpaqueSpace(np.ones(3))
-        blind = Operator.from_callables(
-            dense.space, opaque, lambda x: Opaque(dense.observe @ x)
+    def test_a_state_space_solver_is_refused(self, dense):
+        """An ensemble's covariance has no inverse to solve with."""
+        wrapped = gi.ModelSpace(gi.CholeskySolver())
+        for form in FORMS:
+            with pytest.raises(TypeError, match="observation 0 is given a ModelSpace"):
+                ensemble_filter(dense, form, solver=wrapped)
+        forward = dense.problem.forward_problems[0]
+        problem = AssimilationProblem(
+            dense.system,
+            [(0.0, forward), (0.4, forward, wrapped)],
+            process_error=dense.noise,
+            start=dense.start,
         )
-        problem = AssimilationProblem(dense.system, [(0.5, ForwardProblem(blind))])
-        with pytest.raises(TypeError, match="coordinate"):
-            ensemble_filter(dense, "square_root", problem=problem)
+        with pytest.raises(TypeError, match="observation 1 is given a ModelSpace"):
+            ensemble_filter(dense, "stochastic", problem=problem)
+        with pytest.raises(TypeError, match="evidence= is None or False"):
+            ensemble_filter(dense, "stochastic", evidence="yes")
 
     def test_too_many_data_vectors_are_refused(self, dense):
         ensemble = ensemble_filter(dense, "square_root")
         with pytest.raises(ValueError, match="3 observations"):
             ensemble(list(dense.data) * 2)
         assert "EnsembleKalmanFilter" in repr(ensemble)
-        assert ensemble.form == "square_root" and ensemble.solver is None
+        assert ensemble.form == "square_root"
+        assert isinstance(ensemble.solver, gi.CholeskySolver)
+        assert ensemble.evidence == {}
+        plain = EnsembleKalmanFilter(
+            dense.problem, dense.prior, form="square_root", size=4
+        )
+        assert plain.solver is None and plain.evidence is None
         assert ensemble.localization is None and ensemble.n_jobs is None

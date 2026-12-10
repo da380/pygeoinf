@@ -12,7 +12,7 @@ data that arrive one at a time, :meth:`Filter.start` returns a
 
     kalman = KalmanFilter(problem, prior, covariance=DenseCovariance())
     result = kalman(data)                        # the whole record
-    result.analyses[-1], result.log_evidence
+    result.forecasts, result.analyses
 
     state = kalman.start()                       # or one observation at a time
     for datum in data:
@@ -26,27 +26,50 @@ observation and ``R`` the covariance of its error,
 .. code-block:: text
 
     forecast   m_f = Phi m_a,                  P_f = Phi P_a Phi* + Q
-    analysis   m_a = m_f + G S^-1 (d - H m_f), P_a = P_f - G S^-1 G*,
-               G = P_f H*,   S = H G + R
+    analysis   m_a = m_f + K (d - H m_f),      P_a = (I - K H) P_f,
+               K = P_f H* S^-1,   S = H P_f H* + R
 
-**The analysis is done in the data space.** ``S`` has the dimension of one
-observation's data and is the only thing inverted. The other form of the
-update inverts ``P_f``, a trace-class operator on a function space, whose
-inverse is unbounded. The **evidence** of the record is accumulated from the
-one-step predictions, ``log p(d) = sum_k log N(d_k; H_k m_f, S_k)``, each
-term the density of an observation's data under what the filter predicted
-for them.
+**The analysis is the library's linear Gaussian inversion.** The forecast is
+a Gaussian prior on the state, the observation a linear forward problem, and
+the analysis is their posterior:
+:class:`~pygeoinf.inference.gaussian.LinearGaussianInversion` applied to
+the observation's data. ``S`` is its normal operator, on the data space,
+applied and never assembled, and ``K`` its Kalman operator. The other form
+of the update inverts ``P_f``, a trace-class operator on a function space,
+whose inverse is unbounded, and is there for a state that is explicitly
+finite-dimensional, asked for as the inversion asks for it.
 
-``S`` has to be invertible. With an error whose covariance has full rank it
-is. An observation with no error is taken where ``H P_f H*`` is invertible
-by itself, and conditions the state on its data exactly. Where it is not,
-because exact data repeat one another or the forecast already holds some
-combination of them certain, the analysis is refused: ``S`` is tested
-before it is factorized, with each datum scaled by its own standard
-deviation so that the test is the same in any units, and is taken as
-singular when the smallest eigenvalue of that matrix is no more than
-``1e-12`` of the largest. Rounding would otherwise leave a factorization to
-fail on some records and to divide by the residue on others.
+**The solver belongs to the observation.** How ``S`` is inverted is given
+with each observation of the problem, as the third part of its entry, and
+is anything the inversion takes: a solver, a callable that is handed the
+normal operator of that analysis and returns one, which is how a
+preconditioner is built from the very operator it preconditions, or
+``ModelSpace(...)`` around either. An observation given none is solved with
+the filter's ``solver=``, and failing that with the inversion's default,
+conjugate gradients, which needs only applications of ``H``, of its adjoint
+and of ``P_f``, in a number that does not grow with the number of data
+unless the conditioning of ``S`` does. A solver that factorizes assembles
+``S``, at one application of it for each datum. A solve that fails raises
+what its solver raises; an ``S`` that is singular, as with exact data that
+repeat one another, is not looked for.
+
+An observation with no error conditions the state on its data exactly,
+where the solver can invert ``H P_f H*``.
+
+**The evidence is computed when it is asked for.** The evidence of the
+record is the product of the one-step predictions,
+``log p(d) = sum_k log N(d_k; H_k m_f, S_k)``, each term the density of an
+observation's data under what the filter predicted for them. Each needs the
+log-determinant of ``S_k``, which costs far more than the analysis itself
+where nothing is assembled, so a filter computes none unless it is given
+``evidence=``: ``True`` for the inversion's defaults, or the keyword
+arguments of its
+:meth:`~pygeoinf.inference.gaussian.LinearGaussianInversion.log_evidence`.
+Each term is then an :class:`~pygeoinf.numerics.randomized.Estimate`, exact
+and with a standard error of zero where the log-determinant was taken from
+a matrix, and with the standard error of a stochastic one otherwise, and
+the total is their sum, the standard errors combined as those of
+independent estimates.
 
 How the covariance is held between steps is a choice the filter does not
 make: see :mod:`pygeoinf.assimilation.covariance`.
@@ -63,7 +86,7 @@ observations and of the propagators,
     before the data at k     l~ = -H* S^-1 v + C* l^      L~ = H* S^-1 H + C* L^ C
     back over an interval    l^ = Phi* l~                  L^ = Phi* L~ Phi
 
-with ``v`` the innovation, ``C = I - G S^-1 H``, and both zero after the last
+with ``v`` the innovation, ``C = I - K H``, and both zero after the last
 data; and the smoothed law at a time is the forecast there corrected by
 them,
 
@@ -71,7 +94,12 @@ them,
 
     m_s = m_f - P_f l~,          P_s = P_f - P_f L~ P_f.
 
-Nothing is inverted but the ``S`` the filter already inverted. The form of
+Nothing is inverted but the ``S`` of each analysis, by the inverse the
+filter's inversion already holds: ``H* S^-1`` is the observation's adjoint
+after it, and ``C`` is written with the inversion's Kalman operator. (An
+analysis solved with ``ModelSpace(...)`` is the exception the caller asked
+for: its equations are those of the state space, and ``H* S^-1`` is then the
+inverse of the forecast covariance after ``K``.) The form of
 Rauch, Tung and Striebel gives the same law through ``P_a Phi* P_f^-1``, and
 the inverse of a forecast covariance is what a function space does not have.
 Every adjoint is the adjoint of an operator between Hilbert spaces, taken in
@@ -83,24 +111,42 @@ the weak-constraint batch posterior of
 :meth:`~pygeoinf.assimilation.problem.AssimilationProblem.batch_problem`:
 that posterior pushed to the last state is the filter's last analysis, pushed
 to the trajectory it is the smoother's answer, and its evidence is the
-filter's.
+filter's. With a solver that factorizes the agreement is to rounding. With
+an iterative one it is to the solver's relative tolerance times a factor the
+conditioning of ``S`` sets, some hundreds in an ordinary problem: conjugate
+gradients at their default tolerance of ``1e-8`` give covariances to about
+``1e-6`` of their size.
+
+A propagator, an input operator or an observation built from a function
+that overwrites its argument is applied to copies, so neither the prior
+given to a filter nor a run is touched by it.
 """
 
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, replace
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 
 from ..algebra.direct_sum import DirectSum
-from ..algebra.operators import LinearOperator, require_coordinates
+from ..algebra.operators import LinearOperator
 from ..algebra.spaces import HilbertSpace
 from ..inference.estimators import MeasureEstimator, _PushedMeasureEstimator
+from ..numerics.randomized import Estimate
+from ..numerics.solvers import ModelSpace
 from ..probability.base import ProbabilityMeasure
 from ..probability.gaussian import GaussianMeasure
 from ..traits import Traits
-from .covariance import CovarianceRepresentation, _Update
-from .problem import AssimilationProblem
+from .covariance import (
+    CovarianceRepresentation,
+    _Analysis,
+    _evidence_at,
+    _evidence_options,
+    _evidence_seed,
+    _guarded,
+    _total,
+)
+from .problem import AssimilationProblem, _require_solver
 from .systems import AdditiveDrivenSystem, DynamicalSystem, _forward_interval
 
 __all__ = [
@@ -113,11 +159,49 @@ __all__ = [
 ]
 
 _CHOICES = (
-    "ExactCovariance(), which compresses nothing and whose cost grows with "
-    "the number of cycles; DenseCovariance(), a matrix assembled at every "
-    "step; or LowRankCovariance(background, rank=...), a fixed background "
-    "plus a departure of low rank"
+    "ExactCovariance(), which compresses nothing and whose cost multiplies "
+    "with every analysis, for a record of a few observations; "
+    "DenseCovariance(), a matrix assembled at every step; or "
+    "LowRankCovariance(background, rank=...), a fixed background plus a "
+    "departure of low rank"
 )
+
+
+def _observation_solver(
+    problem: AssimilationProblem, index: int, fallback: Any, /
+) -> Any:
+    """How the analysis of one observation is solved: with the solver the
+    observation carries, or failing that with the filter's, which may be
+    None for the default of what solves."""
+    own = problem.solvers[index]
+    return fallback if own is None else own
+
+
+def _require_errors_for_evidence(
+    problem: AssimilationProblem, evidence: dict[str, Any] | None, /
+) -> None:
+    """Refuse an evidence asked of a record with exact data.
+
+    Raises:
+        ValueError: if an evidence is asked for and an observation has no
+            error.
+    """
+    if evidence is None:
+        return
+    exact = [
+        index
+        for index, forward_problem in enumerate(problem.forward_problems)
+        if not forward_problem.has_error
+    ]
+    if exact:
+        raise ValueError(
+            f"evidence= was asked for, and observations {exact} have no "
+            "error. The evidence is the density of the data under the "
+            "forecast of them, which the library's linear Gaussian inversion "
+            "computes through the error measure of the data, and data taken "
+            "as exact have none. Leave the evidence out, or give those "
+            "observations an error measure."
+        )
 
 
 @dataclass(frozen=True, eq=False)
@@ -131,7 +215,9 @@ class FilterResult:
         analyses: the law at each of those times given the data up to and
             including it.
         log_evidence: the log density of the data assimilated, the sum of
-            *log_evidence_increments*. It is the evidence of the record
+            *log_evidence_increments* with their standard errors combined
+            as those of independent estimates; None unless the filter was
+            given ``evidence=``. It is the evidence of the record
             when the filter's covariance representation is exact. Under one
             that truncates, a
             :class:`~pygeoinf.assimilation.covariance.LowRankCovariance`
@@ -140,7 +226,10 @@ class FilterResult:
             nor a bound on it.
         log_evidence_increments: for each observation, the log density of
             its data under the filter's forecast of them, made with the
-            covariance as it was held.
+            covariance as it was held: an
+            :class:`~pygeoinf.numerics.randomized.Estimate`, whose standard
+            error is zero where the log-determinant behind it was exact.
+            None unless the filter was given ``evidence=``.
         output_times: the further times a law was asked for.
         outputs: the law of the state at each of those, given the data at or
             before it: the analysis at an observation time, and otherwise a
@@ -150,16 +239,25 @@ class FilterResult:
     times: tuple[float, ...]
     forecasts: tuple[ProbabilityMeasure, ...]
     analyses: tuple[ProbabilityMeasure, ...]
-    log_evidence: float
-    log_evidence_increments: tuple[float, ...]
+    log_evidence: Estimate | None
+    log_evidence_increments: tuple[Estimate, ...] | None
     output_times: tuple[float, ...] = ()
     outputs: tuple[ProbabilityMeasure, ...] = ()
 
     def __repr__(self) -> str:
         return (
             f"FilterResult({len(self.times)} observation times, "
-            f"log evidence {self.log_evidence:.6g})"
+            f"{_evidence_text(self.log_evidence)})"
         )
+
+
+def _evidence_text(
+    log_evidence: Estimate | None, /, *, name: str = "log evidence"
+) -> str:
+    """A log evidence as a result's representation words it."""
+    if log_evidence is None:
+        return f"no {name}"
+    return f"{name} {log_evidence.value:.6g}"
 
 
 class FilterState(ABC):
@@ -191,8 +289,10 @@ class FilterState(ABC):
 
     @property
     @abstractmethod
-    def log_evidence(self) -> float:
-        """The log density of the data assimilated so far."""
+    def log_evidence(self) -> Estimate | None:
+        """The log density of the data assimilated so far, an
+        :class:`~pygeoinf.numerics.randomized.Estimate`; None unless the
+        filter was given ``evidence=``."""
 
     @abstractmethod
     def forecast(self, t: float, /) -> ProbabilityMeasure:
@@ -262,43 +362,74 @@ class Filter(ABC):
                 before it, so after the last data it is a prediction.
 
         Returns:
-            The forecasts, the analyses, the evidence and the outputs.
+            The forecasts, the analyses and the outputs, and the evidence
+            where the filter computes it.
 
         Raises:
             ValueError: if there are more data than observations, or an
                 output time precedes the start or is not a finite number.
         """
-        problem = self.problem
-        data = tuple(data)
-        times = problem.times
-        if len(data) > len(times):
-            raise ValueError(
-                f"The problem has {len(times)} observations and "
-                f"{len(data)} data vectors were given."
-            )
-        wanted = [] if output_times is None else [float(time) for time in output_times]
-        if any(time < problem.start for time in wanted):
-            raise ValueError(
-                f"An output time precedes the start time {problem.start:g}; "
-                "a filter says nothing of the state before its prior."
-            )
-        # Asked before the record is run, and not at the forecast it would
-        # reach last: a NaN is in no order with the observation times.
-        for time in wanted:
-            _forward_interval("A forecast", time, problem.start)
-        pending = sorted(range(len(wanted)), key=wanted.__getitem__)
-        outputs: list[ProbabilityMeasure | None] = [None] * len(wanted)
-        state = self.start()
-        for time, datum in zip(times, data):
-            while pending and wanted[pending[0]] < time:
-                index = pending.pop(0)
-                outputs[index] = state.forecast(wanted[index])
-            state.analyze(datum)
-        for index in pending:
-            outputs[index] = state.forecast(wanted[index])
-        return replace(
-            state.result(), output_times=tuple(wanted), outputs=tuple(outputs)
+        return _run_record(self.problem, self.start, data, output_times)
+
+
+def _run_record(
+    problem: AssimilationProblem,
+    start: Callable[[], Any],
+    data: Sequence[Any],
+    output_times: Sequence[float] | None,
+    /,
+) -> Any:
+    """A record taken through a run of a filter, one observation at a time.
+
+    The loop every filter's call is: the state is asked for a forecast at
+    each output time that falls before the next observation, then given
+    that observation's data, and after the last data it is asked for the
+    output times that remain.
+
+    Args:
+        problem: the problem whose observations the data are of.
+        start: what gives a run at the start time, a state with
+            ``forecast(t)``, ``analyze(data)`` and a ``result()`` that has
+            the fields ``output_times`` and ``outputs``. It is called once
+            the data and the output times have been accepted.
+        data: one vector for each observation, or for the first few.
+        output_times: further times an answer is wanted at, or None.
+
+    Returns:
+        The state's result, with the output times and the answers at them.
+
+    Raises:
+        ValueError: if there are more data than observations, or an output
+            time precedes the start or is not a finite number.
+    """
+    data = tuple(data)
+    times = problem.times
+    if len(data) > len(times):
+        raise ValueError(
+            f"The problem has {len(times)} observations and "
+            f"{len(data)} data vectors were given."
         )
+    wanted = [] if output_times is None else [float(time) for time in output_times]
+    if any(time < problem.start for time in wanted):
+        raise ValueError(
+            f"An output time precedes the start time {problem.start:g}; "
+            "a filter says nothing of the state before its prior."
+        )
+    # Asked before the record is run, and not at the forecast it would
+    # reach last: a NaN is in no order with the observation times.
+    for time in wanted:
+        _forward_interval("A forecast", time, problem.start)
+    pending = sorted(range(len(wanted)), key=wanted.__getitem__)
+    outputs: list[Any] = [None] * len(wanted)
+    state = start()
+    for time, datum in zip(times, data):
+        while pending and wanted[pending[0]] < time:
+            index = pending.pop(0)
+            outputs[index] = state.forecast(wanted[index])
+        state.analyze(datum)
+    for index in pending:
+        outputs[index] = state.forecast(wanted[index])
+    return replace(state.result(), output_times=tuple(wanted), outputs=tuple(outputs))
 
 
 def _transition(
@@ -313,6 +444,9 @@ def _transition(
             f"({type(propagator).__name__}); a Kalman filter carries a "
             "Gaussian through linear evolutions only."
         )
+    # Applied to the expectation the filter holds and inside every
+    # covariance it builds: one that works in place sees copies.
+    propagator = _guarded(propagator)
     if not problem.is_driven:
         return propagator, None
     noise = problem.process_error(t, s)
@@ -332,9 +466,12 @@ def _transition(
         return propagator, noise
     if isinstance(system, AdditiveDrivenSystem):
         enter = system.input_operator(t, s)
-        return propagator, noise if enter.is_identity else noise.push_forward(enter)
+        if enter.is_identity:
+            return propagator, noise
+        return propagator, noise.push_forward(_guarded(enter))
     evolution = problem.evolution(t, s)
-    return propagator, noise.push_forward(evolution @ evolution.domain.inclusion(1))
+    enter = _guarded(evolution @ evolution.domain.inclusion(1))
+    return propagator, noise.push_forward(enter)
 
 
 @dataclass(frozen=True, eq=False)
@@ -344,7 +481,7 @@ class _Cycle:
     time: float
     propagator: LinearOperator | None
     forecast: GaussianMeasure
-    update: _Update
+    update: _Analysis
     analysis: GaussianMeasure
 
 
@@ -380,10 +517,18 @@ class _KalmanState(FilterState):
         times = self._filter.problem.times
         return times[self.count] if self.count < len(times) else None
 
+    def _increments(self) -> tuple[Estimate, ...] | None:
+        """The log density of each observation's data under the forecast of
+        them, or None where the filter computes no evidence."""
+        if self._filter._evidence is None:
+            return None
+        return tuple(cycle.update.log_evidence for cycle in self._cycles)
+
     @property
-    def log_evidence(self) -> float:
-        """The log density of the data assimilated so far."""
-        return float(sum(cycle.update.log_evidence for cycle in self._cycles))
+    def log_evidence(self) -> Estimate | None:
+        """The log density of the data assimilated so far; None unless the
+        filter was given ``evidence=``."""
+        return _total(self._increments())
 
     def _step(self, t: float, /) -> tuple[LinearOperator | None, GaussianMeasure]:
         """The propagator to ``t`` and the forecast there; kept, so that a
@@ -401,17 +546,26 @@ class _KalmanState(FilterState):
         propagator, noise = _transition(kalman.problem, t, self._time)
         return propagator, kalman.covariance._forecast(self._measure, propagator, noise)
 
+    def _prior(self, forecast: GaussianMeasure, solver: Any, /) -> GaussianMeasure:
+        """The forecast as the inversion takes it for its prior: with the
+        inverse of its covariance where the solver asks for the normal
+        equations of the state space."""
+        if ModelSpace.split(solver)[0] == "model_space":
+            return self._filter.covariance._invertible(forecast)
+        return forecast
+
     def _condition(
         self, forecast: GaussianMeasure, index: int, data: Any, /
-    ) -> _Update:
+    ) -> _Analysis:
         """The analysis of a forecast with the data of one observation."""
         kalman = self._filter
-        return _Update(
-            forecast,
+        solver = _observation_solver(kalman.problem, index, kalman.solver)
+        return _Analysis(
+            self._prior(forecast, solver),
             kalman.problem.forward_problems[index],
             data,
-            solver=kalman.solver,
-            n_jobs=kalman.covariance.n_jobs,
+            solver=solver,
+            evidence=_evidence_at(kalman._evidence, kalman._evidence_seed, index),
         )
 
     def forecast(self, t: float, /) -> GaussianMeasure:
@@ -441,9 +595,10 @@ class _KalmanState(FilterState):
     def analyze(self, data: Any, /) -> GaussianMeasure:
         """Assimilate the next observation, and advance to its time.
 
-        The forecast at the observation's time is conditioned on the data in
-        the data-space form, and the log density of the data under the
-        forecast of them is added to the evidence.
+        The forecast at the observation's time is conditioned on the data
+        by a linear Gaussian inversion, solved as the observation or the
+        filter says, and where the filter computes the evidence the log
+        density of the data under the forecast of them is added to it.
 
         Args:
             data: the data of the next observation in the problem's
@@ -454,10 +609,14 @@ class _KalmanState(FilterState):
             to and including it.
 
         Raises:
-            ValueError: if every observation has been assimilated; or if
-                ``S`` is singular, to rounding: the forecast and the error
-                of the data together leave some combination of the data
-                certain, as when exact data repeat one another.
+            ValueError: if every observation has been assimilated; if the
+                data, the expectation of the forecast or what the
+                observation predicts from it, or the expectation of the
+                analysis, are not finite; or if the solver asks for the
+                normal equations of the state space and the forecast has no
+                inverse of its covariance to give.
+            ConvergenceError: from the solver, or whatever else it raises,
+                where it cannot solve with ``S``.
         """
         kalman = self._filter
         problem = kalman.problem
@@ -478,12 +637,12 @@ class _KalmanState(FilterState):
     def result(self) -> FilterResult:
         """What has been assimilated so far, as a :class:`FilterResult`."""
         cycles = self._cycles
-        increments = tuple(float(cycle.update.log_evidence) for cycle in cycles)
+        increments = self._increments()
         return FilterResult(
             times=tuple(cycle.time for cycle in cycles),
             forecasts=tuple(cycle.forecast for cycle in cycles),
             analyses=tuple(cycle.analysis for cycle in cycles),
-            log_evidence=float(sum(increments)),
+            log_evidence=_total(increments),
             log_evidence_increments=increments,
         )
 
@@ -493,9 +652,11 @@ class KalmanFilter(Filter):
 
     Exact for linear evolutions and observations with a Gaussian prior,
     Gaussian process noise and Gaussian observation errors, up to what the
-    covariance representation gives away. The observations' data spaces
-    need coordinates; the state space needs none unless the representation
-    does.
+    covariance representation gives away and to the tolerance of the
+    solver. Each analysis is a
+    :class:`~pygeoinf.inference.gaussian.LinearGaussianInversion` with the
+    forecast as its prior. Neither the state space nor a data space needs
+    coordinates, unless the representation or a solver does.
     """
 
     def __init__(
@@ -506,6 +667,7 @@ class KalmanFilter(Filter):
         *,
         covariance: CovarianceRepresentation | None = None,
         solver: Any = None,
+        evidence: Any = None,
     ) -> None:
         """
         Args:
@@ -519,24 +681,50 @@ class KalmanFilter(Filter):
                 :class:`~pygeoinf.assimilation.covariance.DenseCovariance`
                 or
                 :class:`~pygeoinf.assimilation.covariance.LowRankCovariance`.
-            solver: how ``S = H P_f H* + R`` is inverted at each analysis: a
-                :class:`~pygeoinf.numerics.solvers.LinearSolver`, or a
-                callable taking the operator and returning one. ``S`` is
-                assembled as a matrix on the data space in any case, since
-                the vectors of ``P_f H*`` are kept, so the default is a
-                Cholesky factorization of it. An ``S`` that is singular to
-                rounding is refused at the analysis, whatever the solver.
+            solver: how the normal equations of an analysis are solved,
+                for every observation that carries no solver of its own
+                (:attr:`~pygeoinf.assimilation.problem.AssimilationProblem.solvers`):
+                anything
+                :class:`~pygeoinf.inference.gaussian.LinearGaussianInversion`
+                takes as ``solver=``. A
+                :class:`~pygeoinf.numerics.solvers.LinearSolver` inverts
+                ``S = H P_f H* + R`` on the data space; a callable is handed
+                the normal operator of each analysis and returns the
+                solver; ``ModelSpace(...)`` solves on the state space
+                instead, which needs a representation that can invert the
+                forecast covariance,
+                :class:`~pygeoinf.assimilation.covariance.DenseCovariance`.
+                None, the default, is the inversion's own default:
+                conjugate gradients, with nothing assembled. An ``S`` that is singular, or nearly, is not
+                looked for, and what it does depends on the solver: see the
+                notes of :mod:`pygeoinf.assimilation`.
+            evidence: whether the evidence is computed, and how. None or
+                False, the default: it is not, and the result's
+                ``log_evidence`` and ``log_evidence_increments`` are None.
+                True: each increment is the inversion's
+                :meth:`~pygeoinf.inference.gaussian.LinearGaussianInversion.log_evidence`
+                with its defaults. A mapping: the keyword arguments passed
+                to it, ``{"method": "stochastic", "samples": 200}`` for
+                one that assembles nothing. A generator given in it as
+                ``rng`` is read for a seed when the filter is built and is
+                never drawn from: each increment's stochastic terms come
+                from a stream fixed by that seed and by the observation's
+                place in the record, so a filter called twice on a record
+                gives one evidence. With no generator the seed is taken
+                from the operating system, once.
 
         Raises:
             TypeError: if no covariance representation is given or it is not
                 one; if the prior, the process uncertainty or an
                 observation's error is not a Gaussian measure, a set among
-                them; if an evolution or an observation is not linear; or
-                if an observation's data space has no coordinates.
+                them; if an evolution or an observation is not linear; if
+                the solver is a class, or not something the inversion takes
+                as one; or if *evidence* is not one of the kinds above.
             ValueError: if the prior is not on the state space, the system
-                has inputs and the problem no uncertainty for them, or the
+                has inputs and the problem no uncertainty for them, the
                 prior, a process noise or an observation's error is given by
-                its precision alone and has no covariance operator.
+                its precision alone and has no covariance operator, or an
+                evidence is asked for and an observation has no error.
         """
         if covariance is None:
             raise TypeError(
@@ -591,9 +779,12 @@ class KalmanFilter(Filter):
                     f"The error of observation {index} has no covariance "
                     "operator; the analysis adds one to the forecast's."
                 )
-            require_coordinates(forward_problem.data_space)
         for t, s in problem.intervals:
             _transition(problem, t, s)
+        self._evidence = _evidence_options(evidence)
+        _require_errors_for_evidence(problem, self._evidence)
+        self._evidence_seed = _evidence_seed(self._evidence, None)
+        _require_solver("The filter's solver=", solver)
         self._problem = problem
         self._prior = prior
         self._covariance = covariance
@@ -616,16 +807,23 @@ class KalmanFilter(Filter):
 
     @property
     def solver(self) -> Any:
-        """How ``S`` is inverted at each analysis, as given; None for the
-        default."""
+        """How the analysis of an observation that carries no solver of its
+        own is solved, as given; None for the default."""
         return self._solver
+
+    @property
+    def evidence(self) -> dict[str, Any] | None:
+        """The keyword arguments the evidence is computed with, none of
+        them for the defaults; None when it is not computed."""
+        return None if self._evidence is None else dict(self._evidence)
 
     def start(self) -> FilterState:
         """A new run of the filter, at the start time with no data.
 
         Returns:
             The state, holding the prior as the covariance representation
-            holds it.
+            holds it. Every run of one filter gives one answer, the
+            stochastic terms of an evidence included.
         """
         return _KalmanState(self)
 
@@ -777,8 +975,9 @@ class SmoothedTrajectory(GaussianMeasure):
         return self._filter_result
 
     @property
-    def log_evidence(self) -> float:
-        """The log density of the record, from the forward pass."""
+    def log_evidence(self) -> Estimate | None:
+        """The log density of the record, from the forward pass; None
+        unless the smoother was given ``evidence=``."""
         return self._filter_result.log_evidence
 
     def marginal(self, key: int | str, /) -> GaussianMeasure:
@@ -802,8 +1001,9 @@ class KalmanSmoother(MeasureEstimator):
     A :class:`KalmanFilter` run forward, then the backward recursion of
     Bryson and Frazier. The answer is the weak-constraint batch posterior of
     the same problem pushed to the trajectory, reached one observation at a
-    time, at the cost the covariance representation sets, and with nothing
-    inverted on the state space.
+    time, at the cost the covariance representation sets. Nothing is
+    inverted on the state space, unless a solver is given as
+    ``ModelSpace(...)``, which asks for the analysis to be solved there.
     """
 
     def __init__(
@@ -814,6 +1014,7 @@ class KalmanSmoother(MeasureEstimator):
         *,
         covariance: CovarianceRepresentation | None = None,
         solver: Any = None,
+        evidence: Any = None,
         include_start: bool = False,
     ) -> None:
         """
@@ -823,8 +1024,10 @@ class KalmanSmoother(MeasureEstimator):
             prior: the Gaussian measure on the state at the start time.
             covariance: how covariances are held, as for
                 :class:`KalmanFilter`: required, and with no default.
-            solver: how ``S`` is inverted at each analysis, as for
-                :class:`KalmanFilter`.
+            solver: how the analysis of an observation that carries no
+                solver of its own is solved, as for :class:`KalmanFilter`.
+            evidence: whether the forward pass computes the evidence, and
+                how, as for :class:`KalmanFilter`: not, by default.
             include_start: put the state at the start time first in the
                 trajectory, before those at the observation times, as
                 :meth:`~pygeoinf.assimilation.problem.AssimilationProblem.trajectory_operator`
@@ -836,7 +1039,7 @@ class KalmanSmoother(MeasureEstimator):
                 with no observations.
         """
         self._filter = KalmanFilter(
-            problem, prior, covariance=covariance, solver=solver
+            problem, prior, covariance=covariance, solver=solver, evidence=evidence
         )
         if not problem.times:
             raise ValueError(
@@ -883,21 +1086,50 @@ class KalmanSmoother(MeasureEstimator):
         trajectory."""
         return self._trajectory_space
 
-    def log_evidence(self, data: Sequence[Any], /) -> float:
-        """The log density of a record: the forward pass alone.
+    def log_evidence(self, data: Sequence[Any], /, **kwargs: Any) -> Estimate:
+        """The log density of a record: the forward pass alone, with the
+        evidence computed whatever the smoother was given for ``evidence=``.
 
         Args:
             data: the data of every observation, in time order.
+            **kwargs: passed to
+                :meth:`~pygeoinf.inference.gaussian.LinearGaussianInversion.log_evidence`
+                at each analysis; without any, the options the smoother was
+                given, or the defaults. A generator given here as ``rng``
+                seeds the stochastic terms of this call. Without one they
+                are drawn from streams fixed when the smoother was built,
+                and the call gives one answer however often it is made.
 
         Returns:
-            The sum of the log densities of the one-step predictions.
+            The sum of the log densities of the one-step predictions, an
+            :class:`~pygeoinf.numerics.randomized.Estimate`.
 
         Raises:
-            ValueError: if the data are not one vector for each observation.
+            ValueError: if the data are not one vector for each observation,
+                or an observation has no error.
         """
-        return self._run(data).log_evidence
+        own = self._filter
+        options = dict(kwargs) if kwargs else dict(own._evidence or {})
+        # A generator given with the call seeds this evidence; without one
+        # the seed is the smoother's own, fixed when it was built, so that
+        # the call repeats itself.
+        seeded = "rng" in kwargs
+        if not seeded:
+            options.pop("rng", None)
+        forward = KalmanFilter(
+            own.problem,
+            own.prior,
+            covariance=own.covariance,
+            solver=own.solver,
+            evidence=options or True,
+        )
+        if not seeded:
+            forward._evidence_seed = own._evidence_seed
+        return self._run(data, forward=forward).log_evidence
 
-    def _run(self, data: Sequence[Any], /) -> _KalmanState:
+    def _run(
+        self, data: Sequence[Any], /, *, forward: KalmanFilter | None = None
+    ) -> _KalmanState:
         data = tuple(data)
         times = self._filter.problem.times
         if len(data) != len(times):
@@ -906,7 +1138,7 @@ class KalmanSmoother(MeasureEstimator):
                 f"vectors, one for each observation, and {len(data)} were "
                 "given."
             )
-        state = self._filter.start()
+        state = (self._filter if forward is None else forward).start()
         for datum in data:
             state.analyze(datum)
         return state
@@ -919,7 +1151,8 @@ class KalmanSmoother(MeasureEstimator):
                 :attr:`data_space`.
 
         Returns:
-            The smoothed trajectory, with its marginals and the evidence.
+            The smoothed trajectory, with its marginals, and the evidence
+            where the smoother computes it.
 
         Raises:
             ValueError: if the data are not one vector for each observation.
@@ -937,7 +1170,7 @@ class KalmanSmoother(MeasureEstimator):
         for index in range(len(cycles) - 1, -1, -1):
             cycle = cycles[index]
             update = cycle.update
-            pulled = space.negative(update.pull_back(update.solved))
+            pulled = space.negative(update.sensed_innovation)
             vector = (
                 pulled
                 if vector is None

@@ -26,19 +26,17 @@ Each model is a linear autonomous system with three things in closed form:
   the forecast leaves unchanged: with ``B`` its covariance and ``Q`` the
   interval noise's, ``Phi B Phi* + Q == B`` for every elapsed time.
 
-**The noise must leave the state in the space.** A Gaussian measure on a
-function space has a trace-class covariance, and the stationary covariance is
-checked for it when a model is built: its eigenvalues must fall off faster
-than the Laplacian's grow in number, which in ``d`` dimensions means faster
-than the eigenvalue to the power ``-d/2``. Forcing that is white in space as
-well as time gives a diffusion the stationary covariance
-``(damping - diffusivity * Laplacian)^-1 / 2``, which decays like the
+**The noise should leave the state in the space.** A Gaussian measure on a
+function space has a trace-class covariance, so the forcing's spectrum
+should make the stationary covariance one: in ``d`` dimensions its
+eigenvalues have to fall off faster than the Laplacian eigenvalue to the
+power ``-d/2``. Forcing that is white in space as well as time gives a
+diffusion the stationary covariance
+``(damping + diffusivity * Laplacian)^-1 / 2``, which falls off like the
 eigenvalue to the power ``-1``: trace class on a circle or a line, and not on
-a sphere, a torus or a plane, where the model refuses it and a smoother
-forcing is needed. The decay is measured on the noise spectrum itself, far
-beyond the largest eigenvalue the discretization holds, which is why the
-spectrum is given as a function of the eigenvalue and not as an array: no
-truncation can show whether a sum converges.
+a sphere, a torus or a plane. That is the user's to ensure. Nothing here
+checks it, and no truncation could: a spectrum is taken as it is given, as a
+function of the Laplacian eigenvalue or as its values on the space's own.
 
 **Every mode must be restored.** A mode that the deterministic part does not
 pull back performs a random walk under forcing and has no stationary law.
@@ -46,8 +44,9 @@ For the diffusion that is a mode with no decay; for the wave it is a mode
 with no restoring force, which on a domain with a constant mode means a
 positive ``mass`` is required.
 
-``laplacian_eigenvalues`` are those of minus the Laplacian, so they are
-non-negative, and are written ``lambda`` below.
+The Laplacian is the positive one, as everywhere in the library: a
+space's ``laplacian_eigenvalues`` are its eigenvalues, non-negative and zero
+on a constant mode, and are written ``lambda`` below.
 """
 
 from __future__ import annotations
@@ -58,8 +57,8 @@ from typing import Callable, Sequence
 import numpy as np
 
 from ..algebra.direct_sum import BlockLinearOperator, DirectSum
-from ..algebra.operators import LinearOperator
-from ..inference.problem import ForwardProblem
+from ..algebra.operators import LinearOperator, Operator
+from ..probability.base import ProbabilityMeasure
 from ..probability.gaussian import GaussianMeasure
 from ..symmetric_space.base import SpectralBlockLinearOperator, SymmetricSpace
 from ..symmetric_space.circle import Circle
@@ -70,17 +69,12 @@ from .systems import LinearAutonomousSystem
 __all__ = ["DampedAdvection", "DampedDiffusion", "DampedWave"]
 
 Symbol = Callable[[np.ndarray], np.ndarray]
+"""A function of the Laplacian eigenvalue, taking an array of them."""
 
-#: Where a spectrum's decay is measured: at this multiple of the largest
-#: eigenvalue the discretization holds, and at ``_DECADES`` decades beyond.
-_FAR = 1.0e6
-_DECADES = 2.0
-#: How far above the critical exponent a decay must be to count as above it.
-_MARGIN = 1.0e-3
-#: A noise spectrum that decays, as a refusal can quote it: the function
-#: whose values on a space's own eigenvalues are its
-#: ``sobolev_symbol(-order, scale)``.
-_DECAYING = "noise=lambda eigenvalues: (1.0 + scale**2 * eigenvalues) ** -order"
+Spectrum = Symbol | np.ndarray | Sequence[float]
+"""A forcing's spectrum: a function of the Laplacian eigenvalue, or its
+values on a space's own ``laplacian_eigenvalues``, one for each and in their
+order."""
 
 #: The quadrature that integrates a mode's response to the forcing: Gauss-
 #: Legendre nodes and weights on the unit interval, used over a time in which
@@ -106,20 +100,59 @@ def _require_symmetric_space(space: object, role: str, /) -> None:
         )
 
 
-def _noise_spectrum(noise: Symbol, space: SymmetricSpace, /) -> np.ndarray:
-    """The forcing's covariance eigenvalues on the space's own modes."""
-    if not callable(noise):
+def _parameter(name: str, value: float, /) -> float:
+    """A coefficient of a model, as a finite number.
+
+    Raises:
+        ValueError: if it is a NaN or an infinity.
+    """
+    value = float(value)
+    if not np.isfinite(value):
+        raise ValueError(f"The {name} is {value:g}; it must be a finite number.")
+    return value
+
+
+def _noise_spectrum(noise: Spectrum, space: SymmetricSpace, /) -> np.ndarray:
+    """The forcing's covariance eigenvalues on the space's own modes: the
+    function evaluated on the space's Laplacian eigenvalues, or the values
+    as they were given.
+
+    Raises:
+        TypeError: if what is given is an operator or a measure, or if the
+            values are not real numbers: None, text, truth values and
+            complex numbers among what is refused.
+        ValueError: if they are not one for each mode, or are negative or
+            not finite.
+    """
+    accepted = (
+        "The noise spectrum is a function of the Laplacian eigenvalue, taking "
+        "an array of them and returning the forcing's variance on each, or "
+        "an array of those values on the space's own eigenvalues"
+    )
+    if isinstance(noise, (Operator, ProbabilityMeasure)):
         raise TypeError(
-            "The noise spectrum is a function of the Laplacian eigenvalue, "
-            f"such as {_DECAYING}; got a {type(noise).__name__}. An array of "
-            "its values on this discretization's eigenvalues cannot be asked "
-            "how it decays beyond them, which is what decides whether the "
-            "stationary covariance is trace class."
+            f"{accepted}; got a {type(noise).__name__}. A covariance operator "
+            "or a measure is not read for its spectrum: give the eigenvalues "
+            "of the forcing's covariance."
         )
-    values = np.asarray(noise(space.laplacian_eigenvalues), dtype=float)
+    given = noise(space.laplacian_eigenvalues) if callable(noise) else noise
+    source = "returned" if callable(noise) else "has"
+    try:
+        values = np.asarray(given)
+    except (TypeError, ValueError) as error:
+        raise TypeError(
+            f"{accepted}; got a {type(given).__name__} that is not an array "
+            "of numbers."
+        ) from error
+    if values.dtype.kind not in "fiu":
+        raise TypeError(
+            f"{accepted}; what was given {source} values that are not real "
+            f"numbers ({type(given).__name__}, of type {values.dtype})."
+        )
+    values = values.astype(float)
     if values.shape != (space.dim,):
         raise ValueError(
-            f"The noise spectrum returned shape {values.shape} on the space's "
+            f"The noise spectrum {source} shape {values.shape} on the space's "
             f"{space.dim} eigenvalues; it must give one value for each."
         )
     if not np.all(np.isfinite(values)) or np.any(values < 0.0):
@@ -128,108 +161,6 @@ def _noise_spectrum(noise: Symbol, space: SymmetricSpace, /) -> np.ndarray:
             "eigenvalues of a covariance."
         )
     return values
-
-
-def _decay_exponent(
-    symbol: Symbol, space: SymmetricSpace, /
-) -> tuple[float, float, float]:
-    """``p`` such that the symbol falls off like ``lambda^-p``, and the two
-    eigenvalues it was measured between.
-
-    Measured between two eigenvalues far beyond the largest the
-    discretization holds, where a symbol that has a scale on the grid has
-    settled into its asymptotic behavior. Infinite for a symbol that has
-    vanished there, as one that decays exponentially has. It is a
-    measurement there and not a limit: a symbol that is still flat at those
-    two eigenvalues measures as flat, whatever it does beyond them.
-
-    Raises:
-        ValueError: if the symbol cannot be evaluated there, or is negative
-            or not finite.
-    """
-    largest = float(np.max(space.laplacian_eigenvalues, initial=0.0))
-    near = _FAR * (largest if largest > 0.0 else 1.0)
-    probes = np.array([near, near * 10.0**_DECADES])
-    try:
-        values = np.asarray(symbol(probes), dtype=float)
-    except Exception as error:
-        raise ValueError(
-            "The noise spectrum could not be evaluated beyond the "
-            f"discretization's eigenvalues ({error}). It must be a function "
-            "of the Laplacian eigenvalue, valid for any non-negative one: "
-            "its decay there decides whether the stationary covariance is "
-            "trace class, which no truncation can show. Pass unsafe=True to "
-            "skip the judgment."
-        ) from error
-    if values.shape != probes.shape:
-        raise ValueError(
-            "The noise spectrum must be a function of the Laplacian "
-            f"eigenvalue: given {probes.size} eigenvalues beyond the "
-            f"discretization's it returned shape {values.shape}. Its decay "
-            "there decides whether the stationary covariance is trace class; "
-            "pass unsafe=True to skip the judgment."
-        )
-    if not np.all(np.isfinite(values)) or np.any(values < 0.0):
-        raise ValueError(
-            "The noise spectrum is negative or not finite beyond the "
-            "discretization's eigenvalues, so it is not the spectrum of a "
-            "covariance in the limit of refinement."
-        )
-    if values[1] == 0.0:
-        exponent = float("inf")
-    elif values[0] == 0.0:
-        # Zero and then not: it grows, however slowly.
-        exponent = float("-inf")
-    else:
-        exponent = float(-np.log10(values[1] / values[0]) / _DECADES)
-    return exponent, float(probes[0]), float(probes[1])
-
-
-def _require_trace_class(
-    space: SymmetricSpace,
-    symbol: Symbol,
-    what: str,
-    remedy: str,
-    /,
-    *,
-    gained: float = 0.0,
-) -> None:
-    """Refuse a stationary covariance whose eigenvalues do not sum.
-
-    The Laplacian's eigenvalues below ``lambda`` number like
-    ``lambda^(d/2)`` in ``d`` dimensions, so a spectrum falling like
-    ``lambda^-p`` sums exactly when ``p`` exceeds ``d/2``.
-
-    Args:
-        space: the space the covariance must be trace class on.
-        symbol: the covariance's eigenvalues as a function of the Laplacian
-            eigenvalue.
-        what: the covariance, as the refusal names it.
-        remedy: what the refusal suggests.
-        gained: a power of the eigenvalue by which the spectrum grows
-            between the metric *symbol* is given in and the space's own.
-    """
-    exponent, near, far = _decay_exponent(symbol, space)
-    exponent -= gained
-    dimension = getattr(space, "_eigenvalue_dimension", space.spatial_dimension)
-    if exponent > 0.5 * dimension + _MARGIN:
-        return
-    raise ValueError(
-        f"{what} is not trace class on {space!r}: its eigenvalues fall off "
-        f"like the Laplacian eigenvalue to the power {0.0 - exponent:.3g}, and "
-        f"those eigenvalues grow in number as in {dimension} dimension(s), "
-        f"so they sum only for a power below {-0.5 * dimension:g}. The state "
-        "would not stay in the space, and neither would the forcing's "
-        f"contribution over any interval. {remedy} The power is the one "
-        f"measured between the Laplacian eigenvalues {near:.3g} and "
-        f"{far:.3g}, which are {_FAR:g} and {_FAR * 10.0**_DECADES:g} times "
-        "the largest this discretization holds. It is not a limit: a "
-        "spectrum that rolls off only beyond those is still flat there, and "
-        "on this discretization it is white, whatever it does further out. "
-        "Pass unsafe=True to build the model without this judgment: for a "
-        "spectrum whose decay in the continuum is known, or for a test that "
-        "means it."
-    )
 
 
 class _ModeBlockOperator(BlockLinearOperator):
@@ -370,7 +301,7 @@ class _StationaryModel(LinearAutonomousSystem, ABC):
 
     def assimilation_problem(
         self,
-        observations: Sequence[tuple[float, ForwardProblem]],
+        observations: Sequence[tuple],
         /,
         *,
         start: float = 0.0,
@@ -378,8 +309,13 @@ class _StationaryModel(LinearAutonomousSystem, ABC):
         """This model, its interval noise, and observations of its state.
 
         Args:
-            observations: ``(time, forward problem)`` pairs at increasing
-                times, each forward problem observing the state.
+            observations: the observations at increasing times, each given
+                as ``(time, forward_problem)`` or
+                ``(time, forward_problem, solver)``, as an
+                :class:`~pygeoinf.assimilation.problem.AssimilationProblem`
+                takes them: the forward problem observes the state, and the
+                solver is the one an analysis of that observation is made
+                with.
             start: the time of the initial state.
 
         Returns:
@@ -404,7 +340,7 @@ class _StationaryModel(LinearAutonomousSystem, ABC):
 
 
 class DampedDiffusion(_StationaryModel):
-    r"""Forced, damped diffusion: ``du = -(damping - diffusivity * Laplacian) u dt + dW``.
+    r"""Forced, damped diffusion: ``du = -(damping + diffusivity * Laplacian) u dt + dW``.
 
     Each spectral mode is a scalar Ornstein-Uhlenbeck process with decay
     rate ``a = damping + diffusivity * lambda`` and forcing variance ``q``
@@ -427,8 +363,7 @@ class DampedDiffusion(_StationaryModel):
         *,
         damping: float,
         diffusivity: float,
-        noise: Symbol,
-        unsafe: bool = False,
+        noise: Spectrum,
     ) -> None:
         """
         Args:
@@ -436,25 +371,27 @@ class DampedDiffusion(_StationaryModel):
             damping: the decay rate of the constant mode, per unit time.
             diffusivity: the coefficient of the Laplacian: the further decay
                 rate of a mode per unit of its Laplacian eigenvalue.
-            noise: the forcing's spectrum: a function of the Laplacian
-                eigenvalue giving the eigenvalues of the forcing's
-                covariance per unit time, in the space's own metric. It is
-                also evaluated far beyond the discretization's eigenvalues,
-                to judge the decay of the stationary covariance.
-            unsafe: build the model without judging whether its stationary
-                covariance is trace class, for a test that means it.
+            noise: the forcing's spectrum: the eigenvalues of the forcing's
+                covariance per unit time, in the space's own metric, as a
+                function of the Laplacian eigenvalue or as an array of one
+                value for each of the space's ``laplacian_eigenvalues``, in
+                their order. On a function space it should leave the
+                stationary covariance, the spectrum over twice the decay
+                rate, trace class; that is not checked.
 
         Raises:
-            TypeError: if the space is not a symmetric space, or the noise
-                spectrum is not a function.
-            ValueError: if the diffusivity is negative, some mode does not
-                decay, the noise spectrum is not one non-negative value for
-                each mode, or the stationary covariance is not trace class
-                and *unsafe* is not set.
+            TypeError: if the space is not a symmetric space; or if the
+                noise spectrum is an operator or a measure, or is neither a
+                function nor an array of real numbers.
+            ValueError: if the damping or the diffusivity is not a finite
+                number, the diffusivity is negative, some mode does not
+                decay, or the noise spectrum is not one finite, non-negative
+                value for each mode.
         """
         _require_symmetric_space(space, "state space")
         super().__init__(space)
-        damping, diffusivity = float(damping), float(diffusivity)
+        damping = _parameter("damping", damping)
+        diffusivity = _parameter("diffusivity", diffusivity)
         if diffusivity < 0.0:
             raise ValueError(
                 f"The diffusivity is {diffusivity:g}: a negative one is the "
@@ -470,24 +407,6 @@ class DampedDiffusion(_StationaryModel):
                 "law; give a positive damping."
             )
         spectrum = _noise_spectrum(noise, space)
-        if not unsafe:
-
-            def stationary(eigenvalues: np.ndarray) -> np.ndarray:
-                return np.asarray(noise(eigenvalues), dtype=float) / (
-                    2.0 * (damping + diffusivity * eigenvalues)
-                )
-
-            _require_trace_class(
-                space,
-                stationary,
-                "The stationary covariance, the noise spectrum over twice "
-                "the decay rate,",
-                "Forcing white in space and time, a constant spectrum, "
-                "gives a stationary covariance that is trace class in one "
-                "dimension only, and only with a positive diffusivity; give "
-                f"a noise spectrum that decays, such as {_DECAYING}, with a "
-                "length scale and an order large enough.",
-            )
         self._damping = damping
         self._diffusivity = diffusivity
         self._rates = rates
@@ -545,8 +464,8 @@ class DampedDiffusion(_StationaryModel):
         variances = (
             self._spectrum * (-np.expm1(-2.0 * rates * duration)) / (2.0 * rates)
         )
-        # The model has judged its own covariances; the space's refusal of a
-        # constant spectrum would only repeat it, and misfire on one mode.
+        # The spectrum is taken as it was given: the space's refusal of a
+        # constant one is passed, as the forcing's own was.
         return self._state_space.invariant_measure(variances, unsafe=True)
 
     @property
@@ -554,6 +473,7 @@ class DampedDiffusion(_StationaryModel):
         """The law the state settles into, which the forecast leaves
         unchanged: centered, with variance ``q / (2 a)`` on each mode."""
         if self._stationary is None:
+            # As for the interval noise: a constant spectrum is the user's.
             self._stationary = self._state_space.invariant_measure(
                 self._spectrum / (2.0 * self._rates), unsafe=True
             )
@@ -568,7 +488,7 @@ class DampedDiffusion(_StationaryModel):
 
 class DampedAdvection(DampedDiffusion):
     r"""Forced, damped advection on a circle:
-    ``du = -(velocity * d/dx + damping - diffusivity * Laplacian) u dt + dW``.
+    ``du = -(velocity * d/dx + damping + diffusivity * Laplacian) u dt + dW``.
 
     The damped diffusion in a frame that moves around the circle at a
     constant velocity. Over an elapsed time ``tau`` the propagator shifts a
@@ -577,7 +497,7 @@ class DampedAdvection(DampedDiffusion):
 
     .. math::
 
-        (\Phi(\tau) u)(x) = \big(e^{-(\alpha - \kappa\Delta)\tau} u\big)
+        (\Phi(\tau) u)(x) = \big(e^{-(\alpha + \kappa\Delta)\tau} u\big)
             (x - c\tau).
 
     A shift is not a function of the Laplacian. In the real Fourier basis it
@@ -585,11 +505,14 @@ class DampedAdvection(DampedDiffusion):
     the angle ``k * velocity * tau``, and leaves each such pair to itself;
     so the propagator is a rotation within each pair, times the pair's
     decay. The two modes of a pair share a Laplacian eigenvalue, and with it
-    their decay rate, their forcing variance and their weight in the
-    space's metric, at any Sobolev order: the rotation commutes with all
-    three. The interval noise and the stationary measure are therefore the
-    damped diffusion's own, unchanged by the transport, and the adjoint of
-    the propagator is the shift back with the same decay.
+    their decay rate and their weight in the space's metric, at any Sobolev
+    order; and they share their forcing variance, which a spectrum given as
+    a function of the eigenvalue gives them alike, and one given as an
+    array is required to and refused where it does not. The rotation then
+    commutes with all three. The interval noise and the stationary measure
+    are therefore the damped diffusion's own, unchanged by the transport,
+    and the adjoint of the propagator is the shift back with the same
+    decay.
 
     On a grid with an even number of points the cosine at the Nyquist
     wavenumber has no sine to turn into, and is damped and not carried.
@@ -609,9 +532,8 @@ class DampedAdvection(DampedDiffusion):
         *,
         velocity: float,
         damping: float,
-        noise: Symbol,
+        noise: Spectrum,
         diffusivity: float = 0.0,
-        unsafe: bool = False,
     ) -> None:
         """
         Args:
@@ -621,16 +543,17 @@ class DampedAdvection(DampedDiffusion):
                 coordinate.
             damping: the decay rate of the constant mode, per unit time.
             noise: the forcing's spectrum, a function of the Laplacian
-                eigenvalue, as for :class:`DampedDiffusion`.
+                eigenvalue or an array of its values on the space's own, as
+                for :class:`DampedDiffusion`.
             diffusivity: the coefficient of the Laplacian. None by default:
                 every wavenumber is then damped at one rate.
-            unsafe: build the model without judging whether its stationary
-                covariance is trace class, for a test that means it.
 
         Raises:
-            TypeError: if the space is not a circle, or the noise spectrum
-                is not a function.
-            ValueError: if the velocity is not finite, or for whatever
+            TypeError: if the space is not a circle, or for a noise spectrum
+                that :class:`DampedDiffusion` refuses.
+            ValueError: if the velocity is not finite; if the noise spectrum
+                is an array that gives the cosine and the sine of a
+                wavenumber different values; or for whatever
                 :class:`DampedDiffusion` refuses.
         """
         if not isinstance(space, Circle):
@@ -638,12 +561,8 @@ class DampedAdvection(DampedDiffusion):
                 "Advection at a constant velocity is built on a circle; got "
                 f"a {type(space).__name__}."
             )
-        velocity = float(velocity)
-        if not np.isfinite(velocity):
-            raise ValueError(f"The velocity is {velocity:g}; it must be finite.")
-        super().__init__(
-            space, damping=damping, diffusivity=diffusivity, noise=noise, unsafe=unsafe
-        )
+        velocity = _parameter("velocity", velocity)
+        super().__init__(space, damping=damping, diffusivity=diffusivity, noise=noise)
         self._velocity = velocity
         # The pairs: each sine component, and the cosine of its wavenumber.
         sines = np.flatnonzero(space.phases == 1)
@@ -651,6 +570,22 @@ class DampedAdvection(DampedDiffusion):
         self._sines = sines
         self._cosines = np.asarray(space.component_of(wavevectors, phase=0), dtype=int)
         self._wavenumbers = 2.0 * np.pi * wavevectors[0] / float(space.lengths[0])
+        # A function of the eigenvalue gives the two modes of a pair one
+        # value; a table need not.
+        first, second = self._spectrum[self._cosines], self._spectrum[sines]
+        uneven = np.abs(first - second) > 1.0e-12 * np.maximum(first, second)
+        if np.any(uneven):
+            worst = int(np.flatnonzero(uneven)[0])
+            raise ValueError(
+                "The noise spectrum gives the cosine and the sine of the "
+                f"wavenumber {float(self._wavenumbers[worst]):g} the variances "
+                f"{float(first[worst]):g} and {float(second[worst]):g}. "
+                "Advection carries each of the two into the other, so the "
+                "forcing of a pair is one number: with two, the interval "
+                "noise and the stationary law are not diagonal in this "
+                "basis, and are not built here. Give the pair one value, as "
+                "any function of the Laplacian eigenvalue does."
+            )
 
     @property
     def velocity(self) -> float:
@@ -691,7 +626,7 @@ class DampedAdvection(DampedDiffusion):
 
 class DampedWave(_StationaryModel):
     r"""A forced, damped wave equation,
-    ``u_tt + damping * u_t + (mass - wave_speed^2 * Laplacian) u = forcing``.
+    ``u_tt + damping * u_t + (mass + wave_speed^2 * Laplacian) u = forcing``.
 
     The state is the pair ``(u, u_t)`` of displacement and velocity, on the
     direct sum of a space for each, labeled ``displacement`` and
@@ -746,9 +681,8 @@ class DampedWave(_StationaryModel):
         damping: float,
         wave_speed: float,
         mass: float,
-        noise: Symbol,
+        noise: Spectrum,
         velocity_space: SymmetricSpace | None = None,
-        unsafe: bool = False,
     ) -> None:
         """
         Args:
@@ -759,26 +693,29 @@ class DampedWave(_StationaryModel):
                 Laplacian.
             mass: the restoring coefficient of the constant mode, so that a
                 mode's squared frequency is ``mass + wave_speed^2 * lambda``.
-            noise: the forcing's spectrum: a function of the Laplacian
-                eigenvalue giving the eigenvalues of the forcing's
-                covariance per unit time, in the velocity space's metric.
-                It is also evaluated far beyond the discretization's
-                eigenvalues, to judge the decay of the stationary covariance.
+            noise: the forcing's spectrum: the eigenvalues of the forcing's
+                covariance per unit time, in the velocity space's metric, as
+                a function of the Laplacian eigenvalue or as an array of one
+                value for each of the space's ``laplacian_eigenvalues``, in
+                their order. On function spaces it should leave the
+                stationary covariances trace class, the velocity's in the
+                velocity space and the displacement's in the displacement
+                space, whose metric asks more of it the higher its Sobolev
+                order above the velocity's; that is not checked.
             velocity_space: the space the velocity ``u_t`` lives in: one
                 holding the same fields as the displacement space, such as
                 ``displacement_space.with_order(...)``. The displacement
                 space itself if omitted.
-            unsafe: build the model without judging whether its stationary
-                covariance is trace class, for a test that means it.
 
         Raises:
-            TypeError: if either space is not a symmetric space, or the
-                noise spectrum is not a function.
+            TypeError: if either space is not a symmetric space; or if the
+                noise spectrum is an operator or a measure, or is neither a
+                function nor an array of real numbers.
             ValueError: if the two spaces do not hold the same fields, the
-                damping is not positive, the wave speed is negative, some
-                mode has no restoring force, the noise spectrum is not one
-                non-negative value for each mode, or the stationary
-                covariance is not trace class and *unsafe* is not set.
+                damping, the wave speed or the mass is not a finite number,
+                the damping is not positive, the wave speed is negative, some
+                mode has no restoring force, or the noise spectrum is not
+                one finite, non-negative value for each mode.
         """
         _require_symmetric_space(displacement_space, "displacement space")
         if velocity_space is None:
@@ -797,7 +734,9 @@ class DampedWave(_StationaryModel):
                 labels=("displacement", "velocity"),
             )
         )
-        damping, wave_speed, mass = float(damping), float(wave_speed), float(mass)
+        damping = _parameter("damping", damping)
+        wave_speed = _parameter("wave speed", wave_speed)
+        mass = _parameter("mass", mass)
         if damping <= 0.0:
             raise ValueError(
                 f"The damping is {damping:g}. Without friction a forced wave "
@@ -819,37 +758,6 @@ class DampedWave(_StationaryModel):
                 "mass."
             )
         spectrum = _noise_spectrum(noise, velocity_space)
-        if not unsafe:
-
-            def velocity(eigenvalues: np.ndarray) -> np.ndarray:
-                return np.asarray(noise(eigenvalues), dtype=float) / (2.0 * damping)
-
-            def displacement(eigenvalues: np.ndarray) -> np.ndarray:
-                return velocity(eigenvalues) / (mass + wave_speed**2 * eigenvalues)
-
-            remedy = (
-                "Give a noise spectrum that decays faster, such as "
-                f"{_DECAYING}, with a length scale and a larger order."
-            )
-            _require_trace_class(
-                velocity_space,
-                velocity,
-                "The stationary covariance of the velocity, the noise "
-                "spectrum over twice the damping,",
-                remedy,
-            )
-            # In the displacement space's metric the variance carries the
-            # ratio of the two metrics, which grows like the eigenvalue to
-            # the difference of the Sobolev orders.
-            _require_trace_class(
-                displacement_space,
-                displacement,
-                "The stationary covariance of the displacement, in the "
-                "displacement space's metric,",
-                remedy
-                + " A displacement space of lower Sobolev order asks less of it.",
-                gained=displacement_space.order - velocity_space.order,
-            )
         self._displacement_space = displacement_space
         self._velocity_space = velocity_space
         self._damping = damping
@@ -1126,7 +1034,7 @@ class DampedWave(_StationaryModel):
             Traits.SELF_ADJOINT | Traits.POSITIVE_SEMIDEFINITE
         )
         factor = self._block(roots * np.sqrt(metrics)[:, None, :])
-        # The model has judged its own covariances already.
+        # A covariance of the model's own, from the spectrum as it was given.
         return GaussianMeasure(
             self._state_space,
             covariance=covariance,

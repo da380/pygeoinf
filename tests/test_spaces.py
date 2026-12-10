@@ -191,6 +191,34 @@ class TestWhiteNoise:
                 rtol=0.06,
             )
 
+    def test_the_verdict_is_the_same_in_any_units_of_length(self):
+        """Lengths in other units scale the metric, and the allowance, a
+        fraction of ``sqrt((u, u) (v, v))`` with no absolute part, scales
+        with it: a sound white noise passes, one of half the variance and
+        one about a mean half a standard deviation along the first basis
+        vector fail, and the defect, a ratio, is the same number."""
+
+        class Halved(WeightedSpace):
+            def white_noise(self, *, rng=None):
+                return super().white_noise(rng=rng) / np.sqrt(2.0)
+
+        class Offset(WeightedSpace):
+            def white_noise(self, *, rng=None):
+                first = self.basis_vector(0)
+                return super().white_noise(rng=rng) + 0.5 * first / self.norm(first)
+
+        defects = {}
+        for unit in (1.0, 1e-8, 1e-16):
+            metric = unit**2 * np.array([1.0, 4.0, 9.0])
+            defects[unit] = check_white_noise(
+                WeightedSpace(metric), rng=np.random.default_rng(3)
+            ).worst
+            for wrong in (Halved, Offset):
+                with pytest.raises(AssertionError, match="identity covariance"):
+                    check_white_noise(wrong(metric), rng=np.random.default_rng(3))
+        assert defects[1e-8] == pytest.approx(defects[1.0], rel=1e-6)
+        assert defects[1e-16] == pytest.approx(defects[1.0], rel=1e-6)
+
     def test_random_is_not_advertised_as_white_noise(self, rng):
         """random() draws standard normal components and makes no claim."""
         space = make_weighted_space()

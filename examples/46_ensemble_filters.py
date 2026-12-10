@@ -42,8 +42,19 @@ reports a spread below its error. The ensemble filters' forecasts are
 inflated by a tenth, the usual remedy for the spread that a finite ensemble
 loses at every analysis.
 
-The evidence an ensemble filter reports is an estimate from the Gaussian
-with each forecast ensemble's moments; it is printed beside the exact one.
+Every analysis here is that of a linear Gaussian inversion, of the forecast
+and one observation's data, with nothing assembled unless a solver asks for
+it; an ensemble filter forms the operator it solves with from the data its
+members predict, and takes the adjoint of an observation only under a taper.
+The observations are given to a problem as a list, and each may carry the
+solver of its own analysis: on the circle none does, and each analysis is
+solved by conjugate gradients, the default, or by the solver the filter was
+given; the Lorenz-96 observations carry a Cholesky factorization, the
+natural choice for twenty data.
+
+A filter computes the evidence only when asked, with ``evidence=True``. An
+ensemble filter's is an estimate from the Gaussian with each forecast
+ensemble's moments; it is printed beside the exact one.
 
 Needs matplotlib.
 """
@@ -53,7 +64,13 @@ import time
 import matplotlib.pyplot as pyplot
 import numpy as np
 
-from pygeoinf import GaussianMeasure, LinearForwardProblem, LinearOperator, plotting
+from pygeoinf import (
+    CholeskySolver,
+    GaussianMeasure,
+    LinearForwardProblem,
+    LinearOperator,
+    plotting,
+)
 from pygeoinf.algebra.spaces import EuclideanSpace
 from pygeoinf.assimilation import (
     AssimilationProblem,
@@ -115,7 +132,9 @@ def root_mean_square(values):
     return float(np.sqrt(np.mean(np.square(values))))
 
 
-kalman = KalmanFilter(problem, prior, covariance=DenseCovariance())(truth.data)
+kalman = KalmanFilter(problem, prior, covariance=DenseCovariance(), evidence=True)(
+    truth.data
+)
 exact_means = np.array([on_grid(law.expectation) for law in kalman.analyses[SPIN_UP:]])
 exact_deviation = root_mean_square(
     [
@@ -128,7 +147,7 @@ exact_error = root_mean_square(exact_means - actual)
 print(
     f"\nthe Kalman filter, exact: error against the truth {exact_error:.3f}, "
     f"standard deviation {exact_deviation:.3f}, log evidence "
-    f"{kalman.log_evidence:.1f}"
+    f"{kalman.log_evidence.value:.1f}"
 )
 
 # The taper: a correlation function of the circle, of unit value at no
@@ -151,11 +170,21 @@ print(
 )
 
 BLUE, ORANGE, AQUA, VIOLET = "#257de0", "#f47230", "#00b894", "#6a4ce2"
+# A solver given to a filter is the one for every observation that carries
+# none. The tapered filter is given a factorization: its covariance costs an
+# application of the correlation for each member, and conjugate gradients
+# apply it once for each iteration of each solve, where a factorization
+# applies it once for each of the eight data.
 kinds = {
     "stochastic": dict(form="stochastic", color=BLUE, marker="o", linestyle="-"),
     "square root": dict(form="square_root", color=ORANGE, marker="s", linestyle="--"),
     "stochastic, tapered": dict(
-        form="stochastic", localization=taper, color=AQUA, marker="^", linestyle="-."
+        form="stochastic",
+        localization=taper,
+        solver=CholeskySolver(),
+        color=AQUA,
+        marker="^",
+        linestyle="-.",
     ),
 }
 SIZES = (10, 20, 40, 80)
@@ -180,6 +209,8 @@ for name, kind in kinds.items():
                 form=kind["form"],
                 size=count,
                 localization=kind.get("localization"),
+                solver=kind.get("solver"),
+                evidence=True,
                 rng=np.random.default_rng(seed),
             )(truth.data)
             means = np.array(
@@ -197,7 +228,7 @@ for name, kind in kinds.items():
             )
         gaps[name].append(np.mean(gap))
         spreads[name].append(np.mean(spread))
-        evidence[name, count] = result.log_evidence
+        evidence[name, count] = result.log_evidence.value
     print(f"   {name:20s}" + "".join(f"{gap:10.3f}" for gap in gaps[name]))
 print(
     "                              spread (the Kalman filter's: "
@@ -208,7 +239,7 @@ for name in kinds:
 print(
     f"the estimate of the log evidence at {SIZES[-1]} members: "
     + ", ".join(f"{name} {evidence[name, SIZES[-1]]:.1f}" for name in kinds)
-    + f"; exact {kalman.log_evidence:.1f}"
+    + f"; exact {kalman.log_evidence.value:.1f}"
 )
 
 # ---------------------------------------------------------------------------
@@ -252,9 +283,12 @@ print(
 print("   observation error      " + "".join(f"{level:>14g}" for level in LEVELS))
 for level in LEVELS:
     noisy = GaussianMeasure.from_standard_deviation(data_space, level)
+    # Each observation with the solver of its analysis: twenty data, and a
+    # factorization of the twenty-by-twenty system they give.
+    reading = LinearForwardProblem(every_other, error=noisy)
     experiment = AssimilationProblem(
         lorenz,
-        [(moment, LinearForwardProblem(every_other, error=noisy)) for moment in steps],
+        [(moment, reading, CholeskySolver()) for moment in steps],
         process_error=model_error,
     )
     record = experiment.simulate(first_guess, rng=np.random.default_rng(1))

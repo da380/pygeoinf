@@ -10,7 +10,7 @@ filter holds when it reaches it:
 .. code-block:: text
 
     forecast   m_f = G(m_a, w0),               P_f = A P_a A* + B Q B*
-    analysis   m_a = m_f + K (d - H(m_f) - e0), P_a = P_f - K S K*,
+    analysis   m_a = m_f + K (d - H(m_f) - e0), P_a = (I - K C) P_f,
                K = P_f C* S^-1,   S = C P_f C* + R
 
 with ``A`` and ``B`` the derivatives of the evolution with respect to the
@@ -19,8 +19,12 @@ observation at ``m_f``, ``w0`` and ``Q`` the expectation and the covariance
 of the input, and ``e0`` and ``R`` those of the observation's error. The
 expectation goes through the operators themselves, the covariance through
 their derivatives, and each adjoint is the Hilbert adjoint of a derivative:
-the adjoint model. On a problem that is linear every derivative is the
-operator and the filter is the Kalman filter, to rounding.
+the adjoint model. The analysis is the Kalman filter's: the library's
+linear Gaussian inversion of the observation linearized about the
+forecast's expectation, with the forecast as its prior, solved as the
+observation or the filter says and with nothing assembled. On a problem that
+is linear every derivative is the operator and the filter is the Kalman
+filter, to rounding.
 
 The laws it returns are Gaussian, and they are approximations: the first
 two moments of the true laws to first order in the spread of the state
@@ -28,7 +32,8 @@ about its expectation. Where the evolution bends over that spread, a
 chaotic system observed too rarely for one, the covariance it reports is
 too small, the filter trusts its forecast over the data, and it can lose
 the state altogether. Nothing in its output says so. The evidence it
-reports is likewise that of the linearized model, not the record's.
+reports, where it is asked for one, is likewise that of the linearized
+model, not the record's.
 
 The covariance is held as a :class:`~pygeoinf.assimilation.kalman.KalmanFilter`
 holds it, by a representation with no default; see
@@ -40,11 +45,26 @@ from __future__ import annotations
 
 from typing import Any
 
-from ..algebra.operators import LinearOperator, Operator, require_coordinates
+from ..algebra.operators import LinearOperator, Operator
 from ..probability.gaussian import GaussianMeasure
-from .covariance import CovarianceRepresentation, LowRankCovariance, _Update
-from .kalman import _CHOICES, Filter, FilterState, _KalmanState
-from .problem import AssimilationProblem
+from .covariance import (
+    CovarianceRepresentation,
+    LowRankCovariance,
+    _Analysis,
+    _evidence_at,
+    _evidence_options,
+    _evidence_seed,
+    _guarded,
+)
+from .kalman import (
+    _CHOICES,
+    Filter,
+    FilterState,
+    _KalmanState,
+    _observation_solver,
+    _require_errors_for_evidence,
+)
+from .problem import AssimilationProblem, _require_solver
 from .systems import AdditiveDrivenSystem, DynamicalSystem, LinearDynamicalSystem
 
 __all__ = ["ExtendedKalmanFilter"]
@@ -116,23 +136,26 @@ def _linearized(
     space = problem.state_space
     noise = _noise(problem, t, s)
     system = problem.system
+    # The evolution is handed copies, and its derivative is applied to
+    # copies: either may work in place, and the expectation is the law's
+    # own.
     if isinstance(system, (DynamicalSystem, AdditiveDrivenSystem)):
-        local = problem.propagator(t, s).at(expectation)
+        local = problem.propagator(t, s).at(space.copy(expectation))
         evolved = local.value
         if noise is not None and isinstance(system, AdditiveDrivenSystem):
             enter = system.input_operator(t, s)
             if not enter.is_identity:
-                noise = noise.push_forward(enter)
+                noise = noise.push_forward(_guarded(enter))
         if noise is not None and not noise.has_zero_expectation:
             evolved = space.add(evolved, noise.expectation)
-        return local.derivative, noise, evolved
+        return _guarded(local.derivative), noise, evolved
     evolution = problem.evolution(t, s)
-    local = evolution.at((expectation, noise.expectation))
     pair = evolution.domain
-    carried = local.derivative @ pair.inclusion(0)
+    local = evolution.at(pair.copy((expectation, noise.expectation)))
+    derivative = _guarded(local.derivative)
     return (
-        carried,
-        noise.push_forward(local.derivative @ pair.inclusion(1)),
+        derivative @ pair.inclusion(0),
+        noise.push_forward(derivative @ pair.inclusion(1)),
         local.value,
     )
 
@@ -164,16 +187,21 @@ class _ExtendedState(_KalmanState):
 
     def _condition(
         self, forecast: GaussianMeasure, index: int, data: Any, /
-    ) -> _Update:
+    ) -> _Analysis:
         kalman = self._filter
         forward_problem = kalman.problem.forward_problems[index]
-        local = forward_problem.forward_operator.at(forecast.expectation)
-        return _Update(
-            forecast,
+        solver = _observation_solver(kalman.problem, index, kalman.solver)
+        # A copy: an observation may work in place, and the expectation
+        # is the forecast's own.
+        local = forward_problem.forward_operator.at(
+            forecast.domain.copy(forecast.expectation)
+        )
+        return _Analysis(
+            self._prior(forecast, solver),
             forward_problem,
             data,
-            solver=kalman.solver,
-            n_jobs=kalman.covariance.n_jobs,
+            solver=solver,
+            evidence=_evidence_at(kalman._evidence, kalman._evidence_seed, index),
             observe=local.derivative,
             predicted=local.value,
         )
@@ -214,6 +242,7 @@ class ExtendedKalmanFilter(Filter):
         *,
         covariance: CovarianceRepresentation | None = None,
         solver: Any = None,
+        evidence: Any = None,
     ) -> None:
         """
         Args:
@@ -230,23 +259,35 @@ class ExtendedKalmanFilter(Filter):
                 :class:`~pygeoinf.assimilation.covariance.LowRankCovariance`
                 without the claim of a stationary background unless the
                 system's evolutions are linear.
-            solver: how ``S`` is inverted at each analysis, as for
-                :class:`~pygeoinf.assimilation.kalman.KalmanFilter`; a
-                Cholesky factorization by default.
+            solver: how the linearized analysis of an observation that
+                carries no solver of its own is solved, as for
+                :class:`~pygeoinf.assimilation.kalman.KalmanFilter`:
+                anything a linear Gaussian inversion takes, and by default
+                its own default, conjugate gradients with nothing
+                assembled. An ``S`` that is singular, or nearly, is not
+                looked for, and what it does depends on the solver: see the
+                notes of :mod:`pygeoinf.assimilation`.
+            evidence: whether the evidence of the linearized model is
+                computed, and how, as for
+                :class:`~pygeoinf.assimilation.kalman.KalmanFilter`: not,
+                by default; True for the inversion's defaults; or a mapping
+                of the keyword arguments of its ``log_evidence``.
 
         Raises:
             TypeError: if no covariance representation is given or it is not
                 one; if the prior, the process uncertainty or an
                 observation's error is not a Gaussian measure, a set among
-                them; if the system is a stochastic one, an evolution or an
-                observation carries no derivative, or an observation's data
-                space has no coordinates; or if a low-rank representation
-                claims a stationary background and the system's evolution
-                is not linear, or is not known to be.
+                them; if the system is a stochastic one, or an evolution or
+                an observation carries no derivative; if a low-rank
+                representation claims a stationary background and the
+                system's evolution is not linear, or is not known to be; if
+                the solver is a class, or not something the inversion takes
+                as one; or if *evidence* is not one of the kinds above.
             ValueError: if the prior is not on the state space, the system
-                has inputs and the problem no uncertainty for them, or the
+                has inputs and the problem no uncertainty for them, the
                 prior, a process noise or an observation's error has no
-                covariance operator.
+                covariance operator, or an evidence is asked for and an
+                observation has no error.
         """
         if covariance is None:
             raise TypeError(
@@ -329,7 +370,10 @@ class ExtendedKalmanFilter(Filter):
                     f"The error of observation {index} has no covariance "
                     "operator; the analysis adds one to the forecast's."
                 )
-            require_coordinates(forward_problem.data_space)
+        self._evidence = _evidence_options(evidence)
+        _require_errors_for_evidence(problem, self._evidence)
+        self._evidence_seed = _evidence_seed(self._evidence, None)
+        _require_solver("The filter's solver=", solver)
         self._problem = problem
         self._prior = prior
         self._covariance = covariance
@@ -352,9 +396,15 @@ class ExtendedKalmanFilter(Filter):
 
     @property
     def solver(self) -> Any:
-        """How ``S`` is inverted at each analysis, as given; None for the
-        default."""
+        """How the analysis of an observation that carries no solver of its
+        own is solved, as given; None for the default."""
         return self._solver
+
+    @property
+    def evidence(self) -> dict[str, Any] | None:
+        """The keyword arguments the evidence is computed with, none of
+        them for the defaults; None when it is not computed."""
+        return None if self._evidence is None else dict(self._evidence)
 
     def start(self) -> FilterState:
         """A new run of the filter, at the start time with no data.
