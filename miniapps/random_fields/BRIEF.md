@@ -330,23 +330,69 @@ deviation) is left out: it fixes the variance and not the mirrored
 correlation, and its variance field costs one covariance application per
 point or carries sampling noise.
 
-**The coast-following prior.** A coast potential `ψ` from one multigrid
-solve of `(1 − L_c² Δ) ψ = 0` in the sea with `ψ = 1` on every coast, and
+**The coast-following prior.** A coast potential `ψ` (`src/coast.py`) from
+one multigrid solve of `(1 − L_c² Δ) ψ = 0` on the sea's interior degrees of
+freedom, lifted by `ψ = 1` on the coast's, and
 
 ```
-Θ(x) = ℓ² I + λ² (∇^⊥ψ)(∇^⊥ψ)ᵀ,
+Θ(x) = ℓ² I + (ℓ_∥² − ℓ²) L_c² (∇^⊥ψ)(∇^⊥ψ)ᵀ,
 ```
 
-`∇^⊥ψ` the gradient rotated a right angle, which runs along the coast.
-Near a straight coast `ψ = e^{−d/L_c}`, the along-shore length is
-`√(ℓ² + λ² e^{−2d/L_c} / L_c²)` and the cross-shore length stays `ℓ`;
+`∇^⊥ψ` the gradient rotated a right angle, which runs along the coast. Near
+a straight coast `ψ = e^{−d/L_c}` (measured: 0.937 at 10 km, 0.36 at 160 km
+for `L_c = 150` km), the along-shore length is
+`√(ℓ² + (ℓ_∥² − ℓ²) e^{−2d/L_c})` and the cross-shore length stays `ℓ`;
 offshore `Θ → ℓ² I`. Smooth everywhere: where two coasts' influences meet,
-as in the strait, the gradient shrinks instead of flipping. Parameterised
-by the along-shore length at the coast and `L_c`. The coastal condition is
-Robin, with the rule above unchanged (the cross-shore length at the coast
-is `ℓ`). The white noise is weighted by `(det Θ / ℓ⁴)^{1/4}` to hold the
-variance near `σ²`: exact for constant `Θ`, approximate where `Θ` changes
-within a correlation length, so measured.
+as in the strait, the gradient shrinks instead of flipping. In C++ `ψ` is a
+`SeaFunction` (the finest level's function, evaluated with its gradient at
+any point through the shared `Locator`), and `CoastTensor` gives `Θ` at the
+quadrature points of every multigrid level and of the coast's faces. The
+locator and the function use transformation objects of their own: MFEM's
+`Mesh::GetElementTransformation(i)` hands out one shared object, which the
+assembly asking for `Θ` is holding, and borrowing it corrupted the
+assembly wherever a quadrature point was not in the sea (on the whole torus
+it changed the stiffness by 30%). A prior refuses a coast tensor on the
+extension, which has no coast, and refuses a build in which the tensor met
+a point of the sea it could not locate. Over the main map's coasts the
+along-shore length 2 km offshore ranges from 125 km (in the strait, where
+`L_c |∇ψ|` is about 0.35) to 333 km (south of the island, where it is
+about 1.4); 250 km is its value at a straight coast. The coastal condition is Robin, with the rule above unchanged
+(the cross-shore length at the coast is `ℓ`). The variance is held near
+`σ²` by a weight on the factor, `L = η P_w A^{-α}` with `P_w = M⁻¹ M_w` the
+`L²` projection of multiplication by `w = (det Θ)^{1/4} / ℓ`, its adjoint
+`η A^{-α} M⁻¹ M_w M⁻¹ Rᵀ G`, and the covariance `L L*` (twice a factor's
+solves and two mass solves): exact for constant `Θ` (against the unweighted
+prior with a constant tensor, `5e-11`), and where `Θ` changes within a
+correlation distance not: well offshore (`ψ < 0.45`) the coast-following
+prior's exact variance over `σ²` runs from 0.85 to 0.99, median 0.94,
+against 0.98 to 1.03 for the isotropic prior at the same points.
+
+**What the treatments leave, measured at the quick scale** (`ℓ = 100` km,
+`ν = 5/2`): at a straight coast the variance over `σ²` is 2.000 under
+Neumann, 0 under Dirichlet, 1.000 under the extension (each within `1.5e-4`
+of its image solution, `1e-5` at the full scale), and 0.50 under Robin with
+`c = 0.7`, which damps: the library's rule is set for the operator's first
+power and padding, and for a covariance `A^-(ν+1)` it is not transparent;
+it is kept as it is, and reported. Round the island (radius 130 km) the
+Neumann variance is 1.41 and the Robin 0.83 at the coast, within `3e-4` of
+the library's annulus at the quick scale and `2e-5` at the full (the
+annulus needs more radial modes than its default truncation keeps,
+`max_eigenvalue=400`, to be converged to `1e-5`). The extension is
+stationary but for the discretization: its exact variance at 40 random
+points of the main map's sea lies in `[0.9990, 0.9999]`. The extension correlates
+across land: beside the headland, the covariance with a point on its far
+side over the variance is 0.19 under the extension, 0.02 under Robin.
+
+**The land cores** of the blocks are as large as the guard allows
+(`core = 0.85`), so that their cells are not much smaller than the coast's:
+at `core = 0.5` multigrid on the whole torus (the extension's) took 45
+iterations, at 0.85 it takes 28, the sea unchanged at 20. The sea's mesh does
+not depend on the core.
+
+**The annulus's measure** for the island check: `pygeoinf.disk`'s
+`sobolev_measure(order)` is `amplitude² A^-order` in the space's own metric,
+so on an annulus of order two the `L²` covariance `η² A^-(ν+1)` is
+`sobolev_measure(ν − 1, amplitude=η)`.
 
 ## 7. Rational approximations, solvers and threads
 
@@ -533,20 +579,38 @@ written to `results/` (`results/quick/` at the quick scale).
   pointwise standard deviation and the correlation along both axes and a
   diagonal. `check_measure` on a prior.
 - **B, the boundary** (`boundary.py`). Neumann, Dirichlet, extension and
-  Robin: sampled variance maps; exact profiles, normal to a straight coast
-  on the channel-only map against the image series of the strip (Neumann
-  even, Dirichlet alternating), and radially from the island on the
-  island-only map against the library's annulus (inner padding zero;
-  natural condition for Neumann, the Robin coefficients as numbers for
-  Robin); the same profiles on the main map, where the other coasts break
-  the formulas, for comparison. The correlation from a point beside the
-  headland's base under Robin and under extension: round the headland, or
-  straight through it.
-- **C, the coast-following prior** (`anisotropy.py`). The coast potential
-  and `Θ` (as ellipses), draws against isotropic draws, the variance map,
-  and measured correlation along and across the shore at the straight
-  coast, the island, the headland and offshore, against the nominal
-  lengths.
+  Robin: sampled standard-deviation maps on the main map; exact variance
+  profiles (one covariance application a point), normal to a straight
+  coast on the channel-only map against the images (Neumann `1 + ρ(2d)`,
+  Dirichlet `1 − ρ(2d)`, extension 1) and radially from the island on the
+  island-only map against the library's annulus (no inner padding; the
+  natural condition, or the Robin coefficient `c/ℓ − 1/2R` as a number).
+  The covariance with a point beside the west continent's headland under
+  Robin and under the extension, the extension's drawn on the whole torus,
+  land included: round the headland, or straight through it.
+- **C, the coast-following prior** (`anisotropy.py`). `ψ` and `Θ`'s
+  half-distance ellipses; draws of the isotropic and the coast-following
+  Robin priors from the same white noise; the sampled standard deviation;
+  and at four places (30 km off the straight coast, the island and the
+  headland's tip, and the open sea) the distance at which the covariance
+  with the place falls to half its variance, along the shore (the level
+  curve of `ψ` through the place, by arc length; a straight line in the
+  open sea, where `ψ`'s level curves bend towards distant coasts) and
+  across it (straight offshore), for the isotropic Robin prior and the
+  coast-following one, measured the same way. The coast itself shortens an
+  isotropic prior's along-shore distance and lengthens its cross-shore one
+  (207 and 298 km at the straight coast against 233 in the open sea), so the
+  stretch the tensor makes is the coast-following prior's along-shore
+  distance over the isotropic prior's at the same place, compared with the
+  nominal `ℓ_along / ℓ` of `Θ` there. Measured at the quick scale: 1.80
+  against 2.10 at the straight coast, 1.81 against 2.26 at the headland,
+  1.04 against 1.02 in the open sea; round the island the coast-following
+  covariance along the shore never falls to half within 500 km, reaching
+  round to the far side. The field is stretched less than its local `Θ`
+  says: the covariance at a point averages `Θ` over a correlation distance,
+  more than the band is wide. Also the coast-following prior's exact
+  variance well offshore against the isotropic one's, and the range of the
+  along-shore length over the coasts.
 - **D, the posterior** (`posterior.py`). The data over the truth, the
   posterior mean, prior and posterior standard deviation maps, the two
   regional marginals, the low-rank spectrum and its standard deviation

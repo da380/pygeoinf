@@ -9,12 +9,19 @@
 // each power an integer part by repeated solves and a rational part. As
 // operators on the space, Q = Sigma G and L* = eta A^{-alpha} M^{-1} R^T G:
 // both start from the load G x, which a representer already is.
+//
+// With a weight w(x) (a varying Theta changes the pointwise variance by
+// (det Theta)^(-1/2), which w = (det Theta)^(1/4) / l restores), the factor
+// is L = eta R P_w A^{-alpha}, P_w = M^{-1} M_w the L^2 projection of
+// multiplication by w, its adjoint eta A^{-alpha} M^{-1} M_w M^{-1} R^T G,
+// and the covariance L L*.
 #pragma once
 
 #include "fields.hpp"
 
 #include "mfem.hpp"
 
+#include <functional>
 #include <memory>
 #include <vector>
 
@@ -24,7 +31,8 @@ class MaternPrior {
 public:
     MaternPrior(SobolevSpace& space, SobolevSpace& white, const OperatorFamily& family, double eta,
                 int covariance_power, const Rational& covariance_rational, int factor_power,
-                const Rational& factor_rational, const SolveSettings& settings);
+                const Rational& factor_rational, const SolveSettings& settings,
+                std::function<double(double, double)> weight = {});
     MaternPrior(const MaternPrior&) = delete;
     MaternPrior& operator=(const MaternPrior&) = delete;
 
@@ -36,6 +44,7 @@ public:
     Field factor_adjoint(Field& x);
     void set_threads(int threads);
     double eta() const { return eta_; }
+    bool weighted() const { return static_cast<bool>(weighted_mass_); }
 
 private:
     // A load on the space's degrees of freedom to one on the prior's, and
@@ -48,6 +57,8 @@ private:
     SobolevSpace& white_;
     double eta_;
     std::unique_ptr<PowerOperator> covariance_, factor_;
+    // The weighted mass matrix M_w on the prior's domain, if weighted.
+    std::unique_ptr<mfem::SparseMatrix> weighted_mass_;
     std::vector<int> prior_of_space_;  // for each prior dof, the space dof or -1
     std::vector<int> space_of_prior_;  // for each space dof, the prior dof or -1
 };

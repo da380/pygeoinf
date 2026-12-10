@@ -36,6 +36,7 @@ from .rational import fractional_power, identity, operator_top
 
 __all__ = [
     "SeaSpace",
+    "space_of",
     "sobolev_space",
     "lebesgue_space",
     "point_evaluation",
@@ -314,3 +315,20 @@ class PlotGrid:
         """The same for degree-of-freedom values given as an array."""
         grid = self._located.evaluate(np.ascontiguousarray(values, dtype=float))
         return np.where(self._found, grid.reshape(self._found.shape), np.nan)
+
+
+def space_of(
+    domain: Any, scale: Any, /, *, lazy: bool | None = None, part: Any = None
+) -> SeaSpace:
+    """The scale's ``H^s`` of a map's sea, or of another part of it (the
+    whole torus, for a field drawn over land too)."""
+    return sobolev_space(
+        domain.hierarchy,
+        order=scale.space_order,
+        length=scale.space_length,
+        domain=part,
+        lazy=scale.lazy if lazy is None else lazy,
+        rational_rtol=scale.rational_rtol,
+        solver_rtol=scale.solver_rtol,
+        threads=scale.threads,
+    )

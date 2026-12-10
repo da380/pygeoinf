@@ -1,5 +1,7 @@
 #include "prior.hpp"
 
+#include "layout.hpp"
+
 #include <stdexcept>
 
 namespace rf {
@@ -7,7 +9,7 @@ namespace rf {
 MaternPrior::MaternPrior(SobolevSpace& space, SobolevSpace& white, const OperatorFamily& family,
                          double eta, int covariance_power, const Rational& covariance_rational,
                          int factor_power, const Rational& factor_rational,
-                         const SolveSettings& settings)
+                         const SolveSettings& settings, std::function<double(double, double)> weight)
     : space_(space), white_(white), eta_(eta) {
     if (!(eta > 0.0)) throw std::invalid_argument("The amplitude eta must be positive.");
     if (covariance_power < 1 || factor_power < 1)
@@ -26,10 +28,30 @@ MaternPrior::MaternPrior(SobolevSpace& space, SobolevSpace& white, const Operato
     for (int d = 0; d < mine.size(); ++d) prior_of_space_[d] = theirs.local[mine.dofs[d]];
     space_of_prior_.resize(theirs.size());
     for (int s = 0; s < theirs.size(); ++s) space_of_prior_[s] = mine.local[theirs.dofs[s]];
-    covariance_ = std::make_unique<PowerOperator>(family, covariance_power, covariance_rational,
-                                                  settings, nullptr);
+    // A weighted prior's covariance is L L*; only an unweighted one has its
+    // own covariance operator.
+    if (!weight)
+        covariance_ = std::make_unique<PowerOperator>(family, covariance_power,
+                                                      covariance_rational, settings, nullptr);
     factor_ = std::make_unique<PowerOperator>(family, factor_power, factor_rational, settings,
                                               nullptr);
+    if (weight) {
+        // M_w on the prior's domain at the finest level.
+        mfem::FiniteElementSpace& fes = hierarchy.space(fine);
+        mfem::Mesh& mesh = *fes.GetMesh();
+        mfem::Array<int> marker(mesh.attributes.Max());
+        marker = 0;
+        marker[SEA - 1] = 1;
+        if (family.domain() == Domain::Torus && marker.Size() >= LAND) marker[LAND - 1] = 1;
+        mfem::FunctionCoefficient coefficient(
+            [&weight](const mfem::Vector& x) { return weight(x(0), x(1)); });
+        mfem::BilinearForm form(&fes);
+        form.AddDomainIntegrator(new mfem::MassIntegrator(coefficient), marker);
+        form.Assemble(0);
+        form.Finalize(0);
+        std::unique_ptr<mfem::SparseMatrix> full(form.LoseMat());
+        weighted_mass_ = submatrix(*full, mine, mine);
+    }
 }
 
 mfem::Vector MaternPrior::load_to_prior(const mfem::Vector& load) const {
@@ -47,11 +69,15 @@ mfem::Vector MaternPrior::values_to_space(const mfem::Vector& values) const {
 }
 
 void MaternPrior::set_threads(int threads) {
-    covariance_->set_threads(threads);
+    if (covariance_) covariance_->set_threads(threads);
     factor_->set_threads(threads);
 }
 
 Field MaternPrior::covariance(Field& x) {
+    if (weighted_mass_) {
+        Field w = factor_adjoint(x);
+        return factor(w);
+    }
     mfem::Vector u;
     covariance_->apply_load(load_to_prior(space_.load(x)), u);
     u *= eta_ * eta_;
@@ -61,13 +87,24 @@ Field MaternPrior::covariance(Field& x) {
 Field MaternPrior::factor(Field& w) {
     mfem::Vector u;
     factor_->apply_values(white_.values(w), u);
+    if (weighted_mass_) {
+        mfem::Vector load(u.Size());
+        weighted_mass_->Mult(u, load);
+        white_.mass_solver().solve(load, u);
+    }
     u *= eta_;
     return space_.from_values(values_to_space(u));
 }
 
 Field MaternPrior::factor_adjoint(Field& x) {
     mfem::Vector u;
-    factor_->apply_load(load_to_prior(space_.load(x)), u);
+    mfem::Vector load = load_to_prior(space_.load(x));
+    if (weighted_mass_) {
+        mfem::Vector v;
+        white_.mass_solver().solve(load, v);
+        weighted_mass_->Mult(v, load);
+    }
+    factor_->apply_load(load, u);
     u *= eta_;
     return white_.from_values(u);
 }

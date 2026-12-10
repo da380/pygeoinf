@@ -3,6 +3,7 @@
 // a domain and their vectors, Matern priors and point evaluation, bound with
 // nanobind. Arrays cross as NumPy arrays of a domain's degrees of freedom; a
 // space's vectors are opaque Field objects that only the space reads.
+#include "core/coast.hpp"
 #include "core/fields.hpp"
 #include "core/hierarchy.hpp"
 #include "core/layout.hpp"
@@ -281,6 +282,12 @@ NB_MODULE(mfemfields, m) {
                  return outlines(self.mesh(level), samples);
              },
              "level"_a, "samples"_a = 5)
+        .def("dofs",
+             [](const rf::Hierarchy& self, int level, rf::Domain domain) {
+                 check_level(self, level);
+                 return self.subset(level, domain).dofs;
+             },
+             "level"_a, "domain"_a, "The full indices of a domain's degrees of freedom, sorted.")
         .def("dof_positions",
              [](const rf::Hierarchy& self, int level, rf::Domain domain) {
                  check_level(self, level);
@@ -295,7 +302,8 @@ NB_MODULE(mfemfields, m) {
         .def("__init__",
              [](rf::OperatorFamily* self, const rf::Hierarchy& hierarchy, rf::Domain domain,
                 double length, bool robin, double robin_constant,
-                std::optional<std::tuple<double, double, double>> tensor) {
+                std::optional<std::tuple<double, double, double>> tensor,
+                const rf::CoastTensor* coast_tensor) {
                  rf::Coefficients c;
                  c.length = length;
                  c.robin = robin;
@@ -311,10 +319,16 @@ NB_MODULE(mfemfields, m) {
                          t[2] = yy;
                      };
                  }
+                 if (coast_tensor) {
+                     if (tensor) throw std::invalid_argument("Give a tensor or a coast tensor, not both.");
+                     c.tensor = [coast_tensor](double x, double y, double* t) {
+                         coast_tensor->tensor(x, y, t);
+                     };
+                 }
                  new (self) rf::OperatorFamily(hierarchy, domain, c);
              },
              "hierarchy"_a, "domain"_a, "length"_a, "robin"_a = false, "robin_constant"_a = 0.7,
-             "tensor"_a = nb::none(), nb::keep_alive<1, 2>())
+             "tensor"_a = nb::none(), "coast_tensor"_a = nb::none(), nb::keep_alive<1, 2>())
         .def("matrices",
              [](const rf::OperatorFamily& self) {
                  const int fine = self.levels() - 1;
@@ -482,14 +496,18 @@ NB_MODULE(mfemfields, m) {
              [](rf::MaternPrior* self, rf::SobolevSpace& space, rf::SobolevSpace& white,
                 const rf::OperatorFamily& family, double eta, int covariance_power,
                 const rf::Rational& covariance_rational, int factor_power,
-                const rf::Rational& factor_rational, double rtol) {
+                const rf::Rational& factor_rational, double rtol, const rf::CoastTensor* weight) {
+                 std::function<double(double, double)> w;
+                 if (weight) w = [weight](double x, double y) { return weight->weight(x, y); };
                  new (self) rf::MaternPrior(space, white, family, eta, covariance_power,
                                             covariance_rational, factor_power, factor_rational,
-                                            settings_of("multigrid", rtol, 2000, 2));
+                                            settings_of("multigrid", rtol, 2000, 2), w);
              },
              "space"_a, "white"_a, "family"_a, "eta"_a, "covariance_power"_a,
              "covariance_rational"_a, "factor_power"_a, "factor_rational"_a, "rtol"_a = 1e-12,
-             nb::keep_alive<1, 2>(), nb::keep_alive<1, 3>(), nb::keep_alive<1, 4>())
+             "weight"_a = nb::none(), nb::keep_alive<1, 2>(), nb::keep_alive<1, 3>(),
+             nb::keep_alive<1, 4>())
+        .def_prop_ro("weighted", &rf::MaternPrior::weighted)
         .def_prop_ro("eta", &rf::MaternPrior::eta)
         .def("set_threads", &rf::MaternPrior::set_threads, "threads"_a)
         .def("covariance", &rf::MaternPrior::covariance, "x"_a)
@@ -526,6 +544,56 @@ NB_MODULE(mfemfields, m) {
                  return copied(b);
              },
              "y"_a, "The load W^T y.");
+
+    nb::class_<rf::SeaFunction>(m, "SeaFunction")
+        .def("__init__",
+             [](rf::SeaFunction* self, const rf::Hierarchy& hierarchy, const Input& values) {
+                 new (self) rf::SeaFunction(hierarchy, mfem::Vector(wrap(values)));
+             },
+             "hierarchy"_a, "values"_a, nb::keep_alive<1, 2>())
+        .def("evaluate",
+             [](const rf::SeaFunction& self,
+                nb::ndarray<const double, nb::shape<-1, 2>, nb::c_contig, nb::device::cpu> points) {
+                 const std::size_t n = points.shape(0);
+                 double *v, *gx, *gy, *f;
+                 Array value = owned({n}, v), x = owned({n}, gx), y = owned({n}, gy),
+                       found = owned({n}, f);
+                 for (std::size_t p = 0; p < n; ++p)
+                     f[p] = self.evaluate(points.data()[2 * p], points.data()[2 * p + 1], v[p], gx[p],
+                                          gy[p]);
+                 return nb::make_tuple(value, x, y, found);
+             },
+             "points"_a, "(value, d/dx, d/dy, found) at each point.")
+        .def_prop_ro("misses", &rf::SeaFunction::misses);
+
+    nb::class_<rf::CoastTensor>(m, "CoastTensor")
+        .def(nb::init<const rf::SeaFunction&, double, double, double>(), "potential"_a,
+             "length"_a, "along"_a, "band"_a, nb::keep_alive<1, 2>())
+        .def_prop_ro("length", &rf::CoastTensor::length)
+        .def("potential_misses", &rf::CoastTensor::potential_misses,
+             "Points the coast potential has been asked for and could not locate.")
+        .def("tensor",
+             [](const rf::CoastTensor& self,
+                nb::ndarray<const double, nb::shape<-1, 2>, nb::c_contig, nb::device::cpu> points) {
+                 const std::size_t n = points.shape(0);
+                 double* out;
+                 Array result = owned({n, 3}, out);
+                 for (std::size_t p = 0; p < n; ++p)
+                     self.tensor(points.data()[2 * p], points.data()[2 * p + 1], out + 3 * p);
+                 return result;
+             },
+             "points"_a, "Theta's (xx, xy, yy) at each point.")
+        .def("weight",
+             [](const rf::CoastTensor& self,
+                nb::ndarray<const double, nb::shape<-1, 2>, nb::c_contig, nb::device::cpu> points) {
+                 const std::size_t n = points.shape(0);
+                 double* out;
+                 Array result = owned({n}, out);
+                 for (std::size_t p = 0; p < n; ++p)
+                     out[p] = self.weight(points.data()[2 * p], points.data()[2 * p + 1]);
+                 return result;
+             },
+             "points"_a, "(det Theta)^(1/4) / l at each point.");
 
     m.def("solves", &rf::solves, "Conjugate-gradient solves run so far.");
     m.def("reset_solves", &rf::reset_solves);

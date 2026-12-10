@@ -35,6 +35,12 @@ class Scale:
         smoothness: the prior's smoothness nu, above the space's order.
         std: the prior's pointwise standard deviation in the open sea, m.
         robin_constant: c in the Robin coefficient c / l + kappa / 2.
+        samples: draws of each prior for its sampled standard-deviation
+            map; the map's relative error is about 1 / sqrt(2 samples).
+        plot_spacing: the spacing of the grid the maps are drawn on, km.
+        along_length: the coast-following prior's along-shore length at a
+            straight coast, km.
+        coastal_band: the width L_c of the coastal band it follows, km.
     """
 
     name: str
@@ -52,6 +58,10 @@ class Scale:
     smoothness: float
     std: float
     robin_constant: float
+    samples: int
+    plot_spacing: float
+    along_length: float
+    coastal_band: float
 
 
 QUICK = Scale(
@@ -70,5 +80,11 @@ QUICK = Scale(
     smoothness=2.5,
     std=0.1,
     robin_constant=0.7,
+    samples=60,
+    plot_spacing=20.0,
+    along_length=250.0,
+    coastal_band=150.0,
 )
-FULL = dataclasses.replace(QUICK, name="full", refinements=2)
+FULL = dataclasses.replace(
+    QUICK, name="full", refinements=2, samples=150, plot_spacing=10.0
+)

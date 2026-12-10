@@ -21,6 +21,12 @@ treatments differ in:
 - ``"extension"``, the field of the whole torus, continents filled,
   restricted to the sea.
 
+With a coast tensor (``src/coast.py``) in place of ``l^2 I`` the field
+follows the coast; its factor is then ``eta P_w A^-(nu + 1)/2``, ``P_w`` the
+``L^2`` projection of multiplication by ``w = (det Theta)^(1/4) / l``,
+which restores the pointwise variance a varying ``Theta`` changes, and its
+covariance ``L L*``.
+
 The measure is a library ``GaussianMeasure`` on the space, given its
 covariance ``Q = Sigma G`` and its factor ``L = eta A^-(nu + 1)/2`` from
 ``L^2`` of the prior's own domain, whose adjoint is ``eta A^-alpha M^-1 R^T
@@ -43,7 +49,7 @@ from .native import mfemfields as mf
 from .rational import Rational, fractional_power, identity, operator_top
 from .space import SeaSpace, lebesgue_space
 
-__all__ = ["COASTS", "Prior", "matern", "correlation"]
+__all__ = ["COASTS", "Prior", "matern", "prior_of", "correlation", "half_distance"]
 
 COASTS = ("neumann", "robin", "dirichlet", "extension")
 
@@ -98,6 +104,7 @@ def matern(
     std: float,
     coast: str = "robin",
     tensor: tuple[float, float, float] | None = None,
+    coast_tensor: Any = None,
     robin_constant: float = 0.7,
     rational_rtol: float = 1e-9,
     solver_rtol: float = 1e-12,
@@ -115,6 +122,13 @@ def matern(
         tensor: a constant ``Theta`` as ``(xx, xy, yy)`` in km^2, in place of
             ``l^2 I``; ``length`` is then not used, the Robin coefficient's
             length being the cross-shore one, ``sqrt(n.Theta.n)``.
+        coast_tensor: the extension's ``CoastTensor``, in place of ``l^2 I``
+            or a constant tensor, on the sea (not the extension, which has no
+            coast); ``length`` must be the tensor's own. The weight
+            ``(det Theta)^(1/4) / l`` on the factor makes the variance
+            ``std^2`` exactly where ``Theta`` is constant; where it varies
+            within a correlation distance the variance is only near it
+            (part C measures how near).
         robin_constant: ``c`` in the Robin coefficient.
         rational_rtol: the rational approximations' relative error.
         solver_rtol: every solve's relative residual.
@@ -129,6 +143,19 @@ def matern(
     """
     if coast not in COASTS:
         raise ValueError(f"The coast is one of {COASTS}, got {coast!r}.")
+    if coast_tensor is not None:
+        if coast == "extension":
+            raise ValueError(
+                "A coast-following tensor belongs to a field of the sea; the extension "
+                "is a field of the whole torus, with no coast to follow."
+            )
+        if tensor is not None:
+            raise ValueError("Give a constant tensor or a coast tensor, not both.")
+        if abs(float(length) - coast_tensor.length) > 1e-9 * coast_tensor.length:
+            raise ValueError(
+                f"The length {length:g} km is not the coast tensor's own "
+                f"{coast_tensor.length:g} km, which its weight is built on."
+            )
     if not smoothness > space.order:
         raise ValueError(
             f"The smoothness must exceed the space's order {space.order:g} for the "
@@ -147,6 +174,7 @@ def matern(
         "dirichlet": mf.Domain.SEA_INTERIOR,
         "extension": mf.Domain.TORUS,
     }[coast]
+    misses = coast_tensor.potential_misses() if coast_tensor is not None else 0
     family = mf.OperatorFamily(
         space.hierarchy,
         domain,
@@ -154,7 +182,13 @@ def matern(
         robin=coast == "robin",
         robin_constant=float(robin_constant),
         tensor=tensor,
+        coast_tensor=coast_tensor,
     )
+    if coast_tensor is not None and coast_tensor.potential_misses() > misses:
+        raise RuntimeError(
+            f"The coast tensor was asked for {coast_tensor.potential_misses() - misses} "
+            "points of the sea it could not locate, and fell back to l^2 I there."
+        )
     upper = operator_top(family)
     covariance_power, covariance_rational = _power(
         smoothness + 1.0, upper, rational_rtol
@@ -181,6 +215,7 @@ def matern(
         factor_power,
         factor_rational.native(),
         rtol=solver_rtol,
+        weight=coast_tensor,
     )
     native.set_threads(int(threads))
     definite = Traits.SELF_ADJOINT | (
@@ -201,7 +236,12 @@ def matern(
         std=float(std),
         eta=eta,
         upper=upper,
-        covariance_terms=covariance_power + covariance_rational.terms,
+        # A weighted prior's covariance is L L*: two factors and two mass solves.
+        covariance_terms=(
+            covariance_power + covariance_rational.terms
+            if coast_tensor is None
+            else 2 * (factor_power + factor_rational.terms) + 2
+        ),
         factor_terms=factor_power + factor_rational.terms,
         native=native,
         white=white,
@@ -223,3 +263,34 @@ def correlation(distance: Any, /, *, length: float, smoothness: float) -> np.nda
         * kv(smoothness, r[nonzero])
     )
     return out
+
+
+def prior_of(space: SeaSpace, scale: Any, /, **options: Any) -> Prior:
+    """The scale's Matérn prior on a space, any setting overridden by name."""
+    settings = dict(
+        length=scale.length,
+        smoothness=scale.smoothness,
+        std=scale.std,
+        robin_constant=scale.robin_constant,
+        rational_rtol=scale.rational_rtol,
+        solver_rtol=scale.solver_rtol,
+        threads=scale.threads,
+    )
+    settings.update(options)
+    return matern(space, **settings)
+
+
+def half_distance(*, length: float, smoothness: float) -> float:
+    """The distance at which the Matérn correlation falls to one half, km."""
+    from scipy.optimize import brentq
+
+    return float(
+        brentq(
+            lambda r: correlation(np.array([r]), length=length, smoothness=smoothness)[
+                0
+            ]
+            - 0.5,
+            1e-6 * length,
+            50.0 * length,
+        )
+    )

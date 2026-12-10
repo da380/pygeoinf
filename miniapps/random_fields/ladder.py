@@ -40,15 +40,10 @@ from pygeoinf.traits import Traits
 from src import domain as dm
 from src.common import draw_land, frame_map, land_polygons, parse, part_rng, save, tidy
 from src.native import mfemfields as mf
-from src.priors import correlation, matern
+from src.priors import correlation, prior_of
 from src.rational import fractional_power, operator_top
 from src.scale import FULL, QUICK, Scale
-from src.space import (
-    lebesgue_space,
-    point_evaluation,
-    point_norms,
-    sobolev_space,
-)
+from src.space import lebesgue_space, point_evaluation, point_norms, space_of
 
 # Open-water points of the main map, for the data-space product.
 OPEN_WATER = (
@@ -75,32 +70,6 @@ def _tensor(long: float, short: float, angle: float) -> tuple[float, float, floa
     yy = long**2 * s * s + short**2 * c * c
     xy = (long**2 - short**2) * c * s
     return (xx, xy, yy)
-
-
-def _space(domain: dm.Domain, scale: Scale, /, *, lazy: bool | None = None) -> Any:
-    return sobolev_space(
-        domain.hierarchy,
-        order=scale.space_order,
-        length=scale.space_length,
-        lazy=scale.lazy if lazy is None else lazy,
-        rational_rtol=scale.rational_rtol,
-        solver_rtol=scale.solver_rtol,
-        threads=scale.threads,
-    )
-
-
-def _prior(space: Any, scale: Scale, /, **options: Any) -> Any:
-    settings = dict(
-        length=scale.length,
-        smoothness=scale.smoothness,
-        std=scale.std,
-        robin_constant=scale.robin_constant,
-        rational_rtol=scale.rational_rtol,
-        solver_rtol=scale.solver_rtol,
-        threads=scale.threads,
-    )
-    settings.update(options)
-    return matern(space, **settings)
 
 
 def _rays(centre: tuple[float, float], /) -> tuple[np.ndarray, np.ndarray]:
@@ -163,8 +132,8 @@ def run(scale: Scale, /, *, outdir: pathlib.Path) -> dict:
     results["mesh"] = dict(ratio=ratio, coast_error=coast_error)
 
     # The space and the prior on the main map.
-    space = _space(main, scale)
-    prior = _prior(space, scale, coast="robin")
+    space = space_of(main, scale)
+    prior = prior_of(space, scale, coast="robin")
     print(
         f"  space: {space.description}; prior: Robin, l = {scale.length:g} km, nu = "
         f"{scale.smoothness:g}, spectrum in [1, {prior.upper:.4g}], {prior.covariance_terms} "
@@ -200,8 +169,8 @@ def run(scale: Scale, /, *, outdir: pathlib.Path) -> dict:
 
     # White noise and the prior's moments, on a small bare torus.
     small = dm.build(dm.bare_layout(scale, cells=8), scale, refinements=0)
-    small_space = _space(small, scale)
-    small_prior = _prior(small_space, scale, coast="neumann")
+    small_space = space_of(small, scale)
+    small_prior = prior_of(small_space, scale, coast="neumann")
     noise = testing.check_white_noise(small_space, rng=rng, samples=4000, rtol=0.15)
     moments = testing.check_measure(
         small_prior.measure, rng=rng, samples=3000, rtol=0.15
@@ -271,7 +240,7 @@ def run(scale: Scale, /, *, outdir: pathlib.Path) -> dict:
             dm.bare_layout(scale, cells=BARE_CELLS), scale, refinements=refinements
         )
         h = 100.0 / 2**refinements
-        sobolev = _space(bare, scale)
+        sobolev = space_of(bare, scale)
         lebesgue = lebesgue_space(bare.hierarchy)
         rows.append(
             (
@@ -285,7 +254,7 @@ def run(scale: Scale, /, *, outdir: pathlib.Path) -> dict:
             ("isotropic", None),
             ("anisotropic", _tensor(*ANISOTROPY)),
         ):
-            bare_prior = _prior(sobolev, scale, coast="neumann", tensor=tensor)
+            bare_prior = prior_of(sobolev, scale, coast="neumann", tensor=tensor)
             column = _covariance_column(bare_prior.measure, evaluation)
             if name not in exact:
                 theta = tensor or (scale.length**2, 0.0, scale.length**2)
@@ -321,8 +290,8 @@ def run(scale: Scale, /, *, outdir: pathlib.Path) -> dict:
     # What the shortcut saves: one data-space product, both ways.
     costs = {}
     for lazy in (True, False):
-        lazy_space = _space(main, scale, lazy=lazy)
-        lazy_prior = _prior(lazy_space, scale, coast="robin")
+        lazy_space = space_of(main, scale, lazy=lazy)
+        lazy_prior = prior_of(lazy_space, scale, coast="robin")
         evaluation = point_evaluation(lazy_space, OPEN_WATER)
         mf.reset_solves()
         clock = time.perf_counter()
