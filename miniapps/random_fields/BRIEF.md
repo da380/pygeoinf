@@ -1,8 +1,9 @@
 # Brief: Gaussian random fields on a coastal domain, through MFEM
 
-The plan for `miniapps/random_fields/`, agreed before any code. It is a
-working document for whoever builds the app, and it is not committed: the
-app's README and IMPLEMENTATION.md replace it when the app is complete.
+The plan for `miniapps/random_fields/`, agreed before any code and kept
+current as the app is built. It is a working document for whoever builds
+the app; the app's README and IMPLEMENTATION.md replace it when the app is
+complete.
 
 ## 1. The app
 
@@ -102,21 +103,45 @@ closed basin and none along either an open torus; the code must not assume
 the channel.
 
 **Continents by a block map** (the cubed-sphere construction, applied to a
-square). Each continent, and the island, owns a square block of design
-cells and starts as a smaller square of land cells inside it. With the
-geometry raised to cubic, one smooth map is applied to every node: in each
-block's square-radius coordinate, the inner land core is fixed, the edge of
-the land square goes onto a star-shaped coast `r(θ)` (a circle, an ellipse,
-or a few Fourier terms), and the map blends to the identity at the block's
-edge, so that the background mesh and the periodic seams are untouched.
-Blocks do not overlap. A guard computes the smallest Jacobian determinant
-over every element's quadrature points and refuses a map that folds or
-nearly folds an element, naming the block.
+square). Each continent, and the island, owns a square block of `n × n`
+design cells, meshed as an O-grid: a land core of `n × n` Cartesian cells,
+four land panels and four sea panels, the panels meeting along the block's
+diagonals, `n` cells along each panel and as many layers across as asked
+for. The land panels' outer edge is the coast. With the geometry raised to
+cubic, one map is applied to every node: in each panel, by square radius
+`s` and the panel's parameter, the core is fixed, the coast level goes onto
+a star-shaped coast `r(θ)` (a radius and Gaussian bumps) at the
+equiangular angle of the parameter, and the map blends linearly in `s` to
+the identity at the block's edge, so that the background mesh and the
+periodic seams are untouched. The map is smooth inside every panel, and
+every coast vertex has two land and two sea elements about it. (A square of
+land cells mapped onto a smooth coast does not work: each land corner cell
+would have two edges on the coast, meeting at a straight angle.) Blocks do
+not overlap and may not cross a seam; a block may share an edge with a land
+row.
 
-**The hierarchy.** The map is applied on the coarse level (the design grid,
-cubic geometry) and the finer levels come by uniform refinement, which the
-multigrid needs. The coast is then the coarse level's cubic curve; that is
-the coast of the problem.
+**Periodic by construction.** The mesh is made periodic by identifying
+each vertex on the rectangle's east or north edge with its partner on the
+west or south edge, read from the vertex table: MFEM's own
+`CreatePeriodicVertexMapping` looks only at boundary elements' vertices,
+and the mesh is built without boundary elements. A bare torus of `nx × ny`
+cells has `nx · ny` linear and `4 nx · ny` quadratic degrees of freedom,
+and the shifted solve matches the Fourier solution on it at `h⁴`.
+
+**Two guards** refuse a coarse mesh, naming the block: the smallest ratio
+of an element's Jacobian determinant to its mean, at Gauss-Lobatto points
+(`min_quality`, default 0.05), and the largest distance between the mesh's
+coast and the curve it follows, sampled along every coast face strictly
+inside a block (`max_coast_error`, default a hundredth of a design cell).
+The second catches a bump too narrow for the design cells, which the first
+does not: the cubic coast then misses the curve without folding anything,
+and the Robin term's curvature, taken from the curve, would no longer
+belong to the mesh's coast.
+
+**The hierarchy.** The map is applied on the coarse mesh, cubic geometry;
+the levels are linear elements on it, the working order on it, then the
+working order on each uniform refinement, which keeps the cubic coast.
+That cubic curve is the coast of the problem.
 
 **The map's features** (shapes and positions are the builder's, within the
 guard; a starting point follows):
@@ -127,11 +152,17 @@ guard; a starting point follows):
   coast, a strait narrower than a correlation distance;
 - a circular island in open water.
 
-Starting point: `Lx × Ly = 3200 × 2000` km, design cells of 100 km, the
-land strip 400 km across the seam (sea from `y = 200` to `y = 1800`); the
-west continent's block about `[200, 1200] × [500, 1500]`, the island's about
-`[1400, 1800] × [800, 1200]` with radius 120 to 150 km, the east
-continent's about `[2000, 3000] × [800, 1800]`.
+The map as built: `Lx × Ly = 3200 × 2000` km, design cells of 100 km, the
+land strip 400 km across the seam (land rows 0, 1, 18, 19; sea from
+`y = 200` to `y = 1800`); the west continent in the block
+`[100, 1300] × [400, 1600]`, radius 320 km with a headland (+140 km at
+`-0.35π`, width 0.3) and a bay (-110 km at `0.6π`, width 0.45); the island
+in `[1400, 1800] × [800, 1200]`, radius 130 km; the east continent in
+`[1800, 3000] × [600, 1800]`, its block's top edge on the north coast,
+radius 380 km with +120 km at `π/2` (width 0.5), leaving a 100 km strait.
+The coarse mesh has 1168 elements, worst Jacobian ratio 0.39, coast error
+9 m. The bay and the headland are gentle; part B may sharpen them within
+the guards and Robin positivity.
 
 **Robin positivity** (section 6): the Robin coefficient `c/ℓ + κ/2` falls
 where the sea wraps round land (`κ < 0`), so every convex land feature
@@ -304,13 +335,29 @@ the library's Lanczos `operator_power` on the same operator.
 **Each term is a shifted solve** of `(1 + b) M + K_Θ` (plus the Robin
 boundary term, or with the Dirichlet degrees of freedom eliminated), all
 symmetric positive definite. The solver is conjugate gradients
-preconditioned by MFEM's geometric multigrid on the refinement hierarchy:
-partial assembly, Chebyshev smoothing, a small dense coarse solve by MFEM's
-own LU. One operator, multigrid and solver per shift, every work vector
-allocated at setup. Tight tolerance (default `1e-12`, an option): an adjoint
-holds only as well as the solves. Fallback if multigrid fails on the
-periodic curved hierarchy: Jacobi-preconditioned conjugate gradients, then
-a direct factorization (Eigen's headers through the install script).
+preconditioned by MFEM's `Multigrid` on the hierarchy's levels: each
+level's `(1 + b) M + K` assembled as a sparse matrix (quadratic elements in
+two dimensions, where assembly costs no more than partial assembly, and the
+matrices are read-only and shared safely by threads), the prolongations
+assembled once and restricted to the domain, Chebyshev smoothing of order
+2, V(1,1), and a dense Cholesky coarse solve by MFEM. One operator,
+multigrid and solver per shift, every work vector allocated at setup. Tight
+tolerance (default `1e-12`, an option): an adjoint holds only as well as
+the solves. Jacobi-preconditioned conjugate gradients remain as an option.
+
+Measured at stage 1 on the main map, `ℓ = 100` km, to a true relative
+residual of `1e-12`, one thread:
+
+| shift | sea, quick (8797 dofs) | sea, full (34493) | torus, full (74752) | Jacobi, sea, full |
+|---|---|---|---|---|
+| 0 | 24 iterations, 12 ms | 29, 63 ms | 56, 330 ms | 527, 147 ms |
+| 1e2 | 13, 7 ms | 20, 45 ms | 42, 246 ms | 77, 21 ms |
+| 1e4 | 11, 6 ms | 10, 25 ms | 10, 63 ms | 29, 8 ms |
+
+Setup per shift is about 25 ms on the sea and 230 ms on the torus (the
+dense coarse factorization of 1168 dofs). The iterations hardly grow with
+refinement on the sea; Jacobi's double, and Jacobi is quicker only at the
+large shifts. Robin and Dirichlet cost the same as Neumann.
 
 **Threads across the shifted solves.** The terms of a rational function are
 independent: an OpenMP loop over them inside each C++ call, the sum taken
@@ -320,7 +367,11 @@ keeping MFEM's lazily built tables and allocations out of it; MFEM is built
 thread safe with OpenMP. The thread count is `--threads` (default: the
 OpenMP default); the test suite's `threadpoolctl` cap reaches OpenMP. Calls
 into the backend are one at a time (a lock), and the app leaves the
-library's `n_jobs` at one: one level of parallelism, never nested.
+library's `n_jobs` at one: one level of parallelism, never nested. Measured
+on 16 shifts from 0.02 to 5e4, bit for bit at every count: 0.14 s on one
+thread and 0.06 s on four at the quick scale; 0.73 s on one, 0.38 s on
+four and 0.41 s on eight at the full scale. Sparse products are limited by
+memory bandwidth, so about four threads is the useful most on a laptop.
 
 **Count solves.** Every part prints its wall time and the number of shifted
 solves it ran, as the `mfem` app prints MFEM solves.
@@ -349,8 +400,24 @@ pinned MFEM locally with the options the apps need.
 
 **`miniapps/random_fields/build.py`** as in `cpp_backend`: CMake and
 nanobind in a scratch directory, `find_package(MFEM)` from the install
-prefix, the module copied into `src/`; `--check` reports whether it
-imports. Without MFEM installed it says to run `install_mfem.py`.
+prefix, the module copied into `src/`; `--check` imports it in a separate
+interpreter. Without a suitable MFEM it says why. OpenMP is compiled in
+only against an MFEM built thread safe with OpenMP; otherwise the solves
+run one at a time.
+
+The install script reads and checks an MFEM it did not build (at
+`--prefix` or `PYGEOINF_MFEM_DIR`) and never builds over it; its report
+refuses an MFEM older than 4.10, without exceptions, in single precision,
+or parallel when serial is asked for.
+
+**The Python surface.** The layout's pieces (`Bump`, `Coast`, `Block`,
+`Layout`) are values, built whole by keyword constructors and read back as
+copies. Setup (meshes, hierarchies, operator families, solvers) holds the
+GIL, since MFEM's assembly shares each mesh's transformation objects; only
+solves release it, and each solver and sum takes one call at a time. A
+smoother's eigenvalue estimate starts from a fixed vector, so setup is the
+same however it is reached (MFEM's own estimate seeds C's global random
+generator).
 
 **C++ layout**: a core of sources (mesh and map, spaces and transfers,
 shifted operators and multigrid, rational functions, white noise, point

@@ -31,6 +31,9 @@ CODE_TREES = (
     ROOT / "tests",
 )
 SKIP_DIRS = {"__pycache__"}
+# Third-party sources the mini-apps download and build, which git ignores:
+# not code written against the package.
+EXTERNAL = ROOT / "miniapps" / "external"
 
 
 def source_files() -> list[pathlib.Path]:
@@ -445,6 +448,8 @@ class TestNothingCitesADecision:
 
         for path in sorted(p for tree in CODE_TREES for p in tree.rglob("*")):
             if not path.is_file() or "__pycache__" in path.parts:
+                continue
+            if path.is_relative_to(EXTERNAL):
                 continue
             if path.suffix in (".pyc", ".png", ".pdf", ".npz", ".npy"):
                 continue
