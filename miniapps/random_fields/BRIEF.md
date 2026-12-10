@@ -1,0 +1,509 @@
+# Brief: Gaussian random fields on a coastal domain, through MFEM
+
+The plan for `miniapps/random_fields/`, agreed before any code. It is a
+working document for whoever builds the app, and it is not committed: the
+app's README and IMPLEMENTATION.md replace it when the app is complete.
+
+## 1. The app
+
+Matérn Gaussian random fields built by the SPDE method, as library measures
+on a finite element space of a coastal domain, with MFEM in C++ bound by
+nanobind. The domain is a channel, periodic east to west, with straight
+coasts to north and south, two continents and an island. The space is the
+Sobolev space `H^{5/4}` of the sea, which admits point values and carries
+no boundary condition, backed directly by MFEM with no coordinates. The app
+shows what the SPDE's coastal condition does to a prior and two remedies for
+it, builds a prior whose correlations follow the coast, and answers one
+inverse problem with them, Bayesian only: tide gauges and altimetry tracks
+observing a field read as sea-level anomaly, the posterior, its low-rank
+form, and the evidence across scale, smoothness, anisotropy and coastal
+treatment.
+
+A later app (shallow water, nonlinear with a linear option) will reuse this
+app's mesh and field code; nothing here depends on it.
+
+## 2. Rules for the work
+
+- Work on `develop` in `~/dev/pygeoinf`, uncommitted. Nothing is committed
+  by an agent. Stop at the end of each stage in section 12, run the fast
+  suite and the app's test, report with numbers and figures, and suggest a
+  commit message.
+- Mini-apps are for playing with methods, not production: state limits once,
+  run no unasked tuning sweeps, diagnose at the quick scale before the full
+  one (quick, then one capped middle scale, then full).
+- Priors and noise on function spaces are trace class; no identity
+  covariance on a function space. Isotropic noise on the Euclidean data
+  space is right.
+- `MPLBACKEND=Agg` for every run; nothing is shown on screen.
+- No dates, names, planning or development history in any tracked file:
+  docstrings, comments, README, IMPLEMENTATION.md, tests. Docstrings are
+  self-contained.
+- The library's naming and house rules (`docs/PRINCIPLES.md` section 2):
+  American spelling in identifiers, `expectation`, `max_iterations`, `rng`,
+  `n_jobs`, `solver`; every public function documented and annotated;
+  optional arguments keyword-only.
+- The Laplacian is the positive one, `Δ = −div grad`, in every formula.
+- If the library gets in the way (a refusal, a missing route, a defect),
+  stop and report it; do not change the library from this app without
+  asking.
+- Where a design question arises that this brief does not settle, stop and
+  ask.
+
+**Another agent shares the working tree.** New tutorials are being written
+on `develop` in the same checkout at the same time.
+
+- Touch nothing under `tutorials/`, and no file the other work is editing.
+  Before editing a shared file (`.gitignore`, `miniapps/README.md`), read it
+  again just before the edit, and keep the edit small and additive.
+- Run no git command that changes the working tree or the index: no
+  `stash`, `checkout`, `reset`, `clean`, `restore` or `add`. Read-only git
+  (`status`, `diff`, `log`) is fine.
+- Run the app's own test by path. When the fast suite fails in files this
+  app did not touch, report the failure as the other work's; do not fix it.
+- The machine is shared: build with `--jobs` and run with `--threads` at
+  about half the cores, and say that timings were taken under load.
+
+## 3. Read first
+
+- `miniapps/README.md`: the layout every app follows.
+- `miniapps/mfem/`: `src/hilbert_space.py` (`MfemHilbertSpace`, a
+  `MassWeightedSpace` over a bare dof space: the pattern for this app's
+  space), `src/matrix_space.py` (`matern_measure`: the SPDE measure and its
+  normalisation), and IMPLEMENTATION.md, especially what PyMFEM needed
+  worked around and why solves are tight.
+- `miniapps/cpp_backend/`: `build.py`, `cpp/CMakeLists.txt`,
+  `src/common.py` (the command line built from the scale), `run_all.py`.
+- `miniapps/waveform/cpp/`: a larger C++ extension and its build.
+- `docs/PRINCIPLES.md`, and tutorial 12 (the backend contract and the check
+  ladder).
+- MFEM (`~/dev/mfem` for reading only; the app builds its own): example 26
+  (geometric multigrid, `OperatorChebyshevSmoother`,
+  `FiniteElementSpaceHierarchy`), example 33 and `miniapps/spde`
+  (the fractional SPDE, its normalisation constant), `Mesh::MakeCartesian2D`,
+  `Mesh::MakePeriodic`, `Mesh::SetCurvature`, `Mesh::Transform`, `SubMesh`,
+  `Mesh::FindPoints`, `WhiteGaussianNoiseDomainLFIntegrator`.
+- The library: `pygeoinf.symmetric_space.torus` (`spectral_operator`,
+  `wavevectors`), `pygeoinf.disk` (the annulus, `padding=`, `boundary=`,
+  Robin coefficients as numbers), `pygeoinf.inference.gaussian`
+  (`LinearGaussianInversion`, `log_evidence`,
+  `LowRankGaussianPosterior.from_linear_problem`),
+  `pygeoinf.numerics.functional_calculus.operator_power`, `pygeoinf.testing`
+  (`check_space`, `check_white_noise`, `check_operator`, `check_traits`,
+  `check_measure`).
+
+## 4. The domain and the mesh
+
+**The torus and the map.** A rectangle `Lx × Ly` in kilometres, periodic in
+both directions as a mesh, on a design grid of square cells. Every element
+has an attribute: sea or land. Land along the y-seam, a strip of whole
+design cells either side of it, makes the sea a channel, periodic in x,
+with straight north and south coasts. Land along both seams would make a
+closed basin and none along either an open torus; the code must not assume
+the channel.
+
+**Continents by a block map** (the cubed-sphere construction, applied to a
+square). Each continent, and the island, owns a square block of design
+cells and starts as a smaller square of land cells inside it. With the
+geometry raised to cubic, one smooth map is applied to every node: in each
+block's square-radius coordinate, the inner land core is fixed, the edge of
+the land square goes onto a star-shaped coast `r(θ)` (a circle, an ellipse,
+or a few Fourier terms), and the map blends to the identity at the block's
+edge, so that the background mesh and the periodic seams are untouched.
+Blocks do not overlap. A guard computes the smallest Jacobian determinant
+over every element's quadrature points and refuses a map that folds or
+nearly folds an element, naming the block.
+
+**The hierarchy.** The map is applied on the coarse level (the design grid,
+cubic geometry) and the finer levels come by uniform refinement, which the
+multigrid needs. The coast is then the coarse level's cubic curve; that is
+the coast of the problem.
+
+**The map's features** (shapes and positions are the builder's, within the
+guard; a starting point follows):
+
+- a west continent with a bay (a concave stretch of coast) and a headland
+  about 200 km wide at its base, narrower than the correlation distance;
+- an east continent whose coast comes within about 100 km of the north
+  coast, a strait narrower than a correlation distance;
+- a circular island in open water.
+
+Starting point: `Lx × Ly = 3200 × 2000` km, design cells of 100 km, the
+land strip 400 km across the seam (sea from `y = 200` to `y = 1800`); the
+west continent's block about `[200, 1200] × [500, 1500]`, the island's about
+`[1400, 1800] × [800, 1200]` with radius 120 to 150 km, the east
+continent's about `[2000, 3000] × [800, 1800]`.
+
+**Robin positivity** (section 6): the Robin coefficient `c/ℓ + κ/2` falls
+where the sea wraps round land (`κ < 0`), so every convex land feature
+(the island, the headland's tip) must have a radius of curvature above
+`ℓ / (2c)` for every `ℓ` used, `0.7 · 2 = 1.4`; at `ℓ ≤ 120` km that is
+about 86 km. The prior refuses a negative coefficient anywhere.
+
+**Test maps.** The same machinery builds the maps the exact checks need:
+the bare torus (no land), the channel with no continents (two straight
+coasts only), and the torus with the island alone.
+
+**Units and conventions.** Positions `(x, y)` in km, `x` east, `y` north.
+Plots draw `x` across and `y` up the page, coasts from the analytic shapes.
+
+## 5. The space
+
+**`H^s` of the sea, `s = 5/4`.** The finite element space is continuous
+Lagrange (quadratic by default) on the sea elements, with the inner product
+
+```
+(u, v)_s = (A_s^s u, v)_L2,     A_s = 1 + ℓ_s² Δ   with the natural condition,
+```
+
+`ℓ_s` the space's own length, short (25 km by default): a floor on
+roughness, not a prior's scale. Why this space:
+
+- continuous piecewise polynomials lie in `H^s` only for `s < 3/2` (their
+  kinks across element edges), so the finite element space is a genuine
+  subspace of `H^s` there and of no `H^2`;
+- for `s < 3/2` the natural condition is not felt: the domain of the
+  Neumann operator's power `A_s^{s/2}` is all of `H^s(Ω)` (Grisvard), and
+  the discrete norms are uniformly equivalent to it on finite element
+  spaces (Bramble, Pasciak and Vassilevski, Math. Comp. 2000); the space
+  carries no boundary condition, so every coastal treatment of section 6 is
+  a measure on it;
+- for `s > 1` a value at a point is bounded in two dimensions, at the coast
+  as well (`H^s ⊂ C(Ω̄)`).
+
+`s` is a scale option refused outside `(1, 3/2)`, except `s = 0`, which
+gives `L²` (Gram matrix the mass matrix), used in part A's comparison and
+as the white-noise space of the priors' factors.
+
+**A prior is trace class on `H^s` exactly when `ν > s`** (its covariance
+on the space is of order `ν + 1 − s` against the Laplacian, whose
+eigenvalues grow linearly in two dimensions). Every prior refuses
+`ν <= s`, and says so.
+
+**Backed by MFEM, with no coordinates.** A `HilbertSpace` whose vectors are
+MFEM vectors in a nanobind class that owns its memory, following
+`MfemHilbertSpace` in `miniapps/mfem/src/hilbert_space.py`: a bare dof space
+(dot product, axpy, scale, copy, zero in C++) reweighted through
+`MassWeightedSpace` by a Gram operator and its inverse, each one C++ call:
+
+- the Gram operator `G = M A_s^s` and the Riesz map `G⁻¹`, both rational
+  functions of `A_s` (section 7), built from one rational function, one from
+  its partial fractions and the other from its reciprocal's, so that they
+  are exact inverses to the solves' tolerance and `check_space` does not
+  measure the approximation's error; which of the two is approximated and
+  which inverted is the builder's choice, documented;
+- white noise in the space's own inner product, covariance `G⁻¹`:
+  `A_s^{-s/2} M⁻¹ b` with `b` MFEM's white-noise load (covariance `M`), the
+  power again rational;
+- `is_function_space` true; no component map, so `matrix()` and the
+  library's dense and diagonal routes refuse, and nothing in the app needs
+  them.
+
+**Functionals and operators on it**, each with its adjoint written:
+
+- point evaluation at a list of points: rows of basis-function values, the
+  element and reference coordinates found by `Mesh::FindPoints`; gauges lie
+  on curved coasts, so if `FindPoints` is unreliable there, locate them
+  through the block map's reference coordinates, which are known; the
+  adjoint is the Riesz map of the combined point loads;
+- a regional average over a disc: a load vector by quadrature, its
+  representer one Riesz map;
+- evaluation on a regular plotting grid of sea points, the bridge to arrays
+  for figures.
+
+## 6. The priors
+
+**The SPDE and its conventions.** With `A = 1 − div(Θ grad)` (`Θ = ℓ² I`
+when isotropic) under a coastal condition,
+
+```
+A^{(ν+1)/2} u = η W,     covariance A^{-(ν+1)},   η = σ ℓ √(4πν),
+```
+
+so that in the plane (and on the bare torus, to the torus's wrap-around)
+the pointwise standard deviation is `σ` and the correlation is Matérn,
+`ρ(r) = 2^{1−ν}/Γ(ν) (r/ℓ)^ν K_ν(r/ℓ)`, whose correlation distance is
+about `√(8ν) ℓ`. Check the normalisation against the bare torus rather than
+trusting this line. Integer parts of every exponent are repeated solves;
+only fractional parts are rational (section 7): `ν = 2` and `3` need no
+approximation for the covariance. The factor's domain is the `L²` space of
+the same mesh (`s = 0`), whose white noise is MFEM's load and one mass
+solve. Each measure is a library `GaussianMeasure` given its covariance and
+its covariance factor as operators built from C++ calls; no precision is
+promised (a fractional power's precision is not offered), and the app must
+not need one.
+
+Report every prior by measurement, not only by its parameters: correlation
+functions against the Matérn formula, the distance at which the measured
+correlation falls to one half, draws.
+
+**Coastal treatments**, all on the same mesh:
+
+- **Neumann** (natural): assembled over sea elements only. Variance
+  `σ²(1 + ρ(2d))` at distance `d` from a straight coast, twice the open
+  sea's at the coast; more in a bay, less at a headland or round the
+  island.
+- **Dirichlet**: the coast's degrees of freedom held at zero. Variance
+  `σ²(1 − ρ(2d))`, zero at the coast. A degenerate measure on the space,
+  which is fine.
+- **Extension**: the SPDE on the whole torus, continents filled, restricted
+  to the sea. A covariance in components acts on loads, so the sea's
+  measure is the torus SPDE applied to a load extended by zero over land,
+  then restricted to the sea's degrees of freedom; the torus is never a
+  Hilbert space of the app. Exactly stationary to the coast, and
+  correlated across land.
+- **Robin**: `∂ₙu + (c/ℓ + κ/2) u = 0` on the coast, `c = 0.7` (the
+  library's rule for its disk and ball, `0.7/L ± 1/2r`), `κ` the coast's
+  signed curvature, positive where the sea is locally convex (a bay, the
+  inside of a circle) and negative where it wraps round land (a headland,
+  an island), known analytically from the shapes; zero on the straight
+  coasts. With anisotropy (below), `ℓ` is the cross-shore length, `n·Θn`
+  at the coast. No calibration of `c`: what remains of the distortion is
+  measured and reported. The coast is an interior interface of the full
+  mesh: on a `SubMesh` of the sea it is a boundary and takes a boundary
+  integrator; on the full mesh it needs integrators on interior faces
+  between sea and land. Settle which at stage 1.
+
+Variance normalisation (dividing by a computed pointwise standard
+deviation) is left out: it fixes the variance and not the mirrored
+correlation, and its variance field costs one covariance application per
+point or carries sampling noise.
+
+**The coast-following prior.** A coast potential `ψ` from one multigrid
+solve of `(1 − L_c² Δ) ψ = 0` in the sea with `ψ = 1` on every coast, and
+
+```
+Θ(x) = ℓ² I + λ² (∇^⊥ψ)(∇^⊥ψ)ᵀ,
+```
+
+`∇^⊥ψ` the gradient rotated a right angle, which runs along the coast.
+Near a straight coast `ψ = e^{−d/L_c}`, the along-shore length is
+`√(ℓ² + λ² e^{−2d/L_c} / L_c²)` and the cross-shore length stays `ℓ`;
+offshore `Θ → ℓ² I`. Smooth everywhere: where two coasts' influences meet,
+as in the strait, the gradient shrinks instead of flipping. Parameterised
+by the along-shore length at the coast and `L_c`. The coastal condition is
+Robin, with the rule above unchanged (the cross-shore length at the coast
+is `ℓ`). The white noise is weighted by `(det Θ / ℓ⁴)^{1/4}` to hold the
+variance near `σ²`: exact for constant `Θ`, approximate where `Θ` changes
+within a correlation length, so measured.
+
+## 7. Rational approximations, solvers and threads
+
+**Rational approximations** of `x^{−β}`, `0 < β < 1`, on `[1, Λ]`, by
+SciPy's AAA (`scipy.interpolate.AAA`, SciPy ≥ 1.15) in Python, on
+logarithmically spaced samples; poles, residues, zeros and any constant
+term passed to C++. `Λ` is the top of the operator's spectrum, estimated by
+MFEM's `PowerMethod` with a margin. Guards, each a refusal naming what
+failed: poles real and negative, residues positive, constant term
+non-negative, the largest relative error on a dense logarithmic grid within
+`rational_rtol` (a scale option, default `1e-10`). Measured during
+planning: 13 poles at `Λ = 1e3`, 16 to 17 at `1e4`, 18 to 20 at `1e5`, for
+errors of `1e-10` to `1e-9`, every pole real and negative, every residue
+positive, the zeros real and negative. A second route at the quick scale:
+the library's Lanczos `operator_power` on the same operator.
+
+**Each term is a shifted solve** of `(1 + b) M + K_Θ` (plus the Robin
+boundary term, or with the Dirichlet degrees of freedom eliminated), all
+symmetric positive definite. The solver is conjugate gradients
+preconditioned by MFEM's geometric multigrid on the refinement hierarchy:
+partial assembly, Chebyshev smoothing, a small dense coarse solve by MFEM's
+own LU. One operator, multigrid and solver per shift, every work vector
+allocated at setup. Tight tolerance (default `1e-12`, an option): an adjoint
+holds only as well as the solves. Fallback if multigrid fails on the
+periodic curved hierarchy: Jacobi-preconditioned conjugate gradients, then
+a direct factorization (Eigen's headers through the install script).
+
+**Threads across the shifted solves.** The terms of a rational function are
+independent: an OpenMP loop over them inside each C++ call, the sum taken
+in a fixed order so that the result is the same bit for bit at any thread
+count. The threaded loop only does arithmetic on objects built at setup,
+keeping MFEM's lazily built tables and allocations out of it; MFEM is built
+thread safe with OpenMP. The thread count is `--threads` (default: the
+OpenMP default); the test suite's `threadpoolctl` cap reaches OpenMP. Calls
+into the backend are one at a time (a lock), and the app leaves the
+library's `n_jobs` at one: one level of parallelism, never nested.
+
+**Count solves.** Every part prints its wall time and the number of shifted
+solves it ran, as the `mfem` app prints MFEM solves.
+
+## 8. The MFEM install and the extension
+
+**`miniapps/install_mfem.py`**, beside the apps (shared by design): builds a
+pinned MFEM locally with the options the apps need.
+
+- Source: the MFEM v4.10 release tarball, checked against a pinned SHA-256.
+- Source, build and install under `miniapps/external/`, ignored by git
+  (add it to `.gitignore`). `--prefix` or `PYGEOINF_MFEM_DIR` points
+  elsewhere, including at an existing MFEM if it has the required options,
+  which the script reads from its `config.hpp` and checks.
+- Always on: `MFEM_USE_EXCEPTIONS` (an MFEM error reaches Python as
+  `RuntimeError` instead of aborting the interpreter), `MFEM_USE_OPENMP`
+  with `MFEM_THREAD_SAFE`, static, position-independent, Release, double
+  precision.
+- Off by default: `--lapack`, `--suitesparse`, `--eigen` (headers only),
+  `--mpi` (downloads and builds hypre and METIS; needs an MPI compiler).
+  `--no-openmp` for a compiler without OpenMP (Apple Clang without libomp);
+  the app then runs single-threaded.
+- Re-running is safe: it records its configuration in the prefix and skips
+  a build that matches. `--jobs` for the build.
+- Needs CMake ≥ 3.18 and a C++17 compiler.
+
+**`miniapps/random_fields/build.py`** as in `cpp_backend`: CMake and
+nanobind in a scratch directory, `find_package(MFEM)` from the install
+prefix, the module copied into `src/`; `--check` reports whether it
+imports. Without MFEM installed it says to run `install_mfem.py`.
+
+**C++ layout**: a core of sources (mesh and map, spaces and transfers,
+shifted operators and multigrid, rational functions, white noise, point
+location) in a namespace of its own, separate from the nanobind binding
+file, so that a later app can compile the core into its own module.
+
+## 9. The inference
+
+**The truth** is a draw from the coast-following Robin prior at `ℓ* = 100`
+km, `ν* = 5/2` (fractional, so the rational path is exercised), `σ = 0.1`
+m: a field read as sea-level anomaly.
+
+**The data**, point values in `H^{5/4}`:
+
+- tide gauges at points on the coasts: both straight coasts, every
+  continent, the island, at least one in the bay and one at the headland;
+- altimetry ground tracks: straight, ascending and descending at a fixed
+  angle to the x axis, wrapping in x, evenly spaced, sampled at a fixed
+  spacing along track, sea points only;
+- Gaussian noise, one standard deviation per instrument (`2` cm at gauges,
+  `3` cm on tracks by default), on the Euclidean data space.
+
+**The answers**, Bayesian only, each figure the prior against the
+posterior. The README says once that the app gives the measure answer only,
+because it is an app about priors, and that the `mfem` app shows all three
+answers on a finite element space.
+
+- `LinearGaussianInversion`, matrix-free, the library's default solver.
+- The posterior mean, and the pointwise standard deviation of prior and
+  posterior as sampled maps (with their standard errors), on the plotting
+  grid.
+- Two regional averages, prior against posterior marginals: a disc in the
+  bay, where data are sparse and the coastal treatment matters, and a disc
+  in open water between tracks.
+- The low-rank posterior, `LowRankGaussianPosterior.from_linear_problem`:
+  the spectrum of the prior-preconditioned misfit Hessian (how many
+  directions the data inform; along-track points closer than a correlation
+  distance are largely redundant), and its pointwise standard deviation
+  against the full posterior's. The space has no pointwise product, so
+  pointwise quantities go through point evaluation, not
+  `pointwise_variance_reduction`.
+- The evidence, `log_evidence`, an `Estimate`: over a grid of isotropic
+  Robin priors in `ℓ` and `ν ∈ {3/2, 2, 5/2, 3}`; and at the truth's `ℓ`
+  and `ν`, the coast-following Robin prior (the truth's own family), the
+  isotropic Neumann prior and the extension. The evidence then ranks
+  anisotropy and coastal treatment as well as scale and smoothness. It
+  costs about one data-space application per datum for each prior, which
+  sets the grid and the data count together (section 11).
+
+## 10. Parts
+
+Each a short script with a `main()` and a `run(scale, *, outdir, ...)` that
+`run_all.py` and the test call; figures titled with the app and the part,
+written to `results/` (`results/quick/` at the quick scale).
+
+- **A, the ladder** (`ladder.py`). The mesh with its blocks and coasts, and
+  the Jacobian guard's smallest determinant. `H^{5/4}`: `check_space`, the
+  Riesz consistency, `check_white_noise`; point evaluation's adjoint by
+  `check_operator`. The rational approximations: the guards, the error
+  curves, and the Lanczos second route. The norm of a value at a point
+  under refinement, settling in `H^{5/4}` and growing like `1/h` in `L²`
+  (the same class at `s = 0`). The bare torus against the library's exact
+  periodic-box measure under refinement, isotropic and with a constant
+  anisotropy (the symbol per wavevector through `spectral_operator`): the
+  pointwise standard deviation and the correlation along both axes and a
+  diagonal. `check_measure` on a prior.
+- **B, the boundary** (`boundary.py`). Neumann, Dirichlet, extension and
+  Robin: sampled variance maps; exact profiles, normal to a straight coast
+  on the channel-only map against the image series of the strip (Neumann
+  even, Dirichlet alternating), and radially from the island on the
+  island-only map against the library's annulus (inner padding zero;
+  natural condition for Neumann, the Robin coefficients as numbers for
+  Robin); the same profiles on the main map, where the other coasts break
+  the formulas, for comparison. The correlation from a point beside the
+  headland's base under Robin and under extension: round the headland, or
+  straight through it.
+- **C, the coast-following prior** (`anisotropy.py`). The coast potential
+  and `Θ` (as ellipses), draws against isotropic draws, the variance map,
+  and measured correlation along and across the shore at the straight
+  coast, the island, the headland and offshore, against the nominal
+  lengths.
+- **D, the posterior** (`posterior.py`). The data over the truth, the
+  posterior mean, prior and posterior standard deviation maps, the two
+  regional marginals, the low-rank spectrum and its standard deviation
+  against the full posterior's.
+- **E, the evidence** (`evidence.py`). The `ℓ`, `ν` grid and the three
+  variants at the truth's `ℓ` and `ν`, as a figure and a printed table.
+
+`run_all.py` runs them in order. `tests/test_miniapp_random_fields.py`,
+marked `slow`, skips with a reason when MFEM is not installed or the
+extension not built; it tests the modules piece by piece (the map and its
+guard, the space's checks, the rational guards, the torus check at a small
+size, the thread count's bit-for-bit claim), builds the quick scale through
+the same command line, and runs every part at it.
+
+## 11. Scales
+
+Targets, fixed after measuring at the quick scale (stage 1):
+
+| | quick | full |
+|---|---|---|
+| mesh | quadratic elements, `h = 50` km (about 10k degrees of freedom on the torus) | `h = 25` km (about 40k) |
+| priors | `ℓ ∈ {80, 120}` km | `ℓ ∈ {60, 80, 100, 120}` km |
+| evidence `ν` | `{2, 3}` | `{3/2, 2, 5/2, 3}` |
+| data | about 60: 12 gauges, 4 tracks | about 200: 20 gauges, 8 tracks |
+| run time | under a minute (the test runs it) | a few minutes |
+
+Domain, space (`s = 5/4`, `ℓ_s = 25` km), `σ = 0.1` m, the noise and the
+truth are the same at both scales. Every field of the scale is an option of
+its own name (`--noise-gauge`, `--space-length`, `--evidence-lengths`, ...),
+with `--quick` or `--full` choosing the preset, `--outdir`, and `--threads`;
+one seed, one generator per part. The quick scale's `ℓ` resolves to about
+three nodes a length; the torus check reports the discretization error that
+leaves.
+
+## 12. Order of work
+
+Each stage ends with a stop and a report; each gets an independent review
+(build, break-it review against its own brute-force references, fix)
+before the next starts.
+
+1. **Install and the core.** `install_mfem.py`; `build.py` and the CMake
+   file; a binding that builds the mesh with its map and guard, the
+   hierarchy, the sea's restriction and one shifted multigrid solve, with
+   threads. Verify first, with the fallbacks named in sections 6 and 7:
+   - a multigrid hierarchy on a periodic, curved mesh;
+   - sea-only assembly: `SubMesh` of a periodic parent, or attribute
+     markers with land-only degrees of freedom eliminated; the Robin term
+     on the coast in whichever is chosen;
+   - partial assembly with a matrix coefficient (the anisotropic torus
+     check will catch it, but try it here);
+   - threads bit for bit against one thread;
+   - an MFEM error arriving as `RuntimeError`.
+
+   Measure iterations and time per solve at the quick scale against
+   Jacobi-preconditioned conjugate gradients, and propose the scales'
+   numbers from the measurements.
+2. **The space and part A.** The space, the rational functions, the ladder,
+   the torus checks.
+3. **The priors, parts B and C.**
+4. **The inference, parts D and E.**
+5. **The app complete.** `run_all.py`, the test, README (brief: what the
+   app is, how to build and run it, the numbers at the full scale) and
+   IMPLEMENTATION.md (how it uses the library, in the order of the other
+   apps' implementation documents); the entry in `miniapps/README.md`'s
+   table and a paragraph on `install_mfem.py` there; one full-scale run.
+
+## 13. Out of scope
+
+- Point and set answers.
+- MPI (the install script's `--mpi` keeps the route open for later).
+- A nonlinear observation, MAP, or the Laplace approximation.
+- Variance normalisation, varying smoothness, calibrating the Robin
+  constant.
+- The shallow-water model and anything of the assimilation package.
+- Changes to the library.

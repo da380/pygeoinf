@@ -40,7 +40,17 @@ the two agree.
 | 13 | `13_ray_tomography.py` | nonlinear ray tomography on a function space: the travel-time operator and the rays it bends, its derivative and the sensitivity kernels of its adjoint, its Hessian action with the ray's response inside, and the inverse problem by gradients and by Newton steps against straight-ray tomography | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/da380/pygeoinf/blob/main/tutorials/notebooks/13_ray_tomography.ipynb) |
 | 14 | `14_one_problem_three_answers.py` | one linear problem answered as a point with its error budget, a measure under a prior distribution and a set under a prior bound, the three compared on the same properties against a known truth; then the same pattern on nonlinear ray tomography | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/da380/pygeoinf/blob/main/tutorials/notebooks/14_one_problem_three_answers.ipynb) |
 | 15 | `15_dynamical_system.py` | a pendulum's length and damping from readings of its angle: an ODE solver wrapped as a forward operator, its derivative from the sensitivity equations and a refusal of models it cannot integrate; the mode, the Laplace approximation and chains checked against the exact posterior; and why a longer record narrows the answer and fills the misfit with valleys | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/da380/pygeoinf/blob/main/tutorials/notebooks/15_dynamical_system.ipynb) |
+| 16 | `16_linear_assimilation.py` | a damped wave on a sphere observed as it evolves: a system, its process error and observations given as a list, one carrying its own solver; the forecast of a measure and a simulated record; the whole record as one inverse problem, and the Kalman filter and smoother that reach its posterior one observation at a time; why the covariance representation has no default, why the solver is set here, and the evidence computed only when asked for | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/da380/pygeoinf/blob/main/tutorials/notebooks/16_linear_assimilation.ipynb) |
+| 17 | `17_nonlinear_filters.py` | filters for a nonlinear system, on Lorenz-96: the ensemble Kalman filter in its two forms, the spread a finite ensemble loses and inflation, the noise a small ensemble sees at a distance and localization; the particle filter's weights, how they collapse as the data at one analysis grow, and why a record that holds the state undoes them | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/da380/pygeoinf/blob/main/tutorials/notebooks/17_nonlinear_filters.ipynb) |
 
 ## What they need
 
-Every tutorial needs only the core library.
+Every tutorial needs only the core library except tutorial 16, which works
+on a sphere and needs the `sphere` extra: pyshtools for the space and
+cartopy for its maps.
+
+```
+poetry install --extras sphere
+```
+
+The notebooks install it on Colab.
