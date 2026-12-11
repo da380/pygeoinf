@@ -35,7 +35,16 @@ pytestmark = pytest.mark.slow
 SEA = pathlib.Path(__file__).resolve().parents[1] / "miniapps" / "sea"
 
 # The shared modules, loaded as the apps load them, into a package ``src``.
-MODULES = ("native", "domain", "rational", "space", "priors", "coast", "places")
+MODULES = (
+    "native",
+    "domain",
+    "rational",
+    "space",
+    "priors",
+    "coast",
+    "places",
+    "water",
+)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -345,6 +354,20 @@ class TestTheShallowWater:
         # Second order: a hundredfold fall for each tenfold step.
         assert all(b < 0.02 * a for a, b in zip(remainders, remainders[1:]))
 
+    def test_the_derivative_is_exact_at_the_coasts(self, main_water, rng):
+        """The walls' derivative too, through the mirror state."""
+        water, _, u = main_water
+        v = 0.01 * np.abs(u).max() * rng.standard_normal(water.size)
+        jacobian = _sparse(water.gradient(u, sources=True), water.size)
+        remainders = _taylor(lambda w: water.residual(w), jacobian, u, v)
+        assert all(b < 0.02 * a for a, b in zip(remainders, remainders[1:]))
+
+    def test_a_state_of_the_wrong_size_is_refused(self, main_water):
+        water, _, _ = main_water
+        for method in (water.mass, water.energy, water.rate):
+            with pytest.raises(ValueError):
+                method(np.ones(water.size // 2))
+
     def test_mfems_own_rusanov_derivative_is_first_order(self, bare_water, rng):
         """MFEM's RusanovFlux::Grad, assembled by its HyperbolicFormIntegrator,
         is not the derivative of the residual: the remainder falls only in
@@ -363,7 +386,7 @@ class TestTheShallowWater:
         level = water.copy_in(np.full(n, 0.3), np.zeros(n), np.zeros(n))
         assert np.abs(water.rate(level)).max() < 1e-12
 
-    def test_the_coasts_keep_the_mass_and_lose_energy(self, sea, quick, main_water):
+    def test_the_coasts_keep_the_mass_and_lose_energy(self, main_water):
         water, xy, u = main_water
         mass, energy = water.mass(u), water.energy(u)
         after = water.run(u, 30, 60.0)
@@ -387,13 +410,15 @@ class TestTheShallowWater:
         import threading
 
         water, xy, u = main_water
-        wind = (0.2 * np.cos(xy[:, 1] / 300.0), 0.1 * np.sin(xy[:, 0] / 400.0))
+        wind = np.concatenate(
+            [0.2 * np.cos(xy[:, 1] / 300.0), 0.1 * np.sin(xy[:, 0] / 400.0)]
+        )
         starts = [u * (1.0 + 0.1 * k) for k in range(4)]
-        serial = [water.run(s, 10, 60.0, *wind) for s in starts]
+        serial = [water.run(s, 10, 60.0, wind) for s in starts]
         threaded = [None] * len(starts)
 
         def work(k):
-            threaded[k] = water.run(starts[k], 10, 60.0, *wind)
+            threaded[k] = water.run(starts[k], 10, 60.0, wind)
 
         threads = [threading.Thread(target=work, args=(k,)) for k in range(4)]
         for thread in threads:
@@ -401,3 +426,193 @@ class TestTheShallowWater:
         for thread in threads:
             thread.join()
         assert all(np.array_equal(a, b) for a, b in zip(serial, threaded))
+
+
+def _close(first, second):
+    """The difference of two numbers relative to the larger."""
+    return abs(first - second) / max(abs(first), abs(second))
+
+
+@pytest.fixture(scope="module")
+def runs(main_water):
+    """A state, a wind and directions for both, smooth, on the main map."""
+    water, xy, u = main_water
+    n = water.sea_size
+
+    def bump(cx, cy, r):
+        return np.exp(-(((xy[:, 0] - cx) ** 2 + (xy[:, 1] - cy) ** 2) / (2 * r**2)))
+
+    tau = np.concatenate([0.3 * bump(1200, 900, 400), -0.2 * bump(1500, 1000, 500)])
+    du = water.copy_in(0.1 * bump(1000, 600, 80), 3 * bump(1100, 700, 90), np.zeros(n))
+    dtau = np.concatenate([0.05 * bump(1400, 800, 300), 0.04 * bump(1300, 900, 300)])
+    return water, u, tau, du, dtau
+
+
+class TestTheRuns:
+    """The runs and their transposes, over seven steps: not a whole number
+    of the adjoint's checkpoint spacing."""
+
+    STEPS, DT = 7, 60.0
+
+    def test_copying_in_projecting_and_the_balance_have_their_transposes(
+        self, runs, rng
+    ):
+        water, _, _, du, _ = runs
+        n = water.sea_size
+        fields = [rng.standard_normal(n) for _ in range(3)]
+        left = water.copy_in(*fields) @ du
+        assert (
+            _close(
+                left, sum(f @ g for f, g in zip(fields, water.copy_in_transpose(du)))
+            )
+            < 1e-13
+        )
+        projected = water.project(du)
+        assert (
+            _close(
+                sum(p @ f for p, f in zip(projected, fields)),
+                du @ water.project_transpose(*fields),
+            )
+            < 1e-12
+        )
+        qx, qy = water.balance(fields[0])
+        back = water.balance_transpose(fields[1], fields[2])
+        assert _close(qx @ fields[1] + qy @ fields[2], fields[0] @ back) < 1e-12
+
+    def test_the_linear_run_has_its_transpose(self, runs, rng):
+        water, _, _, du, dtau = runs
+        end = water.linear_run(du, self.STEPS, self.DT, dtau)
+        v = rng.standard_normal(water.size) * (np.abs(du) > 0)
+        back, taubar = water.linear_run_transpose(v, self.STEPS, self.DT)
+        assert _close(end @ v, du @ back + dtau @ taubar) < 1e-12
+
+    def test_the_linear_option_is_the_tangent_at_rest(self, runs):
+        water, _, _, du, dtau = runs
+        rest = np.zeros(water.size)
+        _, tangent = water.tangent_run(
+            rest, du, self.STEPS, self.DT, np.zeros_like(dtau), dtau
+        )
+        linear = water.linear_run(du, self.STEPS, self.DT, dtau)
+        assert np.abs(tangent - linear).max() < 1e-12 * np.abs(linear).max()
+
+    def test_the_tangent_is_the_runs_derivative(self, runs):
+        water, u, tau, du, dtau = runs
+        base = water.run(u, self.STEPS, self.DT, tau)
+        _, tangent = water.tangent_run(u, du, self.STEPS, self.DT, tau, dtau)
+        remainders = [
+            np.linalg.norm(
+                water.run(u + eps * du, self.STEPS, self.DT, tau + eps * dtau)
+                - base
+                - eps * tangent
+            )
+            for eps in (1e-1, 1e-2, 1e-3)
+        ]
+        assert all(b < 0.02 * a for a, b in zip(remainders, remainders[1:]))
+
+    def test_the_adjoint_run_is_the_tangent_transposed(self, runs, rng):
+        water, u, tau, du, dtau = runs
+        v = rng.standard_normal(water.size) * (np.abs(u) > 0)
+        for steps in (1, self.STEPS):
+            _, tangent = water.tangent_run(u, du, steps, self.DT, tau, dtau)
+            back, taubar = water.adjoint_run(u, v, steps, self.DT, tau)
+            assert _close(tangent @ v, du @ back + dtau @ taubar) < 1e-12
+
+    def test_two_runs_are_one_run(self, runs):
+        """The wind decays through a run from its value at the start."""
+        water, u, tau, _, _ = runs
+        whole = water.run(u, self.STEPS, self.DT, tau)
+        decay = np.exp(-3 * self.DT / 86400.0)
+        half = water.run(water.run(u, 3, self.DT, tau), 4, self.DT, decay * tau)
+        assert np.abs(whole - half).max() < 1e-12 * np.abs(whole).max()
+
+    def test_tangents_and_adjoints_on_threads_are_the_serial_ones(self, runs):
+        import threading
+
+        water, u, tau, du, dtau = runs
+        work = [
+            lambda: water.tangent_run(u, du, 3, self.DT, tau, dtau),
+            lambda: water.adjoint_run(u, du, 3, self.DT, tau),
+            lambda: water.linear_run(du, 3, self.DT, dtau),
+            lambda: water.linear_run_transpose(du, 3, self.DT),
+        ]
+        serial = [job() for job in work]
+        threaded = [None] * len(work)
+
+        def run(k):
+            threaded[k] = work[k]()
+
+        threads = [threading.Thread(target=run, args=(k,)) for k in range(len(work))]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        for one, other in zip(serial, threaded):
+            one = one if isinstance(one, tuple) else (one,)
+            other = other if isinstance(other, tuple) else (other,)
+            assert all(np.array_equal(a, b) for a, b in zip(one, other))
+
+
+@pytest.fixture(scope="module")
+def state_model(sea, quick, main_water):
+    """The library's state space and propagators on the main map at no
+    refinement, with an isotropic height prior and the wind's."""
+    dm = sea["domain"]
+    main = dm.build(dm.main_layout(quick), quick, refinements=0)
+    space = sea["space"].space_of(main, quick)
+    coast = sea["coast"].coast_field(
+        main.hierarchy, length=100.0, along=250.0, band=150.0
+    )
+    water = sea["water"].Water(
+        main.hierarchy, space, coast.values, sea["water"].Physics()
+    )
+    priors = sea["priors"]
+    height = priors.matern(space, length=100.0, smoothness=2.5, std=0.3)
+    wind = priors.matern(
+        space, length=300.0, smoothness=2.5, std=0.3, coast="extension"
+    )
+    return water, water.initial_measure(height.measure, wind.measure)
+
+
+class TestTheStateSpace:
+    def test_the_linear_propagators_adjoint_is_in_the_states_metric(
+        self, state_model, rng
+    ):
+        water, initial = state_model
+        report = testing.check_operator(
+            water.linear_propagator(3600.0), rng=rng, measure=initial, trials=2
+        )
+        assert report.worst < 1e-9
+
+    def test_the_derivatives_adjoint_is_too(self, state_model, rng):
+        water, initial = state_model
+        x = initial.sample(rng=rng)
+        derivative = water.propagator(3600.0).derivative(x)
+        report = testing.check_operator(derivative, rng=rng, measure=initial, trials=2)
+        assert report.worst < 1e-9
+
+    def test_the_balance_has_its_adjoint(self, sea, state_model, rng):
+        water, _ = state_model
+        height = sea["priors"].matern(
+            water.space, length=100.0, smoothness=2.5, std=0.3
+        )
+        report = testing.check_operator(
+            water.balance(), rng=rng, measure=height.measure, trials=2
+        )
+        assert report.worst < 1e-9
+
+    def test_the_multiplication_has_its_adjoint(self, state_model, rng):
+        water, initial = state_model
+        multiplication = water.multiplication(initial.sample(rng=rng))
+        report = testing.check_operator(
+            multiplication, rng=rng, measure=initial, trials=2
+        )
+        assert report.worst < 1e-9
+
+    def test_the_copied_correlation_is_self_adjoint(self, sea, state_model, rng):
+        water, initial = state_model
+        correlation = sea["priors"].matern(
+            water.space, length=300.0, smoothness=2.5, std=1.0, coast="extension"
+        )
+        copied = water.copies(correlation.measure.covariance)
+        report = testing.check_operator(copied, rng=rng, measure=initial, trials=2)
+        assert report.worst < 1e-9

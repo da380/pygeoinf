@@ -100,8 +100,10 @@ and otherwise None::
 How the covariance is held between steps is asked of the caller and has no
 default (:mod:`.covariance`): as the history of the steps that made it
 (:class:`ExactCovariance`), as a matrix (:class:`DenseCovariance`), or as a
-fixed background plus a departure of low rank (:class:`LowRankCovariance`),
-which with a stationary background never understates the uncertainty.
+background plus a departure of low rank (:class:`LowRankCovariance`),
+which never understates the uncertainty when the background is a stationary
+measure of the system, or the free forecast of the prior
+(:meth:`LowRankCovariance.free_forecast`), carried with the filter.
 
 For a problem that is not linear there are two filters, and neither is
 exact. An :class:`ExtendedKalmanFilter` (:mod:`.extended`) runs the Kalman

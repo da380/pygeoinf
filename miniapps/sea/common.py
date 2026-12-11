@@ -10,6 +10,7 @@ the app whose scale it was given.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import dataclasses
 import inspect
 import os
@@ -17,7 +18,7 @@ import pathlib
 import re
 import sys
 import typing
-from typing import Any, Sequence
+from typing import Any, Iterator, Sequence
 
 os.environ.setdefault("MPLBACKEND", "Agg")
 
@@ -25,8 +26,10 @@ import matplotlib
 
 matplotlib.use("Agg")
 
+import joblib  # noqa: E402
 import matplotlib.pyplot as plt  # noqa: E402
 import numpy as np  # noqa: E402
+import threadpoolctl  # noqa: E402
 
 # The scale's fields that are not command-line options.
 FIXED = frozenset({"name"})
@@ -186,6 +189,19 @@ def output_directory(
         outdir = results / "quick" if quick else results
     outdir.mkdir(parents=True, exist_ok=True)
     return outdir
+
+
+@contextlib.contextmanager
+def on_threads() -> Iterator[None]:
+    """The library's loops on threads, joblib's threading backend, with BLAS
+    and OpenMP held to one thread inside them: the extension's objects
+    cannot be pickled for processes, and a thread pool of BLAS in each of
+    several workers would contend for the cores."""
+    with (
+        joblib.parallel_config(backend="threading"),
+        threadpoolctl.threadpool_limits(limits=1),
+    ):
+        yield
 
 
 def part_rng(seed: int, part: str) -> np.random.Generator:

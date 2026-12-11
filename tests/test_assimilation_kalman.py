@@ -3400,3 +3400,172 @@ class TestWhatIsRefused:
         KalmanFilter(problem, record.prior, covariance=ExactCovariance(), **EXACT)
         with pytest.raises(ValueError, match="no observations"):
             KalmanSmoother(problem, record.prior, covariance=ExactCovariance(), **EXACT)
+
+
+class TestTheFreeForecastBackground:
+    """The free forecast of the prior as the background: carried by the
+    forecasts, it asks for no stationary measure, and the covariance held
+    lies between the exact one and the free forecast whatever the rank."""
+
+    @pytest.fixture(scope="class")
+    def wide(self, sparse_wave):
+        """A prior twice the stationary measure's size, which the system does
+        not leave where it is, and the exact filter from it."""
+        model, problem, prior, data, _ = sparse_wave
+        start = 2.0 * prior
+        exact = KalmanFilter(problem, start, covariance=DenseCovariance(), **EXACT)(
+            data
+        )
+        return model, problem, start, data, exact
+
+    @pytest.mark.parametrize("rank", [1, 3, 6, 11])
+    def test_it_lies_between_the_exact_covariance_and_the_free_forecast(
+        self, wide, rank
+    ):
+        model, problem, start, data, exact = wide
+        low = LowRankCovariance.free_forecast(rank=rank, rng=np.random.default_rng(3))
+        result = KalmanFilter(problem, start, covariance=low, **EXACT)(data)
+        for mine, theirs in zip(
+            result.forecasts + result.analyses, exact.forecasts + exact.analyses
+        ):
+            held = mine.covariance
+            assert isinstance(held, BackgroundPlusLowRank)
+            assert held.rank <= rank
+            assert np.all(held.eigenvalues <= 0.0)
+            assert smallest(mine, theirs) > -ROUNDING
+        # A truncation: something was given up.
+        assert (
+            np.abs(galerkin(result.analyses[-1]) - galerkin(exact.analyses[-1])).max()
+            > 1e-4
+        )
+
+    def test_with_every_datum_held_it_is_the_exact_filter(self, wide):
+        model, problem, start, data, exact = wide
+        low = LowRankCovariance.free_forecast(rank=18, rng=np.random.default_rng(3))
+        result = KalmanFilter(problem, start, covariance=low, **EXACT)(data)
+        space = model.state_space
+        for mine, theirs in zip(
+            result.forecasts + result.analyses, exact.forecasts + exact.analyses
+        ):
+            assert np.abs(galerkin(mine) - galerkin(theirs)).max() < 1e-11
+            assert space.norm(
+                space.subtract(mine.expectation, theirs.expectation)
+            ) < 1e-9 * max(space.norm(theirs.expectation), 1.0)
+        assert abs(result.log_evidence.value - exact.log_evidence.value) < 1e-9
+
+    def test_before_any_datum_the_forecast_is_all_background(self, wide):
+        """The first forecast is the prior carried with the noise and no
+        data: the free forecast itself, with no departure from it."""
+        model, problem, start, data, exact = wide
+        low = LowRankCovariance.free_forecast(rank=2)
+        result = KalmanFilter(problem, start, covariance=low, **EXACT)(data)
+        first = result.forecasts[0]
+        assert first.covariance.rank == 0
+        assert np.abs(galerkin(first) - galerkin(exact.forecasts[0])).max() < 1e-11
+
+    def test_from_a_stationary_prior_it_is_the_stationary_background(self, sparse_wave):
+        model, problem, prior, data, _ = sparse_wave
+        free = LowRankCovariance.free_forecast(rank=6, rng=np.random.default_rng(4))
+        fixed = LowRankCovariance(
+            prior, rank=6, stationary=True, rng=np.random.default_rng(4)
+        )
+        first = KalmanFilter(problem, prior, covariance=free, **EXACT)(data)
+        second = KalmanFilter(problem, prior, covariance=fixed, **EXACT)(data)
+        for one, other in zip(first.analyses, second.analyses):
+            assert np.abs(galerkin(one) - galerkin(other)).max() < 1e-10
+
+    def test_the_background_is_the_free_forecast_at_every_step(self, wide):
+        """The prior carried with the noise and no data, the forecast of a
+        filter that takes none, at every forecast and analysis."""
+        model, problem, start, data, _ = wide
+        low = LowRankCovariance.free_forecast(rank=3, rng=np.random.default_rng(3))
+        result = KalmanFilter(problem, start, covariance=low, **EXACT)(data)
+        free = KalmanFilter(problem, start, covariance=DenseCovariance(), **EXACT)
+        state = free.start()
+        space = model.state_space
+        for time, forecast, analysis in zip(
+            problem.times, result.forecasts, result.analyses
+        ):
+            expected = galerkin(state.forecast(time))
+            for law in (forecast, analysis):
+                background = gi.GaussianMeasure(
+                    space, covariance=law.covariance.background, unsafe=True
+                )
+                assert np.abs(galerkin(background) - expected).max() < 1e-11
+
+    @pytest.mark.parametrize("rank", [6, 18])
+    def test_a_smoother_takes_it(self, wide, rank):
+        """Exact where the rank holds every datum, and never understating
+        where it does not."""
+        model, problem, start, data, _ = wide
+        exact = KalmanSmoother(
+            problem, start, covariance=DenseCovariance(), include_start=True, **EXACT
+        )(data)
+        low = LowRankCovariance.free_forecast(rank=rank, rng=np.random.default_rng(5))
+        smoothed = KalmanSmoother(
+            problem, start, covariance=low, include_start=True, **EXACT
+        )(data)
+        for mine, theirs in zip(smoothed.marginals, exact.marginals):
+            if rank == 18:
+                assert np.abs(galerkin(mine) - galerkin(theirs)).max() < 1e-10
+            else:
+                assert smallest(mine, theirs) > -ROUNDING
+
+    def test_it_is_not_claimed_stationary(self):
+        assert LowRankCovariance.free_forecast(rank=2).is_free_forecast
+        assert "free-forecast" in repr(LowRankCovariance.free_forecast(rank=2))
+
+
+class TestTheReductionFormedFromItsRange:
+    """Where the data are few the reduction is formed from ``P_f H*`` and
+    ``S^-1``, at one application of the forecast covariance a datum: on
+    dense metrics for the state and for the data, where the data space's
+    Gram matrix enters the formula."""
+
+    def test_it_is_the_exact_filter_on_dense_metrics(self, monkeypatch):
+        # The reduction is formed from its range here, never probed.
+        def probed(*_args, **_kwargs):
+            raise AssertionError("the reduction was probed")
+
+        monkeypatch.setattr(LowRankCovariance, "_from_below", probed)
+        rng = np.random.default_rng(21)
+        space = make_dense_metric_space(6)
+        data_space = make_dense_metric_space(2)
+        propagation = 0.8 * np.linalg.qr(rng.standard_normal((6, 6)))[0]
+        system = LinearAutonomousSystem(
+            space,
+            propagator=lambda duration: LinearOperator.from_matrix(
+                space, space, propagation, form="components"
+            ),
+        )
+        observe = LinearOperator.from_matrix(
+            space, data_space, rng.standard_normal((2, 6)), form="components"
+        )
+        error = gi.GaussianMeasure.from_standard_deviation(data_space, 0.3)
+        forward = LinearForwardProblem(observe, error=error)
+        noise = gi.GaussianMeasure.from_standard_deviation(space, 0.2)
+        problem = AssimilationProblem(
+            system,
+            [(t, forward, gi.CholeskySolver()) for t in (1.0, 2.0, 3.0)],
+            process_error=noise,
+        )
+        prior = gi.GaussianMeasure.from_standard_deviation(space, 1.0)
+        data = problem.simulate(prior, rng=rng).data
+        exact = KalmanFilter(problem, prior, covariance=DenseCovariance(), **EXACT)(
+            data
+        )
+        low = KalmanFilter(
+            problem,
+            prior,
+            covariance=LowRankCovariance.free_forecast(rank=6),
+            **EXACT,
+        )(data)
+        for mine, theirs in zip(low.analyses, exact.analyses):
+            assert np.abs(galerkin(mine) - galerkin(theirs)).max() < 1e-10
+            assert (
+                relative(
+                    space.to_components(mine.expectation),
+                    space.to_components(theirs.expectation),
+                )
+                < 1e-10
+            )

@@ -122,7 +122,12 @@ def build(*, jobs: int) -> None:
             raise RuntimeError(f"The build produced no module under {scratch}.")
         DESTINATION.mkdir(exist_ok=True)
         for path in built:
-            shutil.copy(path, DESTINATION / path.name)
+            # Copied beside the old module and renamed over it: a process that
+            # has the old one loaded keeps its file, where a copy in place
+            # would rewrite it under that process.
+            staged = DESTINATION / (path.name + ".new")
+            shutil.copy(path, staged)
+            os.replace(staged, DESTINATION / path.name)
             print(f"copied {path.name} to {DESTINATION}")
 
 

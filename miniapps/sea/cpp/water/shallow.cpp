@@ -24,6 +24,19 @@ void mirror(const mfem::Vector& state, const mfem::Vector& normal, mfem::Vector&
     image(2) -= 2.0 * across * normal(1);
 }
 
+// An element's degrees of freedom, with a transformation object of the
+// caller's: the two-argument overloads write one that the space holds, which
+// concurrent evaluators would share.
+void element_vdofs(const mfem::FiniteElementSpace& space, int e, mfem::Array<int>& vdofs) {
+    mfem::DofTransformation transformation;
+    space.GetElementVDofs(e, vdofs, transformation);
+}
+
+void element_dofs(const mfem::FiniteElementSpace& space, int e, mfem::Array<int>& dofs) {
+    mfem::DofTransformation transformation;
+    space.GetElementDofs(e, dofs, transformation);
+}
+
 }  // namespace
 
 double DepthTable::depth(const mfem::ElementTransformation& T,
@@ -31,11 +44,15 @@ double DepthTable::depth(const mfem::ElementTransformation& T,
     if (T.ElementType == mfem::ElementTransformation::ELEMENT) {
         const int start = element_start.at(T.ElementNo);
         if (start < 0) throw std::logic_error("The depth was asked for on a land element.");
+        if (ip.index < 0 || ip.index >= element_points)
+            throw std::logic_error("The depth was asked for at a point of another rule.");
         return element_depth[start + ip.index];
     }
     if (T.ElementType == mfem::ElementTransformation::FACE) {
         const int start = face_start.at(T.ElementNo);
         if (start < 0) throw std::logic_error("The depth was asked for on a face off the sea.");
+        if (ip.index < 0 || ip.index >= face_points)
+            throw std::logic_error("The depth was asked for at a point of another rule.");
         return face_depth[start + ip.index];
     }
     throw std::logic_error("The depth is tabulated on elements and faces only.");
@@ -43,6 +60,8 @@ double DepthTable::depth(const mfem::ElementTransformation& T,
 
 double ShelfFlux::total_depth(const mfem::Vector& state, double depth) const {
     const double h = depth + state(0);
+    if (std::isnan(h))
+        throw std::runtime_error("The state is not a number: a run became unstable.");
     if (!(h > 0.0))
         throw std::runtime_error("The sea ran dry: a depth of " + std::to_string(h) +
                                  " m, at a depth at rest of " + std::to_string(depth) + " m.");
@@ -125,7 +144,12 @@ void ShelfFlux::ComputeFluxJacobian(const mfem::Vector& state, mfem::ElementTran
 void ShelfFlux::ComputeFluxJacobianDotN(const mfem::Vector& state, const mfem::Vector& normal,
                                         mfem::ElementTransformation& Tr,
                                         mfem::DenseMatrix& JDotN) const {
-    const double H = depth_at(Tr), qx = state(1), qy = state(2);
+    normal_jacobian(state, normal, depth_at(Tr), JDotN);
+}
+
+void ShelfFlux::normal_jacobian(const mfem::Vector& state, const mfem::Vector& normal,
+                                double H, mfem::DenseMatrix& JDotN) const {
+    const double qx = state(1), qy = state(2);
     const double h = total_depth(state, H), g = physics_.gravity;
     const double nx = normal(0), ny = normal(1), qn = qx * nx + qy * ny;
     JDotN.SetSize(EQUATIONS);
@@ -155,15 +179,14 @@ mfem::real_t ExactRusanov::Eval(const mfem::Vector& state1, const mfem::Vector& 
     return lambda;
 }
 
-void ExactRusanov::Grad(int side, const mfem::Vector& state1, const mfem::Vector& state2,
-                        const mfem::Vector& normal, mfem::FaceElementTransformations& Tr,
-                        mfem::DenseMatrix& grad) const {
-    const double H = shelf_.depth_at(Tr);
+void ExactRusanov::derivative(int side, const mfem::Vector& state1, const mfem::Vector& state2,
+                              const mfem::Vector& normal, double H,
+                              mfem::DenseMatrix& grad) const {
     double d1[EQUATIONS], d2[EQUATIONS];
     const double s1 = shelf_.speed(state1, normal, H, d1);
     const double s2 = shelf_.speed(state2, normal, H, d2);
     const double lambda = std::max(s1, s2), length = std::sqrt(normal * normal);
-    shelf_.ComputeFluxJacobianDotN(side == 1 ? state1 : state2, normal, Tr, grad);
+    shelf_.normal_jacobian(side == 1 ? state1 : state2, normal, H, grad);
     grad *= 0.5;
     const double sign = side == 1 ? 1.0 : -1.0;
     for (int i = 0; i < EQUATIONS; ++i) grad(i, i) += sign * 0.5 * lambda * length;
@@ -175,11 +198,58 @@ void ExactRusanov::Grad(int side, const mfem::Vector& state1, const mfem::Vector
         for (int i = 0; i < EQUATIONS; ++i)
             for (int j = 0; j < EQUATIONS; ++j)
                 grad(i, j) += 0.5 * length * (state1(i) - state2(i)) * dlambda[j];
+}
+
+void ExactRusanov::Grad(int side, const mfem::Vector& state1, const mfem::Vector& state2,
+                        const mfem::Vector& normal, mfem::FaceElementTransformations& Tr,
+                        mfem::DenseMatrix& grad) const {
+    derivative(side, state1, state2, normal, shelf_.depth_at(Tr), grad);
     // MFEM's HyperbolicFormIntegrator::AssembleFaceGrad adds the second
-    // side's block with the sign of the first's reversed: it takes from Grad
-    // the derivative with respect to the second state negated.
+    // side's block with the sign of the first's, where the face residual has
+    // the opposite: the derivative it is given for the second side must be
+    // negated for the gradient it assembles to be the residual's.
     if (side == 2) grad.Neg();
 }
+
+namespace {
+
+// A sink that assembles the local matrices into a sparse matrix.
+class Assembled : public MatrixSink {
+public:
+    explicit Assembled(mfem::SparseMatrix& J) : J_(J) {}
+    void add(const mfem::Array<int>& vdofs, const mfem::DenseMatrix& elmat) override {
+        J_.AddSubMatrix(vdofs, vdofs, elmat);
+    }
+
+private:
+    mfem::SparseMatrix& J_;
+};
+
+// A sink that applies the local matrices, or their transposes, to a vector
+// and adds the products to another.
+class Applied : public MatrixSink {
+public:
+    Applied(const mfem::Vector& v, bool transpose, mfem::Vector& out)
+        : v_(v), transpose_(transpose), out_(out) {}
+    void add(const mfem::Array<int>& vdofs, const mfem::DenseMatrix& elmat) override {
+        v_.GetSubVector(vdofs, local_);
+        product_.SetSize(local_.Size());
+        if (transpose_) elmat.MultTranspose(local_, product_);
+        else elmat.Mult(local_, product_);
+        out_.AddElementVector(vdofs, product_);
+    }
+
+private:
+    const mfem::Vector& v_;
+    bool transpose_;
+    mfem::Vector& out_;
+    mfem::Vector local_, product_;
+};
+
+// The three-stage strong-stability-preserving Runge-Kutta step's weights:
+// u1 = u + dt F(u); u2 = 3/4 u + 1/4 (u1 + dt F(u1)); u+ = 1/3 u + 2/3 (u2 + dt F(u2)).
+
+}  // namespace
 
 Evaluator::Evaluator(const ShallowWater& model)
     : model_(model),
@@ -194,8 +264,15 @@ Evaluator::Evaluator(const ShallowWater& model)
     cg_.iterative_mode = false;
 }
 
-void Evaluator::residual(const mfem::Vector& u, const std::vector<double>* wind, bool sources,
-                         mfem::Vector& r) {
+void Evaluator::sea_solve(const mfem::Vector& b, mfem::Vector& x) {
+    x.SetSize(b.Size());
+    x = 0.0;
+    cg_.Mult(b, x);
+    if (!cg_.GetConverged())
+        throw std::runtime_error("A mass solve on the continuous sea space did not converge.");
+}
+
+void Evaluator::residual(const mfem::Vector& u, bool sources, mfem::Vector& r) {
     const mfem::FiniteElementSpace& fes = *model_.dg_space_;
     mfem::Mesh& mesh = model_.mesh_;
     if (u.Size() != fes.GetVSize())
@@ -205,7 +282,7 @@ void Evaluator::residual(const mfem::Vector& u, const std::vector<double>* wind,
     r.SetSize(fes.GetVSize());
     r = 0.0;
     for (int e : model_.sea_elements_) {
-        fes.GetElementVDofs(e, vdofs_);
+        element_vdofs(fes, e, vdofs_);
         u.GetSubVector(vdofs_, elfun_);
         mesh.GetElementTransformation(e, &T_);
         integrator_->AssembleElementVector(*fes.GetFE(e), T_, elfun_, elvect_);
@@ -213,8 +290,8 @@ void Evaluator::residual(const mfem::Vector& u, const std::vector<double>* wind,
     }
     for (int f : model_.interior_) {
         mesh.GetFaceElementTransformations(f, face_, T1_, T2_);
-        fes.GetElementVDofs(face_.Elem1No, vdofs_);
-        fes.GetElementVDofs(face_.Elem2No, vdofs2_);
+        element_vdofs(fes, face_.Elem1No, vdofs_);
+        element_vdofs(fes, face_.Elem2No, vdofs2_);
         both_ = vdofs_;
         both_.Append(vdofs2_);
         u.GetSubVector(both_, elfun_);
@@ -222,11 +299,11 @@ void Evaluator::residual(const mfem::Vector& u, const std::vector<double>* wind,
                                         face_, elfun_, elvect_);
         r.AddElementVector(both_, elvect_);
     }
-    walls(u, r, nullptr);
-    if (sources) source_terms(u, wind, r, nullptr);
+    walls(u, &r, nullptr);
+    if (sources) source_terms(u, &r, nullptr);
 }
 
-void Evaluator::walls(const mfem::Vector& u, mfem::Vector& r, mfem::SparseMatrix* J) {
+void Evaluator::walls(const mfem::Vector& u, mfem::Vector* r, MatrixSink* sink) {
     const mfem::FiniteElementSpace& fes = *model_.dg_space_;
     mfem::Mesh& mesh = model_.mesh_;
     const ExactRusanov& rusanov = *model_.rusanov_;
@@ -237,13 +314,13 @@ void Evaluator::walls(const mfem::Vector& u, mfem::Vector& r, mfem::SparseMatrix
         const int e = sea_first ? face_.Elem1No : face_.Elem2No;
         const mfem::FiniteElement& el = *fes.GetFE(e);
         const int dof = el.GetDof();
-        fes.GetElementVDofs(e, vdofs_);
+        element_vdofs(fes, e, vdofs_);
         u.GetSubVector(vdofs_, elfun_);
         const mfem::DenseMatrix U(elfun_.GetData(), dof, EQUATIONS);
         elvect_.SetSize(dof * EQUATIONS);
         elvect_ = 0.0;
         mfem::DenseMatrix R(elvect_.GetData(), dof, EQUATIONS);
-        if (J) {
+        if (sink) {
             elmat_.SetSize(dof * EQUATIONS);
             elmat_ = 0.0;
         }
@@ -259,11 +336,14 @@ void Evaluator::walls(const mfem::Vector& u, mfem::Vector& r, mfem::SparseMatrix
             mfem::CalcOrtho(face_.Jacobian(), normal);
             if (!sea_first) normal.Neg();
             mirror(s1, normal, s2);
-            rusanov.Eval(s1, s2, normal, face_, fn);
-            mfem::AddMult_a_VWt(-ip.weight, shape, fn, R);
-            if (J) {
-                rusanov.Grad(1, s1, s2, normal, face_, G1);
-                rusanov.Grad(2, s1, s2, normal, face_, G2);
+            if (r) {
+                rusanov.Eval(s1, s2, normal, face_, fn);
+                mfem::AddMult_a_VWt(-ip.weight, shape, fn, R);
+            }
+            if (sink) {
+                const double H = model_.flux_->depth_at(face_);
+                rusanov.derivative(1, s1, s2, normal, H, G1);
+                rusanov.derivative(2, s1, s2, normal, H, G2);
                 // d image / d state: the identity with the transport reflected.
                 const double nn = normal * normal;
                 reflect = 0.0;
@@ -272,9 +352,7 @@ void Evaluator::walls(const mfem::Vector& u, mfem::Vector& r, mfem::SparseMatrix
                     for (int b = 0; b < 2; ++b)
                         reflect(1 + a, 1 + b) =
                             (a == b ? 1.0 : 0.0) - 2.0 * normal(a) * normal(b) / nn;
-                // Grad gives the second side's derivative negated.
                 mfem::Mult(G2, reflect, G);
-                G.Neg();
                 G += G1;
                 for (int c = 0; c < EQUATIONS; ++c)
                     for (int d = 0; d < EQUATIONS; ++d)
@@ -284,13 +362,12 @@ void Evaluator::walls(const mfem::Vector& u, mfem::Vector& r, mfem::SparseMatrix
                                     ip.weight * G(c, d) * shape(i) * shape(j);
             }
         }
-        r.AddElementVector(vdofs_, elvect_);
-        if (J) J->AddSubMatrix(vdofs_, vdofs_, elmat_);
+        if (r) r->AddElementVector(vdofs_, elvect_);
+        if (sink) sink->add(vdofs_, elmat_);
     }
 }
 
-void Evaluator::source_terms(const mfem::Vector& u, const std::vector<double>* wind,
-                             mfem::Vector& r, mfem::SparseMatrix* J) {
+void Evaluator::source_terms(const mfem::Vector& u, mfem::Vector* r, MatrixSink* sink) {
     const mfem::FiniteElementSpace& fes = *model_.dg_space_;
     const Physics& physics = model_.physics_;
     const DepthTable& depth = model_.depth_;
@@ -300,34 +377,32 @@ void Evaluator::source_terms(const mfem::Vector& u, const std::vector<double>* w
     mfem::Vector shape(dof), state(EQUATIONS);
     for (std::size_t n = 0; n < model_.sea_elements_.size(); ++n) {
         const int e = model_.sea_elements_[n];
-        fes.GetElementVDofs(e, vdofs_);
+        element_vdofs(fes, e, vdofs_);
         u.GetSubVector(vdofs_, elfun_);
         const mfem::DenseMatrix U(elfun_.GetData(), dof, EQUATIONS);
         elvect_.SetSize(dof * EQUATIONS);
         elvect_ = 0.0;
         mfem::DenseMatrix R(elvect_.GetData(), dof, EQUATIONS);
-        if (J) {
+        if (sink) {
             elmat_.SetSize(dof * EQUATIONS);
             elmat_ = 0.0;
         }
         const int start = depth.element_start[e];
         for (int k = 0; k < points; ++k) {
             shapes.GetRow(k, shape);
-            U.MultTranspose(shape, state);
             const double w = model_.weight_[n * points + k];
             const double dx = depth.element_dx[start + k] / KM;
             const double dy = depth.element_dy[start + k] / KM;
-            double sx = g * state(0) * dx + f * state(2) - friction * state(1);
-            double sy = g * state(0) * dy - f * state(1) - friction * state(2);
-            if (wind) {
-                sx += (*wind)[2 * (n * points + k)] / physics.density;
-                sy += (*wind)[2 * (n * points + k) + 1] / physics.density;
+            if (r) {
+                U.MultTranspose(shape, state);
+                const double sx = g * state(0) * dx + f * state(2) - friction * state(1);
+                const double sy = g * state(0) * dy - f * state(1) - friction * state(2);
+                for (int i = 0; i < dof; ++i) {
+                    R(i, 1) += w * sx * shape(i);
+                    R(i, 2) += w * sy * shape(i);
+                }
             }
-            for (int i = 0; i < dof; ++i) {
-                R(i, 1) += w * sx * shape(i);
-                R(i, 2) += w * sy * shape(i);
-            }
-            if (J) {
+            if (sink) {
                 const double ds[2][EQUATIONS] = {{g * dx, -friction, f}, {g * dy, -f, -friction}};
                 for (int c = 1; c < EQUATIONS; ++c)
                     for (int d = 0; d < EQUATIONS; ++d)
@@ -337,110 +412,274 @@ void Evaluator::source_terms(const mfem::Vector& u, const std::vector<double>* w
                                     w * ds[c - 1][d] * shape(i) * shape(j);
             }
         }
-        r.AddElementVector(vdofs_, elvect_);
-        if (J) J->AddSubMatrix(vdofs_, vdofs_, elmat_);
+        if (r) r->AddElementVector(vdofs_, elvect_);
+        if (sink) sink->add(vdofs_, elmat_);
     }
 }
 
-void Evaluator::rate(const mfem::Vector& u, const std::vector<double>* wind, mfem::Vector& dudt) {
-    residual(u, wind, true, residual_);
+void Evaluator::rate(const mfem::Vector& u, const mfem::Vector* tau, mfem::Vector& dudt,
+                     double wind_scale) {
+    residual(u, true, residual_);
+    dudt.SetSize(residual_.Size());
+    model_.mass_inverse_matrix_->Mult(residual_, dudt);
+    if (tau) model_.wind_->AddMult(*tau, dudt, wind_scale);
+}
+
+void Evaluator::linearize(const mfem::Vector& u, bool sources, MatrixSink& sink) {
     const mfem::FiniteElementSpace& fes = *model_.dg_space_;
-    dudt.SetSize(u.Size());
-    dudt = 0.0;
-    mfem::Vector local, solved;
-    for (std::size_t n = 0; n < model_.sea_elements_.size(); ++n) {
-        fes.GetElementVDofs(model_.sea_elements_[n], vdofs_);
-        residual_.GetSubVector(vdofs_, elfun_);
-        const mfem::DenseMatrix& inverse = model_.mass_inverse_[n];
-        const int dof = inverse.Height();
-        elvect_.SetSize(elfun_.Size());
-        for (int c = 0; c < EQUATIONS; ++c) {
-            local.SetDataAndSize(elfun_.GetData() + c * dof, dof);
-            solved.SetDataAndSize(elvect_.GetData() + c * dof, dof);
-            inverse.Mult(local, solved);
-        }
-        dudt.SetSubVector(vdofs_, elvect_);
+    mfem::Mesh& mesh = model_.mesh_;
+    for (int e : model_.sea_elements_) {
+        element_vdofs(fes, e, vdofs_);
+        u.GetSubVector(vdofs_, elfun_);
+        mesh.GetElementTransformation(e, &T_);
+        integrator_->AssembleElementGrad(*fes.GetFE(e), T_, elfun_, elmat_);
+        sink.add(vdofs_, elmat_);
     }
+    for (int f : model_.interior_) {
+        mesh.GetFaceElementTransformations(f, face_, T1_, T2_);
+        element_vdofs(fes, face_.Elem1No, vdofs_);
+        element_vdofs(fes, face_.Elem2No, vdofs2_);
+        both_ = vdofs_;
+        both_.Append(vdofs2_);
+        u.GetSubVector(both_, elfun_);
+        integrator_->AssembleFaceGrad(*fes.GetFE(face_.Elem1No), *fes.GetFE(face_.Elem2No), face_,
+                                      elfun_, elmat_);
+        sink.add(both_, elmat_);
+    }
+    walls(u, nullptr, &sink);
+    if (sources) source_terms(u, nullptr, &sink);
 }
 
-void Evaluator::run(mfem::Vector& u, const std::vector<double>* wind, int steps, double dt) {
+std::unique_ptr<mfem::SparseMatrix> Evaluator::gradient(const mfem::Vector& u, bool sources) {
+    auto J = std::make_unique<mfem::SparseMatrix>(model_.dg_space_->GetVSize());
+    Assembled sink(*J);
+    linearize(u, sources, sink);
+    J->Finalize();
+    return J;
+}
+
+void Evaluator::gradient_apply(const mfem::Vector& u, const mfem::Vector& v, bool transpose,
+                               mfem::Vector& out) {
+    out.SetSize(u.Size());
+    out = 0.0;
+    Applied sink(v, transpose, out);
+    linearize(u, true, sink);
+}
+
+void Evaluator::tangent_rate(const mfem::Vector& u, const mfem::Vector& du,
+                             const mfem::Vector* dtau, mfem::Vector& out, double wind_scale) {
+    gradient_apply(u, du, false, work_);
+    out.SetSize(work_.Size());
+    model_.mass_inverse_matrix_->Mult(work_, out);
+    if (dtau) model_.wind_->AddMult(*dtau, out, wind_scale);
+}
+
+double Evaluator::wind_at(double t) const {
+    return model_.physics_.wind_time > 0.0 ? std::exp(-t / model_.physics_.wind_time) : 1.0;
+}
+
+void Evaluator::run(mfem::Vector& u, const mfem::Vector* tau, int steps, double dt) {
     if (steps < 0) throw std::invalid_argument("A run cannot have fewer than no steps.");
     if (!(dt > 0.0) && steps > 0) throw std::invalid_argument("A time step must be positive.");
     for (int n = 0; n < steps; ++n) {
-        // The three-stage strong-stability-preserving Runge-Kutta method.
-        rate(u, wind, rate_);
+        // The stages at t, t + dt and t + dt/2, the wind decaying through them.
+        const double t = n * dt;
+        rate(u, tau, rate_, wind_at(t));
         stage1_ = u;
         stage1_.Add(dt, rate_);
-        rate(stage1_, wind, rate_);
+        rate(stage1_, tau, rate_, wind_at(t + dt));
         stage2_ = stage1_;
         stage2_.Add(dt, rate_);
         stage2_ *= 0.25;
         stage2_.Add(0.75, u);
-        rate(stage2_, wind, rate_);
+        rate(stage2_, tau, rate_, wind_at(t + 0.5 * dt));
         stage2_.Add(dt, rate_);
         u *= 1.0 / 3.0;
         u.Add(2.0 / 3.0, stage2_);
     }
 }
 
-std::unique_ptr<mfem::SparseMatrix> Evaluator::gradient(const mfem::Vector& u, bool sources) {
-    const mfem::FiniteElementSpace& fes = *model_.dg_space_;
-    mfem::Mesh& mesh = model_.mesh_;
-    auto J = std::make_unique<mfem::SparseMatrix>(fes.GetVSize());
-    for (int e : model_.sea_elements_) {
-        fes.GetElementVDofs(e, vdofs_);
-        u.GetSubVector(vdofs_, elfun_);
-        mesh.GetElementTransformation(e, &T_);
-        integrator_->AssembleElementGrad(*fes.GetFE(e), T_, elfun_, elmat_);
-        J->AddSubMatrix(vdofs_, vdofs_, elmat_);
+void Evaluator::tangent_run(mfem::Vector& u, mfem::Vector& du, const mfem::Vector* tau,
+                            const mfem::Vector* dtau, int steps, double dt) {
+    if (steps < 0) throw std::invalid_argument("A run cannot have fewer than no steps.");
+    mfem::Vector u1, u2, du1, du2, rate, drate;
+    for (int n = 0; n < steps; ++n) {
+        const double t = n * dt;
+        this->rate(u, tau, rate, wind_at(t));
+        tangent_rate(u, du, dtau, drate, wind_at(t));
+        u1 = u;
+        u1.Add(dt, rate);
+        du1 = du;
+        du1.Add(dt, drate);
+        this->rate(u1, tau, rate, wind_at(t + dt));
+        tangent_rate(u1, du1, dtau, drate, wind_at(t + dt));
+        u2 = u1;
+        u2.Add(dt, rate);
+        u2 *= 0.25;
+        u2.Add(0.75, u);
+        du2 = du1;
+        du2.Add(dt, drate);
+        du2 *= 0.25;
+        du2.Add(0.75, du);
+        this->rate(u2, tau, rate, wind_at(t + 0.5 * dt));
+        tangent_rate(u2, du2, dtau, drate, wind_at(t + 0.5 * dt));
+        u2.Add(dt, rate);
+        du2.Add(dt, drate);
+        u *= 1.0 / 3.0;
+        u.Add(2.0 / 3.0, u2);
+        du *= 1.0 / 3.0;
+        du.Add(2.0 / 3.0, du2);
     }
-    for (int f : model_.interior_) {
-        mesh.GetFaceElementTransformations(f, face_, T1_, T2_);
-        fes.GetElementVDofs(face_.Elem1No, vdofs_);
-        fes.GetElementVDofs(face_.Elem2No, vdofs2_);
-        both_ = vdofs_;
-        both_.Append(vdofs2_);
-        u.GetSubVector(both_, elfun_);
-        integrator_->AssembleFaceGrad(*fes.GetFE(face_.Elem1No), *fes.GetFE(face_.Elem2No), face_,
-                                      elfun_, elmat_);
-        J->AddSubMatrix(both_, both_, elmat_);
-    }
-    mfem::Vector unused(fes.GetVSize());
-    walls(u, unused, J.get());
-    if (sources) source_terms(u, nullptr, unused, J.get());
-    J->Finalize();
-    return J;
 }
 
-std::vector<double> Evaluator::wind_table(const mfem::Vector& wind_x, const mfem::Vector& wind_y) {
-    const rf::Subset& sea = model_.sea_;
-    if (wind_x.Size() != sea.size() || wind_y.Size() != sea.size())
-        throw std::invalid_argument("The wind is given on the sea's " +
-                                    std::to_string(sea.size()) + " degrees of freedom.");
-    mfem::FiniteElementSpace& h1 = model_.hierarchy_.space(model_.hierarchy_.levels() - 1);
-    mfem::Vector full_x(h1.GetVSize()), full_y(h1.GetVSize());
-    full_x = 0.0;
-    full_y = 0.0;
-    for (int k = 0; k < sea.size(); ++k) {
-        full_x(sea.dofs[k]) = wind_x(k);
-        full_y(sea.dofs[k]) = wind_y(k);
+void Evaluator::adjoint_run(const mfem::Vector& u0, const mfem::Vector* tau, mfem::Vector& ubar,
+                            mfem::Vector& taubar, int steps, double dt) {
+    if (steps < 0) throw std::invalid_argument("A run cannot have fewer than no steps.");
+    const mfem::SparseMatrix& Minv = *model_.mass_inverse_matrix_;
+    const mfem::SparseMatrix& W = *model_.wind_;
+    // The forcing's cotangent, on the DG space, turned into the wind's at the end.
+    mfem::Vector wbar(u0.Size());
+    wbar = 0.0;
+    // Checkpoints every `every` steps: the states at those steps. A step is
+    // a run of one from its start, at its own time.
+    const int every = std::max(1, static_cast<int>(std::ceil(std::sqrt(double(steps)))));
+    std::vector<mfem::Vector> checkpoints;
+    mfem::Vector u = u0;
+    auto advance = [&](mfem::Vector& state, int n) {
+        // One step from time n dt: the wind scaled as the run would scale it.
+        const double t = n * dt;
+        rate(state, tau, rate_, wind_at(t));
+        stage1_ = state;
+        stage1_.Add(dt, rate_);
+        rate(stage1_, tau, rate_, wind_at(t + dt));
+        stage2_ = stage1_;
+        stage2_.Add(dt, rate_);
+        stage2_ *= 0.25;
+        stage2_.Add(0.75, state);
+        rate(stage2_, tau, rate_, wind_at(t + 0.5 * dt));
+        stage2_.Add(dt, rate_);
+        state *= 1.0 / 3.0;
+        state.Add(2.0 / 3.0, stage2_);
+    };
+    for (int n = 0; n < steps; ++n) {
+        if (n % every == 0) checkpoints.push_back(u);
+        if (n + 1 < steps) advance(u, n);
     }
-    const mfem::DenseMatrix& shapes = model_.h1_shape_;
-    const int points = shapes.Height();
-    std::vector<double> table(2 * model_.sea_elements_.size() * points);
-    mfem::Array<int> dofs;
-    mfem::Vector lx, ly, shape;
-    for (std::size_t n = 0; n < model_.sea_elements_.size(); ++n) {
-        h1.GetElementDofs(model_.sea_elements_[n], dofs);
-        full_x.GetSubVector(dofs, lx);
-        full_y.GetSubVector(dofs, ly);
-        for (int k = 0; k < points; ++k) {
-            shapes.GetRow(k, shape);
-            table[2 * (n * points + k)] = shape * lx;
-            table[2 * (n * points + k) + 1] = shape * ly;
+    // Back through the segments, the last first, each recomputed from its
+    // checkpoint with every step's starting state kept.
+    std::vector<mfem::Vector> starts;
+    mfem::Vector u1, u2, rate, ub, ub1, ub2, scaled(u0.Size()), back;
+    for (int segment = static_cast<int>(checkpoints.size()) - 1; segment >= 0; --segment) {
+        const int first = segment * every, last = std::min(steps, first + every);
+        starts.clear();
+        mfem::Vector state = checkpoints[segment];
+        for (int n = first; n < last; ++n) {
+            starts.push_back(state);
+            if (n + 1 < last) advance(state, n);
+        }
+        for (int n = last - 1; n >= first; --n) {
+            const mfem::Vector& s = starts[n - first];
+            const double t = n * dt;
+            // The stages of this step.
+            this->rate(s, tau, rate, wind_at(t));
+            u1 = s;
+            u1.Add(dt, rate);
+            this->rate(u1, tau, rate, wind_at(t + dt));
+            u2 = u1;
+            u2.Add(dt, rate);
+            u2 *= 0.25;
+            u2.Add(0.75, s);
+            // The rate's derivative is M^-1 J, its transpose J^T M^-T.
+            // u+ = 1/3 u + 2/3 u2 + 2/3 dt F(u2)
+            ub2 = ubar;
+            ub2 *= 2.0 / 3.0;
+            Minv.MultTranspose(ubar, scaled);
+            gradient_apply(u2, scaled, true, back);
+            ub2.Add(2.0 / 3.0 * dt, back);
+            wbar.Add(2.0 / 3.0 * dt * wind_at(t + 0.5 * dt), ubar);
+            ub = ubar;
+            ub *= 1.0 / 3.0;
+            // u2 = 3/4 u + 1/4 u1 + 1/4 dt F(u1)
+            ub.Add(0.75, ub2);
+            ub1 = ub2;
+            ub1 *= 0.25;
+            Minv.MultTranspose(ub2, scaled);
+            gradient_apply(u1, scaled, true, back);
+            ub1.Add(0.25 * dt, back);
+            wbar.Add(0.25 * dt * wind_at(t + dt), ub2);
+            // u1 = u + dt F(u)
+            ub.Add(1.0, ub1);
+            Minv.MultTranspose(ub1, scaled);
+            gradient_apply(s, scaled, true, back);
+            ub.Add(dt, back);
+            wbar.Add(dt * wind_at(t), ub1);
+            ubar = ub;
         }
     }
-    return table;
+    taubar.SetSize(W.Width());
+    W.MultTranspose(wbar, taubar);
+}
+
+void Evaluator::linear_run(mfem::Vector& u, const mfem::Vector* tau, int steps, double dt) {
+    if (steps < 0) throw std::invalid_argument("A run cannot have fewer than no steps.");
+    const mfem::SparseMatrix& L = *model_.linear_;
+    mfem::Vector forcing(u.Size());
+    forcing = 0.0;
+    if (tau) model_.wind_->Mult(*tau, forcing);
+    rate_.SetSize(u.Size());
+    for (int n = 0; n < steps; ++n) {
+        const double t = n * dt;
+        L.Mult(u, rate_);
+        rate_.Add(wind_at(t), forcing);
+        stage1_ = u;
+        stage1_.Add(dt, rate_);
+        L.Mult(stage1_, rate_);
+        rate_.Add(wind_at(t + dt), forcing);
+        stage2_ = stage1_;
+        stage2_.Add(dt, rate_);
+        stage2_ *= 0.25;
+        stage2_.Add(0.75, u);
+        L.Mult(stage2_, rate_);
+        rate_.Add(wind_at(t + 0.5 * dt), forcing);
+        stage2_.Add(dt, rate_);
+        u *= 1.0 / 3.0;
+        u.Add(2.0 / 3.0, stage2_);
+    }
+}
+
+void Evaluator::linear_run_transpose(mfem::Vector& ubar, mfem::Vector& taubar, int steps,
+                                     double dt) {
+    if (steps < 0) throw std::invalid_argument("A run cannot have fewer than no steps.");
+    const mfem::SparseMatrix& L = *model_.linear_;
+    mfem::Vector wbar(ubar.Size()), ub, ub1, ub2, back(ubar.Size());
+    wbar = 0.0;
+    // The steps transposed, the last first: the wind's scale is the step's.
+    for (int n = steps - 1; n >= 0; --n) {
+        const double t = n * dt;
+        // u+ = 1/3 u + 2/3 (u2 + dt (L u2 + s w))
+        ub2 = ubar;
+        ub2 *= 2.0 / 3.0;
+        L.MultTranspose(ubar, back);
+        ub2.Add(2.0 / 3.0 * dt, back);
+        wbar.Add(2.0 / 3.0 * dt * wind_at(t + 0.5 * dt), ubar);
+        ub = ubar;
+        ub *= 1.0 / 3.0;
+        // u2 = 3/4 u + 1/4 (u1 + dt (L u1 + s w))
+        ub.Add(0.75, ub2);
+        ub1 = ub2;
+        ub1 *= 0.25;
+        L.MultTranspose(ub2, back);
+        ub1.Add(0.25 * dt, back);
+        wbar.Add(0.25 * dt * wind_at(t + dt), ub2);
+        // u1 = u + dt (L u + s w)
+        ub.Add(1.0, ub1);
+        L.MultTranspose(ub1, back);
+        ub.Add(dt, back);
+        wbar.Add(dt * wind_at(t), ub1);
+        ubar = ub;
+    }
+    taubar.SetSize(model_.wind_->Width());
+    model_.wind_->MultTranspose(wbar, taubar);
 }
 
 void Evaluator::project(const mfem::Vector& u, int component, mfem::Vector& sea_values) {
@@ -448,27 +687,57 @@ void Evaluator::project(const mfem::Vector& u, int component, mfem::Vector& sea_
     mfem::FiniteElementSpace& h1 = model_.hierarchy_.space(model_.hierarchy_.levels() - 1);
     const mfem::DenseMatrix &dg = model_.dg_shape_, &cg = model_.h1_shape_;
     const int points = dg.Height(), dof = dg.Width();
-    mfem::Vector load(h1.GetVSize()), values(points), local(cg.Width()), shape;
+    mfem::Vector load(h1.GetVSize()), values(points), local(cg.Width());
     load = 0.0;
     mfem::Array<int> dofs;
     for (std::size_t n = 0; n < model_.sea_elements_.size(); ++n) {
         const int e = model_.sea_elements_[n];
-        fes.GetElementVDofs(e, vdofs_);
+        element_vdofs(fes, e, vdofs_);
         u.GetSubVector(vdofs_, elfun_);
         const mfem::Vector part(elfun_.GetData() + component * dof, dof);
         dg.Mult(part, values);
         for (int k = 0; k < points; ++k) values(k) *= model_.weight_[n * points + k];
         cg.MultTranspose(values, local);
-        h1.GetElementDofs(e, dofs);
+        element_dofs(h1, e, dofs);
         load.AddElementVector(dofs, local);
     }
     const rf::Subset& sea = model_.sea_;
     mfem::Vector b(sea.size());
     for (int k = 0; k < sea.size(); ++k) b(k) = load(sea.dofs[k]);
-    sea_values.SetSize(sea.size());
-    sea_values = 0.0;
-    cg_.Mult(b, sea_values);
-    if (!cg_.GetConverged()) throw std::runtime_error("The projection's mass solve did not converge.");
+    sea_solve(b, sea_values);
+}
+
+void Evaluator::project_transpose(const mfem::Vector* fields[3], mfem::Vector& u) {
+    // The projection is M_s^-1 E^T M_DG: its transpose M_DG E M_s^-1.
+    mfem::Vector solved[3];
+    for (int c = 0; c < EQUATIONS; ++c) sea_solve(*fields[c], solved[c]);
+    mfem::Vector copied;
+    model_.copy_in(solved[0], solved[1], solved[2], copied);
+    u.SetSize(copied.Size());
+    model_.dg_mass_->Mult(copied, u);
+}
+
+void Evaluator::balance(const mfem::Vector& eta, mfem::Vector& qx, mfem::Vector& qy) {
+    if (model_.physics_.coriolis == 0.0)
+        throw std::invalid_argument("A balance needs the Coriolis parameter, which is zero.");
+    mfem::Vector load;
+    load.SetSize(eta.Size());
+    model_.balance_x_->Mult(eta, load);
+    sea_solve(load, qx);
+    model_.balance_y_->Mult(eta, load);
+    sea_solve(load, qy);
+}
+
+void Evaluator::balance_transpose(const mfem::Vector& qx, const mfem::Vector& qy,
+                                  mfem::Vector& eta) {
+    if (model_.physics_.coriolis == 0.0)
+        throw std::invalid_argument("A balance needs the Coriolis parameter, which is zero.");
+    mfem::Vector solved;
+    eta.SetSize(qx.Size());
+    sea_solve(qx, solved);
+    model_.balance_x_->MultTranspose(solved, eta);
+    sea_solve(qy, solved);
+    model_.balance_y_->AddMultTranspose(solved, eta);
 }
 
 ShallowWater::ShallowWater(const rf::Hierarchy& hierarchy, const mfem::Vector& psi,
@@ -503,7 +772,11 @@ ShallowWater::ShallowWater(const rf::Hierarchy& hierarchy, const mfem::Vector& p
     for (int f = 0; f < mesh_.GetNumFaces(); ++f) {
         int e1 = -1, e2 = -1;
         mesh_.GetFaceElements(f, &e1, &e2);
-        if (e1 < 0 || e2 < 0) continue;
+        if (e1 < 0 || e2 < 0) {
+            if (mesh_.GetAttribute(e1 < 0 ? e2 : e1) == rf::SEA)
+                throw std::logic_error("A sea element has a boundary face: the mesh must be periodic.");
+            continue;
+        }
         const bool sea1 = mesh_.GetAttribute(e1) == rf::SEA, sea2 = mesh_.GetAttribute(e2) == rf::SEA;
         if (sea1 && sea2) interior_.push_back(f);
         else if (sea1 || sea2) coast_.emplace_back(f, sea1);
@@ -514,8 +787,10 @@ ShallowWater::ShallowWater(const rf::Hierarchy& hierarchy, const mfem::Vector& p
     potential = 0.0;
     for (int k = 0; k < sea_.size(); ++k) potential(sea_.dofs[k]) = psi(k);
     const double drop = physics.deep - physics.coast;
-    element_rule_ = &rule(mfem::Geometry::SQUARE, 2 * order_ + offset_);
-    const int points = element_rule_->GetNPoints();
+    const mfem::IntegrationRule* element_rule = &rule(mfem::Geometry::SQUARE, 2 * order_ + offset_);
+    const int points = element_rule->GetNPoints();
+    depth_.element_points = points;
+    depth_.face_points = rule(mfem::Geometry::SEGMENT, 2 * order_ + offset_).GetNPoints();
     depth_.element_start.assign(mesh_.GetNE(), -1);
     depth_.face_start.assign(mesh_.GetNumFaces(), -1);
     mfem::IsoparametricTransformation T;
@@ -531,10 +806,10 @@ ShallowWater::ShallowWater(const rf::Hierarchy& hierarchy, const mfem::Vector& p
     mfem::Vector shape;
     for (int k = 0; k < points; ++k) {
         shape.SetSize(dg_dof);
-        dg_fe.CalcShape(element_rule_->IntPoint(k), shape);
+        dg_fe.CalcShape(element_rule->IntPoint(k), shape);
         dg_shape_.SetRow(k, shape);
         shape.SetSize(h1_dof);
-        h1_fe.CalcShape(element_rule_->IntPoint(k), shape);
+        h1_fe.CalcShape(element_rule->IntPoint(k), shape);
         h1_shape_.SetRow(k, shape);
     }
     const mfem::IntegrationRule& nodes = dg_fe.GetNodes();
@@ -553,7 +828,7 @@ ShallowWater::ShallowWater(const rf::Hierarchy& hierarchy, const mfem::Vector& p
         mass = 0.0;
         local_mass = 0.0;
         for (int k = 0; k < points; ++k) {
-            const mfem::IntegrationPoint& ip = element_rule_->IntPoint(k);
+            const mfem::IntegrationPoint& ip = element_rule->IntPoint(k);
             T.SetIntPoint(&ip);
             const double w = ip.weight * T.Weight();
             weight_.push_back(w);
@@ -571,14 +846,83 @@ ShallowWater::ShallowWater(const rf::Hierarchy& hierarchy, const mfem::Vector& p
                 for (int j = 0; j < h1_dof; ++j)
                     local_mass(i, j) += w * h1_shape_(k, i) * h1_shape_(k, j);
         }
+        mass_.push_back(mass);
         mfem::DenseMatrixInverse inverse(mass);
         mass_inverse_.emplace_back();
         inverse.GetInverseMatrix(mass_inverse_.back());
-        h1.GetElementDofs(e, dofs);
+        element_dofs(h1, e, dofs);
         full_mass.AddSubMatrix(dofs, dofs, local_mass);
     }
     full_mass.Finalize();
     sea_mass_ = rf::submatrix(full_mass, sea_, sea_);
+
+    // The DG mass matrix and its inverse as block-diagonal sparse matrices;
+    // the wind's operator, W tau = M^-1 int phi tau / rho, on the transports;
+    // the balance's loads, int phi (gH/f) k x grad eta.
+    const int n_dg = dg_space_->GetVSize(), n_sea = sea_.size();
+    dg_mass_ = std::make_unique<mfem::SparseMatrix>(n_dg);
+    mass_inverse_matrix_ = std::make_unique<mfem::SparseMatrix>(n_dg);
+    wind_ = std::make_unique<mfem::SparseMatrix>(n_dg, 2 * n_sea);
+    mfem::SparseMatrix full_x(h1.GetVSize()), full_y(h1.GetVSize());
+    const bool balanced = physics.coriolis != 0.0;
+    mfem::Array<int> vdofs, rows(dg_dof), columns(h1_dof);
+    mfem::DenseMatrix coupling(dg_dof, h1_dof), forced(dg_dof, h1_dof), dshape(h1_dof, 2);
+    mfem::DenseMatrix bx(h1_dof), by(h1_dof);
+    mfem::Vector h1_row(h1_dof);
+    for (std::size_t n = 0; n < sea_elements_.size(); ++n) {
+        const int e = sea_elements_[n];
+        element_vdofs(*dg_space_, e, vdofs);
+        element_dofs(h1, e, dofs);
+        for (int c = 0; c < EQUATIONS; ++c) {
+            for (int i = 0; i < dg_dof; ++i) rows[i] = vdofs[c * dg_dof + i];
+            dg_mass_->AddSubMatrix(rows, rows, mass_[n]);
+            mass_inverse_matrix_->AddSubMatrix(rows, rows, mass_inverse_[n]);
+        }
+        coupling = 0.0;
+        bx = 0.0;
+        by = 0.0;
+        mesh_.GetElementTransformation(e, &T);
+        const int start = depth_.element_start[e];
+        for (int k = 0; k < points; ++k) {
+            const double w = weight_[n * points + k];
+            for (int i = 0; i < dg_dof; ++i)
+                for (int j = 0; j < h1_dof; ++j)
+                    coupling(i, j) += w * dg_shape_(k, i) * h1_shape_(k, j) / physics.density;
+            if (balanced) {
+                const mfem::IntegrationPoint& ip = element_rule->IntPoint(k);
+                T.SetIntPoint(&ip);
+                h1_fe.CalcPhysDShape(T, dshape);
+                const double scale = physics.gravity * depth_.element_depth[start + k] /
+                                     (physics.coriolis * KM);
+                for (int i = 0; i < h1_dof; ++i)
+                    for (int j = 0; j < h1_dof; ++j) {
+                        bx(i, j) -= w * scale * h1_shape_(k, i) * dshape(j, 1);
+                        by(i, j) += w * scale * h1_shape_(k, i) * dshape(j, 0);
+                    }
+            }
+        }
+        mfem::Mult(mass_inverse_[n], coupling, forced);
+        for (int j = 0; j < h1_dof; ++j) columns[j] = sea_.local[dofs[j]];
+        for (int c = 1; c < EQUATIONS; ++c) {
+            for (int i = 0; i < dg_dof; ++i) rows[i] = vdofs[c * dg_dof + i];
+            if (c == 2)
+                for (int j = 0; j < h1_dof; ++j) columns[j] = n_sea + sea_.local[dofs[j]];
+            wind_->AddSubMatrix(rows, columns, forced);
+        }
+        if (balanced) {
+            full_x.AddSubMatrix(dofs, dofs, bx);
+            full_y.AddSubMatrix(dofs, dofs, by);
+        }
+    }
+    dg_mass_->Finalize();
+    mass_inverse_matrix_->Finalize();
+    wind_->Finalize();
+    full_x.Finalize();
+    full_y.Finalize();
+    if (balanced) {
+        balance_x_ = rf::submatrix(full_x, sea_, sea_);
+        balance_y_ = rf::submatrix(full_y, sea_, sea_);
+    }
 
     mfem::FaceElementTransformations face;
     mfem::IsoparametricTransformation T1, T2;
@@ -606,7 +950,10 @@ ShallowWater::ShallowWater(const rf::Hierarchy& hierarchy, const mfem::Vector& p
     auto first = std::make_unique<Evaluator>(*this);
     mfem::Vector rest(size()), r;
     rest = 0.0;
-    first->residual(rest, nullptr, true, r);
+    first->residual(rest, true, r);
+    // The linear option: M^-1 times the residual's derivative at rest.
+    const auto at_rest = first->gradient(rest, true);
+    linear_.reset(mfem::Mult(*mass_inverse_matrix_, *at_rest));
     pool_.push_back(std::move(first));
 }
 
@@ -627,12 +974,34 @@ void ShallowWater::copy_in(const mfem::Vector& eta, const mfem::Vector& qx,
         full = 0.0;
         for (int k = 0; k < sea_.size(); ++k) full(sea_.dofs[k]) = (*fields[c])(k);
         for (int e : sea_elements_) {
-            h1.GetElementDofs(e, dofs);
+            element_dofs(h1, e, dofs);
             full.GetSubVector(dofs, local);
             h1_at_nodes_.Mult(local, nodal);
-            dg_space_->GetElementVDofs(e, vdofs);
+            element_vdofs(*dg_space_, e, vdofs);
             for (int i = 0; i < dof; ++i) u(vdofs[c * dof + i]) = nodal(i);
         }
+    }
+}
+
+void ShallowWater::copy_in_transpose(const mfem::Vector& u, mfem::Vector fields[3]) const {
+    if (u.Size() != size())
+        throw std::invalid_argument("The state has " + std::to_string(u.Size()) +
+                                    " entries, not the " + std::to_string(size()) + " expected.");
+    mfem::FiniteElementSpace& h1 = hierarchy_.space(hierarchy_.levels() - 1);
+    mfem::Vector full(h1.GetVSize()), nodal(h1_at_nodes_.Height()), local(h1_at_nodes_.Width());
+    mfem::Array<int> dofs, vdofs;
+    const int dof = h1_at_nodes_.Height();
+    for (int c = 0; c < EQUATIONS; ++c) {
+        full = 0.0;
+        for (int e : sea_elements_) {
+            element_vdofs(*dg_space_, e, vdofs);
+            for (int i = 0; i < dof; ++i) nodal(i) = u(vdofs[c * dof + i]);
+            h1_at_nodes_.MultTranspose(nodal, local);
+            element_dofs(h1, e, dofs);
+            full.AddElementVector(dofs, local);
+        }
+        fields[c].SetSize(sea_.size());
+        for (int k = 0; k < sea_.size(); ++k) fields[c](k) = full(sea_.dofs[k]);
     }
 }
 
@@ -642,7 +1011,7 @@ double ShallowWater::mass(const mfem::Vector& u) const {
     mfem::Vector local, values(points);
     double total = 0.0;
     for (std::size_t n = 0; n < sea_elements_.size(); ++n) {
-        dg_space_->GetElementVDofs(sea_elements_[n], vdofs);
+        element_vdofs(*dg_space_, sea_elements_[n], vdofs);
         u.GetSubVector(vdofs, local);
         const mfem::Vector eta(local.GetData(), dof);
         dg_shape_.Mult(eta, values);
@@ -658,7 +1027,7 @@ double ShallowWater::energy(const mfem::Vector& u) const {
     double total = 0.0;
     for (std::size_t n = 0; n < sea_elements_.size(); ++n) {
         const int e = sea_elements_[n];
-        dg_space_->GetElementVDofs(e, vdofs);
+        element_vdofs(*dg_space_, e, vdofs);
         u.GetSubVector(vdofs, local);
         const mfem::DenseMatrix U(local.GetData(), dof, EQUATIONS);
         const int start = depth_.element_start[e];

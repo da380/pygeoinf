@@ -163,7 +163,8 @@ _CHOICES = (
     "with every analysis, for a record of a few observations; "
     "DenseCovariance(), a matrix assembled at every step; or "
     "LowRankCovariance(background, rank=...), a fixed background plus a "
-    "departure of low rank"
+    "departure of low rank, or LowRankCovariance.free_forecast(rank=...), "
+    "the free forecast of the prior plus one"
 )
 
 

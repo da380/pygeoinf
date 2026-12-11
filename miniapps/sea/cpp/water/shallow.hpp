@@ -10,6 +10,9 @@
 //   d eta/dt + div q = 0
 //   d q/dt + div( q q^T/h + g (eta^2/2 + H eta) I ) = g eta grad H - f k x q - r q + tau/rho
 //
+// The wind stress decays through a run as exp(-t / T_w) from its value at
+// the run's start, so that two runs one after the other are one run.
+//
 // At rest flux and source vanish exactly. The mesh is in km and the
 // equations in SI units: the flux is divided by KM so that its divergence on
 // the mesh is a rate per second, and the wave speeds it reports are in km/s.
@@ -45,6 +48,7 @@ struct Physics {
     double density = 1025.0;         // kg/m^3
     double deep = 200.0;             // m, the depth at rest where psi = 0
     double coast = 25.0;             // m, the depth at rest at the coast, psi = 1
+    double wind_time = 86400.0;      // s, the wind's decay time T_w; zero holds it
 };
 
 // The depth at rest at the quadrature points of every sea element (with its
@@ -52,7 +56,8 @@ struct Physics {
 // The flux reads it by the transformation's element or face number and the
 // point's index, so it holds for MFEM's own nonlinear form too.
 struct DepthTable {
-    std::vector<int> element_start;  // per element, -1 off the sea
+    int element_points = 0, face_points = 0;  // the rules' points
+    std::vector<int> element_start;           // per element, -1 off the sea
     std::vector<double> element_depth, element_dx, element_dy;
     std::vector<int> face_start;  // per face, -1 for a face that touches no sea
     std::vector<double> face_depth;
@@ -84,10 +89,11 @@ public:
                        mfem::Vector& flux) const;
     double speed(const mfem::Vector& state, const mfem::Vector& normal, double depth,
                  double* derivative) const;
+    void normal_jacobian(const mfem::Vector& state, const mfem::Vector& normal, double depth,
+                         mfem::DenseMatrix& JDotN) const;
     double depth_at(mfem::ElementTransformation& T) const {
         return depth_.depth(T, T.GetIntPoint());
     }
-    const Physics& physics() const { return physics_; }
 
 private:
     double total_depth(const mfem::Vector& state, double depth) const;
@@ -105,9 +111,16 @@ public:
     mfem::real_t Eval(const mfem::Vector& state1, const mfem::Vector& state2,
                       const mfem::Vector& normal, mfem::FaceElementTransformations& Tr,
                       mfem::Vector& flux) const override;
+    // For MFEM's face assembly, which adds the second side's block with the
+    // wrong sign: the second side's derivative is returned negated, so that
+    // the gradient MFEM assembles is the residual's.
     void Grad(int side, const mfem::Vector& state1, const mfem::Vector& state2,
               const mfem::Vector& normal, mfem::FaceElementTransformations& Tr,
               mfem::DenseMatrix& grad) const override;
+    // The derivative of the flux with respect to one side's state, at a depth
+    // at rest given.
+    void derivative(int side, const mfem::Vector& state1, const mfem::Vector& state2,
+                    const mfem::Vector& normal, double depth, mfem::DenseMatrix& grad) const;
 
 private:
     const ShelfFlux& shelf_;
@@ -115,42 +128,79 @@ private:
 
 class ShallowWater;
 
+// Where the local matrices of a linearization go: into a sparse matrix, or
+// applied to a vector (or transposed) and added to another.
+class MatrixSink {
+public:
+    virtual ~MatrixSink() = default;
+    virtual void add(const mfem::Array<int>& vdofs, const mfem::DenseMatrix& elmat) = 0;
+};
+
 // What one thread needs to evaluate the equations: its own integrator (MFEM's
 // writes its largest wave speed into itself), transformations and work
 // space. Built by the model; one is lent to each evaluation at a time.
+//
+// Rates are du/dt = M^-1 (R(u) + S(u)) + W tau, R the flux's and the walls'
+// residual, S the sources but the wind, and W the wind's, tau the wind stress
+// on the sea's continuous degrees of freedom, x before y.
 class Evaluator {
 public:
     explicit Evaluator(const ShallowWater& model);
     Evaluator(const Evaluator&) = delete;
     Evaluator& operator=(const Evaluator&) = delete;
 
-    // M du/dt from the flux and the walls, and the sources if asked; the
-    // wind, when given, is tabulated at the sea elements' quadrature points.
-    void residual(const mfem::Vector& u, const std::vector<double>* wind, bool sources,
-                  mfem::Vector& r);
-    // du/dt.
-    void rate(const mfem::Vector& u, const std::vector<double>* wind, mfem::Vector& dudt);
-    // The derivative of the residual with respect to the state.
+    // M du/dt from the flux and the walls, and the sources but the wind if asked.
+    void residual(const mfem::Vector& u, bool sources, mfem::Vector& r);
+    // du/dt, with the wind if one is given, scaled.
+    void rate(const mfem::Vector& u, const mfem::Vector* tau, mfem::Vector& dudt,
+              double wind_scale = 1.0);
+    // The derivative of the residual (with the sources) with respect to the
+    // state: assembled, or applied to a vector or by its transpose.
     std::unique_ptr<mfem::SparseMatrix> gradient(const mfem::Vector& u, bool sources);
-    // The state after a run of the given steps and step length, the wind held.
-    void run(mfem::Vector& u, const std::vector<double>* wind, int steps, double dt);
-    // The wind's two components given on the sea's continuous degrees of
-    // freedom, tabulated at the sea elements' quadrature points.
-    std::vector<double> wind_table(const mfem::Vector& wind_x, const mfem::Vector& wind_y);
-    // The L2 projection of a DG field's component onto the continuous sea space.
+    void gradient_apply(const mfem::Vector& u, const mfem::Vector& v, bool transpose,
+                        mfem::Vector& out);
+
+    // The nonlinear model over the given steps, the wind decaying as
+    // exp(-t / T_w) from its value at the start; its tangent,
+    // carried with it; and its adjoint, which recomputes the run from
+    // checkpoints every sqrt(steps) steps. On return the adjoint's ubar is the
+    // initial state's and taubar the wind's.
+    void run(mfem::Vector& u, const mfem::Vector* tau, int steps, double dt);
+    void tangent_run(mfem::Vector& u, mfem::Vector& du, const mfem::Vector* tau,
+                     const mfem::Vector* dtau, int steps, double dt);
+    void adjoint_run(const mfem::Vector& u, const mfem::Vector* tau, mfem::Vector& ubar,
+                     mfem::Vector& taubar, int steps, double dt);
+    // The linear option over the given steps, and its transpose.
+    void linear_run(mfem::Vector& u, const mfem::Vector* tau, int steps, double dt);
+    void linear_run_transpose(mfem::Vector& ubar, mfem::Vector& taubar, int steps, double dt);
+
+    // The L2 projection of a DG field's component onto the continuous sea
+    // space, and the transpose of the projection of the three.
     void project(const mfem::Vector& u, int component, mfem::Vector& sea_values);
+    void project_transpose(const mfem::Vector* fields[3], mfem::Vector& u);
+    // The transport in geostrophic balance with a height, q = (gH/f) k x grad
+    // eta, projected; and the transpose.
+    void balance(const mfem::Vector& eta, mfem::Vector& qx, mfem::Vector& qy);
+    void balance_transpose(const mfem::Vector& qx, const mfem::Vector& qy, mfem::Vector& eta);
 
 private:
-    void walls(const mfem::Vector& u, mfem::Vector& r, mfem::SparseMatrix* J);
-    void source_terms(const mfem::Vector& u, const std::vector<double>* wind, mfem::Vector& r,
-                      mfem::SparseMatrix* J);
+    void linearize(const mfem::Vector& u, bool sources, MatrixSink& sink);
+    void walls(const mfem::Vector& u, mfem::Vector* r, MatrixSink* sink);
+    void source_terms(const mfem::Vector& u, mfem::Vector* r, MatrixSink* sink);
+    // The step's stages: u -> (u1, u2, the step's end) and the rate's
+    // derivative applied.
+    void tangent_rate(const mfem::Vector& u, const mfem::Vector& du, const mfem::Vector* dtau,
+                      mfem::Vector& out, double wind_scale);
+    // The wind's scale at a time into a run: exp(-t / T_w), its decay.
+    double wind_at(double t) const;
+    void sea_solve(const mfem::Vector& b, mfem::Vector& x);
 
     const ShallowWater& model_;
     std::unique_ptr<mfem::HyperbolicFormIntegrator> integrator_;
     mfem::IsoparametricTransformation T_, T1_, T2_;
     mfem::FaceElementTransformations face_;
     mfem::Array<int> vdofs_, vdofs2_, both_;
-    mfem::Vector elfun_, elvect_, stage1_, stage2_, rate_, residual_;
+    mfem::Vector elfun_, elvect_, stage1_, stage2_, rate_, residual_, work_;
     mfem::DenseMatrix elmat_;
     mfem::CGSolver cg_;
     mfem::DSmoother jacobi_;
@@ -175,11 +225,16 @@ public:
     // rest, m.
     double smallest_length() const { return smallest_length_; }
     double largest_depth() const { return largest_depth_; }
+    // The linear option's operator, M^-1 times the residual's derivative at
+    // rest, and the wind's, W.
+    const mfem::SparseMatrix& linear() const { return *linear_; }
+    const mfem::SparseMatrix& wind() const { return *wind_; }
 
     // The DG state of continuous fields given on the sea's degrees of freedom:
-    // their values at the DG nodes, exactly.
+    // their values at the DG nodes, exactly; and the transpose.
     void copy_in(const mfem::Vector& eta, const mfem::Vector& qx, const mfem::Vector& qy,
                  mfem::Vector& u) const;
+    void copy_in_transpose(const mfem::Vector& u, mfem::Vector fields[3]) const;
     // The integral of eta and the energy, int g eta^2/2 + |q|^2/(2h), over the
     // sea, in SI units.
     double mass(const mfem::Vector& u) const;
@@ -221,16 +276,18 @@ private:
     DepthTable depth_;
     std::unique_ptr<ShelfFlux> flux_;
     std::unique_ptr<ExactRusanov> rusanov_;
-    const mfem::IntegrationRule* element_rule_;
     // Reference shapes at the element rule's points, (points, dofs): DG and
     // continuous; the DG nodes' continuous shapes, (DG dofs, continuous dofs).
     mfem::DenseMatrix dg_shape_, h1_shape_, h1_at_nodes_;
     // Per sea element: the weights times the Jacobian at the rule's points,
-    // and the inverse of the DG mass matrix.
+    // the DG mass matrix and its inverse.
     std::vector<double> weight_;
-    std::vector<mfem::DenseMatrix> mass_inverse_;
-    // The continuous sea space's mass matrix by the same quadrature.
-    std::unique_ptr<mfem::SparseMatrix> sea_mass_;
+    std::vector<mfem::DenseMatrix> mass_, mass_inverse_;
+    // The continuous sea space's mass matrix by the same quadrature; the
+    // linear option's operator; the wind's; the balance's loads, (sea, sea).
+    std::unique_ptr<mfem::SparseMatrix> sea_mass_, linear_, wind_, balance_x_, balance_y_;
+    // The DG mass matrix and its inverse, block diagonal.
+    std::unique_ptr<mfem::SparseMatrix> dg_mass_, mass_inverse_matrix_;
     double smallest_length_ = 0.0, largest_depth_ = 0.0;
 
     mutable std::mutex pool_lock_;

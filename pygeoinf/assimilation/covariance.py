@@ -58,7 +58,10 @@ data say least about. :class:`LowRankCovariance` keeps a fixed **background**
 ``B`` instead and holds only the departure from it, ``P = B + U S U*``. When
 ``B`` is the covariance of a stationary measure of the system the forecast
 carries it exactly, and what a truncation drops is a reduction of variance,
-so that the covariance held is never smaller than the exact one.
+so that the covariance held is never smaller than the exact one. Where the
+system has no stationary measure to hand, the free forecast of the prior,
+carried with the filter, keeps the same guarantee
+(:meth:`LowRankCovariance.free_forecast`).
 """
 
 from __future__ import annotations
@@ -117,6 +120,9 @@ _INDEFINITE = 1.0e-8
 _EVIDENCE = 5
 
 Draw = Callable[[Generator | None, Any], Any]
+
+#: The background a free-forecast representation is made with.
+_FREE_FORECAST = object()
 
 
 def _evidence_options(evidence: Any, /) -> dict[str, Any] | None:
@@ -1029,7 +1035,7 @@ def _centered(measure: GaussianMeasure, /) -> Callable[[Generator | None], Any] 
 
 
 class BackgroundPlusLowRank(LinearOperator):
-    """``B + U S U*``: a fixed background and a departure of low rank.
+    """``B + U S U*``: a background and a departure of low rank.
 
     The covariance of every law a filter with a
     :class:`LowRankCovariance` returns. ``U`` is an isometry from ``R^r``
@@ -1055,7 +1061,7 @@ class BackgroundPlusLowRank(LinearOperator):
 
     @property
     def background(self) -> LinearOperator:
-        """``B``, the fixed part."""
+        """``B``, the background: fixed, or the free forecast at the law's time."""
         return self._background
 
     @property
@@ -1096,16 +1102,22 @@ class BackgroundPlusLowRank(LinearOperator):
 
 
 class LowRankCovariance(CovarianceRepresentation):
-    r"""The covariance as a fixed background plus a departure of low rank.
+    r"""The covariance as a background plus a departure of low rank.
 
     Every law the filter carries has covariance ``P = B + U S U*``, a
-    :class:`BackgroundPlusLowRank`, with ``B`` the same throughout and the
-    rank of the departure at most *rank*. An analysis takes from it the
+    :class:`BackgroundPlusLowRank`, with ``B`` fixed, the same throughout,
+    or the free forecast of the prior (below), and the rank of the
+    departure at most *rank*. An analysis takes from it the
     reduction of covariance ``K H P_f``, an operator of rank at most the
     number of data, compressed without being assembled, and the departure
     is then cut back to the *rank* eigenvalues largest in magnitude.
 
-    **An analysis costs a few times the rank in solves.** The reduction is
+    **An analysis costs a few times the rank in solves.** Where the data
+    are no more than ``r + 10``, solved in the data space on a data space
+    with coordinates, the reduction is formed from its range: ``P_f H*`` on
+    the data space's basis, one application of the forecast covariance a
+    datum, and the inverse of the normal matrix, which a solver that
+    factorizes holds. Otherwise the reduction is
     probed on an orthonormal basis ``W`` of its approximate range and
     replaced by ``(D W) (W* D W)^+ (D W)*``, which for a non-negative
     operator ``D`` is never larger than ``D`` whatever the basis, so the
@@ -1117,7 +1129,11 @@ class LowRankCovariance(CovarianceRepresentation):
     range being refined by a pass through the operator and back. Each
     application is one solve with ``S``. The probes are random, drawn as the
     other compressions' are, from a stream fixed by the representation's
-    seed. Where the basis has the whole range the analysis does not depend
+    seed, and from the background's own law where it can be drawn from: a
+    background given as a measure that samples, or the free forecast, drawn
+    through its history; otherwise as white noise, which a space without
+    coordinates need not offer. Where the basis has the whole range the
+    analysis does not depend
     on them; where the rank truncates it does, so that the answer of a
     filter at a truncating rank is that of its seed, the same each time the
     filter is called and another for another seed.
@@ -1196,6 +1212,25 @@ class LowRankCovariance(CovarianceRepresentation):
     rank, by dropping part of a non-negative operator, which overstates the
     smoothed covariance in the same way.
 
+    **The free forecast as the background.** :meth:`free_forecast` makes a
+    representation whose background is not fixed but carried: the filter's
+    prior carried forward with the process noise and no data,
+    ``B_k = Phi B_{k-1} Phi* + Q``, ``B_0`` the prior's covariance. Data
+    only ever reduce a covariance, so the departure ``P_k - B_k`` is
+    negative semidefinite, of rank at most the number of data so far, and
+    the noise cancels from it: a forecast carries it exactly, ``U <- Phi U``.
+    A truncation drops part of a reduction, so the covariance held is never
+    below the exact one, as with a stationary background, which is the case
+    of it where the free forecast does not change. It asks for no
+    stationary measure. Applying the background at the ``k``-th forecast
+    costs ``k`` propagations and as many adjoints, one sweep back to the
+    prior and one forward, and an application of each interval's noise;
+    linear in the forecasts made, where :class:`ExactCovariance`'s cost
+    doubles with each analysis. For the extended filter it is carried
+    through the derivatives the filter is given. A smoother takes it: its
+    backward pass holds the adjoint covariance on its own, and the smoothed
+    law keeps the background of the filtered law it corrects.
+
     The laws it returns hold no factor and cannot be drawn from as they are;
     ``with_dense_covariance()`` assembles one that can.
     """
@@ -1221,8 +1256,8 @@ class LowRankCovariance(CovarianceRepresentation):
                 a forecast carries it exactly. The claim is not checked here.
             rng: the generator that seeds the randomized compressions: of
                 a prior that is not the background, of every analysis, and
-                of every forecast when the background is not stationary, as
-                of a smoother's backward steps. One seed is spawned
+                of every forecast when the background is fixed and not
+                stationary, as of a smoother's backward steps. One seed is spawned
                 from it here, and nothing is drawn from it afterwards: each
                 compression draws its probes from a stream of its own, fixed
                 by that seed and by how many compressions lie behind the law
@@ -1243,7 +1278,10 @@ class LowRankCovariance(CovarianceRepresentation):
         """
         super().__init__(n_jobs=n_jobs)
         measure = None
-        if isinstance(background, GaussianMeasure):
+        free = background is _FREE_FORECAST
+        if free:
+            background = None
+        elif isinstance(background, GaussianMeasure):
             measure = background
             background = measure.covariance
             if background is None:
@@ -1258,16 +1296,55 @@ class LowRankCovariance(CovarianceRepresentation):
             )
         if int(rank) != rank or rank <= 0:
             raise ValueError(f"The rank is a positive integer; got {rank!r}.")
+        if free and stationary:
+            raise ValueError(
+                "A free-forecast background is carried by the forecasts and "
+                "is not claimed stationary."
+            )
         self._measure = measure
         self._background = background
+        self._free = free
         self._rank = int(rank)
         self._stationary = bool(stationary)
         self._seed = resolve_rng(rng).spawn(1)[0].bit_generator.seed_seq
 
+    @classmethod
+    def free_forecast(
+        cls,
+        /,
+        *,
+        rank: int,
+        rng: Generator | None = None,
+        n_jobs: int | None = None,
+    ) -> "LowRankCovariance":
+        """The representation whose background is the free forecast: the
+        filter's prior carried forward with the process noise and no data.
+
+        Args:
+            rank: the largest rank the departure is held to.
+            rng: the generator that seeds the randomized compressions of
+                the analyses, as for the constructor.
+            n_jobs: workers for the propagations and the applications of an
+                analysis, as for the constructor.
+
+        Returns:
+            The representation.
+
+        Raises:
+            ValueError: if the rank is not positive.
+        """
+        return cls(_FREE_FORECAST, rank=rank, rng=rng, n_jobs=n_jobs)
+
     @property
-    def background(self) -> LinearOperator:
-        """``B``, the covariance every held covariance departs from."""
+    def background(self) -> LinearOperator | None:
+        """``B``, the covariance every held covariance departs from; None
+        for the free forecast, which each law carries as its own."""
         return self._background
+
+    @property
+    def is_free_forecast(self) -> bool:
+        """Whether the background is the free forecast of the prior."""
+        return self._free
 
     @property
     def rank(self) -> int:
@@ -1280,7 +1357,13 @@ class LowRankCovariance(CovarianceRepresentation):
         return self._stationary
 
     def __repr__(self) -> str:
-        kind = "stationary" if self._stationary else "fixed"
+        kind = (
+            "free-forecast"
+            if self._free
+            else "stationary"
+            if self._stationary
+            else "fixed"
+        )
         return f"LowRankCovariance(rank={self._rank}, {kind} background)"
 
     # ----------------------------------------------------------------- #
@@ -1299,15 +1382,50 @@ class LowRankCovariance(CovarianceRepresentation):
         )
 
     def _law(
-        self, expectation: Any, departure: LowRankEig | None, compressions: int, /
+        self,
+        expectation: Any,
+        departure: LowRankEig | None,
+        compressions: int,
+        /,
+        *,
+        background: LinearOperator | None = None,
     ) -> GaussianMeasure:
-        """The law with covariance the background plus a departure, which
-        has the given number of randomized compressions behind it."""
+        """The law with covariance a background, the fixed one unless
+        another is given, plus a departure, which has the given number of
+        randomized compressions behind it."""
+        background = self._background if background is None else background
         departure = _as_spectral(departure)
-        covariance = BackgroundPlusLowRank(self._background, departure)
+        covariance = BackgroundPlusLowRank(background, departure)
         covariance._compressions = compressions
+        covariance._owner = self
         self._test_positivity(departure)
-        return _measure(self._background.domain, expectation, covariance)
+        return _measure(background.domain, expectation, covariance)
+
+    def _ours(self, covariance: LinearOperator, /) -> bool:
+        """Whether a covariance is one this representation holds."""
+        if not isinstance(covariance, BackgroundPlusLowRank):
+            return False
+        if self._free:
+            return getattr(covariance, "_owner", None) is self
+        return covariance.background is self._background
+
+    def _parts(
+        self, measure: GaussianMeasure, /
+    ) -> tuple[LinearOperator, _Spectral | None, int]:
+        """A law's background, its departure and the randomized
+        compressions behind it, as this representation holds it. A law it
+        did not make departs from the fixed background by what is
+        compressed now; with the free forecast it is its own background."""
+        covariance = measure.covariance
+        if self._ours(covariance):
+            return (
+                covariance.background,
+                _as_spectral(covariance.departure),
+                covariance._compressions,
+            )
+        if self._free:
+            return covariance, None, 0
+        return self._background, self._compressed(covariance - self._background), 1
 
     def _test_positivity(self, departure: _Spectral | None, /) -> None:
         """Warn if ``B + U S U*`` is seen not to be positive semidefinite.
@@ -1317,7 +1435,9 @@ class LowRankCovariance(CovarianceRepresentation):
         negative, a departure with no negative eigenvalue, and where the
         stationary form guarantees it, a departure with no positive one.
         """
-        if departure is None:
+        if departure is None or self._free:
+            # The free forecast's departure is a sum of reductions carried
+            # forward, negative semidefinite by construction.
             return
         values = departure.eigenvalues
         guaranteed = self._stationary and not np.any(values > 0.0)
@@ -1367,13 +1487,8 @@ class LowRankCovariance(CovarianceRepresentation):
         """The departure of a law, and how many randomized compressions lie
         behind it: as it is held when this representation holds it, and
         otherwise compressed now, which is the first."""
-        covariance = measure.covariance
-        if (
-            isinstance(covariance, BackgroundPlusLowRank)
-            and covariance.background is self._background
-        ):
-            return _as_spectral(covariance.departure), covariance._compressions
-        return self._compressed(covariance - self._background), 1
+        _, departure, compressions = self._parts(measure)
+        return departure, compressions
 
     def _compressed(self, departure: LinearOperator, /) -> _Spectral | None:
         """A departure given only as an operator, held to the rank.
@@ -1417,6 +1532,22 @@ class LowRankCovariance(CovarianceRepresentation):
         return _low_rank(space, basis, core, rank=self._rank)
 
     def _hold_measure(self, measure: GaussianMeasure, /) -> GaussianMeasure:
+        if self._free:
+            if self._ours(measure.covariance):
+                return measure
+            # The prior is the free forecast's start: a chain of no steps
+            # over it, which draws as the prior does.
+            base_draw = None
+            if measure.can_sample:
+                space = measure.domain
+
+                def base_draw(rng: Generator | None) -> Any:
+                    return space.subtract(measure.sample(rng=rng), measure.expectation)
+
+            start = _CongruenceChain(
+                measure.domain, measure.covariance, [], base_draw, []
+            )
+            return self._law(measure.expectation, None, 0, background=start)
         if measure.domain != self._background.domain:
             raise ValueError(
                 f"The background is on {self._background.domain!r}, and the "
@@ -1450,12 +1581,27 @@ class LowRankCovariance(CovarianceRepresentation):
     ) -> GaussianMeasure:
         space = measure.domain
         expectation = _forecast_expectation(measure, propagator, noise, expectation)
-        held, compressions = self._held(measure)
+        background, held, compressions = self._parts(measure)
         carried: list[Any] = []
         values = np.zeros(0)
         if held is not None:
             carried = propagator.apply_block(held.vectors, n_jobs=self._n_jobs)
             values = held.eigenvalues
+        if self._free:
+            # B <- Phi B Phi* + Q, held as its steps and drawn through them;
+            # the departure moves exactly, the noise cancelling from it.
+            addend = None if noise is None else noise.covariance
+            draw = _forecast_draw(propagator, noise)
+            if isinstance(background, _CongruenceChain):
+                carried_background = background._extended(propagator, addend, draw)
+            else:
+                carried_background = _CongruenceChain(
+                    space, background, [(propagator, addend)], None, [draw]
+                )
+            departure = _low_rank(space, carried, np.diag(values), rank=None)
+            return self._law(
+                expectation, departure, compressions, background=carried_background
+            )
         if self._stationary:
             # Phi B Phi* + Q == B, so only the departure moves, and it
             # moves exactly: its rank does not grow.
@@ -1480,12 +1626,37 @@ class LowRankCovariance(CovarianceRepresentation):
             mismatch.with_traits(Traits.SELF_ADJOINT),
             rank=min(self._rank, space.dim),
             rng=self._stream(compressions),
+            measure=self._probes(background),
             n_jobs=self._n_jobs,
         )
         return self._law(expectation, found, compressions + 1)
 
+    def _probes(self, background: LinearOperator, /) -> GaussianMeasure | None:
+        """The measure a compression draws its probes from, in place of
+        white noise, which a function space may not have: the free
+        forecast's own law, drawn through its history; or the fixed
+        background's measure, where it was given as one that samples."""
+        if self._free:
+            if isinstance(background, _CongruenceChain) and background.can_draw:
+                return GaussianMeasure(
+                    background.domain,
+                    covariance=background,
+                    sample=background.fluctuation,
+                    unsafe=True,
+                )
+            return None
+        if self._measure is not None and self._measure.can_sample:
+            return self._measure
+        return None
+
     def _from_below(
-        self, operator: LinearOperator, rank: int, stream: Generator, /
+        self,
+        operator: LinearOperator,
+        rank: int,
+        stream: Generator,
+        /,
+        *,
+        probes: GaussianMeasure | None = None,
     ) -> tuple[list[Any], np.ndarray]:
         """A non-negative operator of rank at most *rank*, replaced by one
         that is never larger: vectors ``y_i`` and a symmetric matrix ``M``
@@ -1507,6 +1678,7 @@ class LowRankCovariance(CovarianceRepresentation):
             power=0 if wanted >= rank else 1,
             max_rank=rank,
             rng=stream,
+            measure=probes,
             n_jobs=self._n_jobs,
         )
         if not basis:
@@ -1522,28 +1694,68 @@ class LowRankCovariance(CovarianceRepresentation):
         inverse = (rotation[:, kept] / values[kept]) @ rotation[:, kept].T
         return images, inverse
 
-    def _analysis(self, analysis: _Analysis, /) -> GaussianMeasure:
-        held, compressions = self._held(analysis.forecast)
-        vectors, core = self._from_below(
-            analysis.reduction, analysis.rank, self._stream(compressions)
+    def _exact_reduction(
+        self, analysis: _Analysis, /
+    ) -> tuple[list[Any], np.ndarray] | None:
+        """The reduction ``P_f H* S^-1 H P_f`` formed from its range, where
+        the data are few enough that a probing basis would span it anyway:
+        the vectors ``V_j = P_f H* e_j`` for the data space's basis, one
+        application of the forecast covariance a datum, and the matrix
+        ``S^-1 G^-1``, ``G`` the data space's Gram matrix, with which the
+        reduction is ``sum_jk V_j (S^-1 G^-1)_jk (V_k, .)``. None where the
+        normal equations are solved in the state space, or the data space
+        has no coordinates, or the data outnumber the rank and ten."""
+        data_space = analysis.data_space
+        inversion = analysis.inversion
+        if (
+            inversion.normal_operator.formalism != "data_space"
+            or not isinstance(data_space, CoordinateSpace)
+            or data_space.dim > min(self._rank + 10, analysis.space.dim)
+        ):
+            return None
+        size = data_space.dim
+        basis = [data_space.from_components(column) for column in np.identity(size)]
+        adjoint = analysis.observe.adjoint
+        sensed = [adjoint(e) for e in basis]
+        vectors = analysis.forecast.covariance.apply_block(sensed, n_jobs=self._n_jobs)
+        inverse = inversion.inverse_normal_operator.matrix(
+            form="components", n_jobs=self._n_jobs
         )
+        core = data_space.solve_gram_to_columns(np.asarray(inverse).T).T
+        return list(vectors), 0.5 * (core + core.T)
+
+    def _analysis(self, analysis: _Analysis, /) -> GaussianMeasure:
+        background, held, compressions = self._parts(analysis.forecast)
+        exact = self._exact_reduction(analysis)
+        if exact is not None:
+            vectors, core = exact
+        else:
+            vectors, core = self._from_below(
+                analysis.reduction,
+                analysis.rank,
+                self._stream(compressions),
+                probes=self._probes(background),
+            )
         core = -core
         if held is not None:
             vectors = [*held.vectors, *vectors]
             core = _block_diagonal(np.diag(held.eigenvalues), core)
         departure = _low_rank(analysis.space, vectors, core, rank=self._rank)
-        return self._law(analysis.expectation, departure, compressions + 1)
+        return self._law(
+            analysis.expectation, departure, compressions + 1, background=background
+        )
 
     def _adjoint_analysis(
         self, adjoint: LinearOperator | None, analysis: _Analysis, /
     ) -> LinearOperator:
         if adjoint is not None and not isinstance(adjoint, _Spectral):
             return super()._adjoint_analysis(adjoint, analysis)
-        _, compressions = self._held(analysis.forecast)
+        background, _, compressions = self._parts(analysis.forecast)
         vectors, core = self._from_below(
             analysis.information,
             analysis.rank,
             self._stream(compressions, backward=True),
+            probes=self._probes(background),
         )
         if adjoint is not None:
             back = analysis.residual.adjoint
@@ -1570,11 +1782,7 @@ class LowRankCovariance(CovarianceRepresentation):
         adjoint: LinearOperator | None,
         /,
     ) -> GaussianMeasure:
-        if not (
-            isinstance(covariance, BackgroundPlusLowRank)
-            and covariance.background is self._background
-            and isinstance(adjoint, _Spectral)
-        ):
+        if not (self._ours(covariance) and isinstance(adjoint, _Spectral)):
             return super()._smoothed(expectation, covariance, adjoint)
         # P - P L P with P = B + U S U* and L = Z T Z*: the departure gains
         # the directions P Z, and nothing is dropped.
@@ -1586,7 +1794,12 @@ class LowRankCovariance(CovarianceRepresentation):
             vectors = [*held.vectors, *vectors]
             core = _block_diagonal(np.diag(held.eigenvalues), core)
         departure = _low_rank(space, vectors, core, rank=None)
-        return self._law(expectation, departure, covariance._compressions)
+        return self._law(
+            expectation,
+            departure,
+            covariance._compressions,
+            background=covariance.background,
+        )
 
 
 def _block_diagonal(first: np.ndarray, second: np.ndarray, /) -> np.ndarray:

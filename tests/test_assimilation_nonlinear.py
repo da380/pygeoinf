@@ -734,6 +734,22 @@ class TestTheExtendedFilterOnANonlinearProblem:
             assert difference(analysis.expectation, mean) < 1e-10
             assert difference(component_covariance(analysis), covariance) < 1e-10
 
+    def test_a_free_forecast_background_holding_every_datum_is_the_recursion(
+        self, curved
+    ):
+        """The free forecast carried through the filter's own derivatives:
+        at a rank that holds every datum, nothing is dropped."""
+        held = LowRankCovariance.free_forecast(
+            rank=curved.problem.state_space.dim, rng=np.random.default_rng(2)
+        )
+        result = ExtendedKalmanFilter(
+            curved.problem, curved.prior, covariance=held, **EXACT
+        )(curved.data)
+        laws, _ = curved.by_hand()
+        for analysis, (mean, covariance) in zip(result.analyses, laws):
+            assert difference(analysis.expectation, mean) < 1e-9
+            assert difference(component_covariance(analysis), covariance) < 1e-9
+
     def test_the_evidence_is_that_of_the_linearized_predictions(self, curved):
         result = ExtendedKalmanFilter(
             curved.problem, curved.prior, covariance=DenseCovariance(), **EXACT

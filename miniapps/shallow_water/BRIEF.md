@@ -24,17 +24,19 @@ map: the channel periodic east to west, two continents and an island.
   the initial height, its extension prior for the wind.
 - **The data.** Tide gauges and altimetry tracks every six hours, as point
   values of the height.
-- **The answers.** On the linear option, the Kalman filter, the smoother and
-  the batch posterior, exact over a short window, and a low-rank filter over
-  the whole window with the free forecast as its background (an addition to
-  the library, section 9). On the nonlinear model, the extended Kalman
-  filter and the ensemble Kalman filter.
+- **The answers.** The ensemble Kalman filter on the nonlinear model,
+  localized with perturbed observations and in square-root form with
+  inflation alone. The operators the Kalman filters and the extended filter
+  need are built and checked (section 11), and the library gains the free
+  forecast as a background for a low-rank Kalman filter (section 9), but the
+  app does not run them.
 
-What it shows: at this size the Kalman filter is not viable over a real
-window even where it is exact, every exact Gaussian answer costing about one
-run back and forth over the window for each datum; the ensemble filter is
-what scales. And that the library does all of it with operators, while the
-backend may optimize steps.
+What it shows: the ensemble filter needs the model forward only and scales
+to a state of this size, where the Kalman filter, exact on the linear
+option, is not viable over a real window, every exact Gaussian answer
+costing about one run back and forth over the window for each datum. And
+that the library does all of it with operators, while the backend may
+optimize steps.
 
 ## 2. Rules for the work
 
@@ -168,16 +170,22 @@ marker for interior faces:
   dense element blocks, factored once).
 
 **The numerical flux** is this app's own Rusanov flux, with an exact
-derivative. MFEM's `RusanovFlux::Grad` freezes the wave speed and appears to
-put the flux Jacobian in without the ½ its `Eval` gives it
-(`fem/hyperbolic.cpp`); stage 2 confirms which with a Taylor test and
-reports it.
+derivative, the larger wave speed's included. MFEM 4.10's face gradient is
+not the residual's: `HyperbolicFormIntegrator::AssembleFaceGrad` adds the
+second side's block with the first side's sign (`fem/hyperbolic.cpp`, the
+trial-side-2 weight), for every numerical flux; and `RusanovFlux::Grad`
+leaves out the ½ that `Eval` puts on the flux Jacobian and holds the wave
+speed fixed. A Taylor test of MFEM's gradient falls only in proportion to
+the step. This app's `Grad` returns the second side's derivative negated,
+so that MFEM's assembly gives the residual's derivative (second order in
+the Taylor test, at the walls too); the walls use the derivative itself.
+The tests keep MFEM's own gradient first order on record.
 
 **Time stepping.** The three-stage strong-stability-preserving Runge-Kutta
 method, written out so that the tangent and the adjoint follow the same
-stages. A fixed step for a run, an integer number of steps to an interval,
-from the stability limit of the deepest water at the amplitude in use, with
-a margin.
+stages. A fixed step, a whole number of them to an hour, from the stability
+limit of the deepest water with a margin of 5 m in height and 2 m/s in
+speed, at a CFL number of 0.5.
 
 **The linear option** is the derivative of the right-hand side at rest,
 assembled once as a sparse matrix through the integrators' gradients; at
@@ -213,10 +221,12 @@ weights and IMPLEMENTATION.md states them.
    the DG solution between elements are dropped at each analysis time; for
    resolved waves they are of the size of the discretization error.
 
-**The wind** is renewed at each interval,
-`τ_{k+1} = a τ_k + √(1 − a²) ξ_k` with `a = exp(−Δt / T_w)`, `T_w` a day,
-and `ξ_k` the driven system's input over the interval. The linear option
-is then an `AdditiveDrivenSystem`; the nonlinear model a `DrivenSystem`.
+**The wind** decays through a run as `exp(−t / T_w)`, `T_w` a day, and is
+renewed at the end of each interval, `τ_{k+1} = a τ_k + √(1 − a²) ξ_k` with
+`a = exp(−Δt / T_w)` and `ξ_k` a draw of the wind's law: the process error,
+added to the state. Both models are then autonomous systems with an
+additive process error, and two propagators one after the other are one,
+but for what the projection drops between them.
 
 **Adjoints in the space's metric.** In coefficients the adjoint of an
 operator is `G⁻¹ Pᵀ G`, with `G` the space's Gram product and `G⁻¹` its
@@ -250,7 +260,7 @@ see. The point is made in IMPLEMENTATION.md.
 
 ## 8. The observations and the problem
 
-- **One problem for every method**: one truth, one record, one window.
+- **One problem**: one truth, one record, one window.
 - **Analyses every six hours.** At each, every gauge is read (the
   random-fields app's gauge places, 12 at quick and 20 at full), and the
   tracks passing in the interval are seen: the tracks split into as many
@@ -259,11 +269,11 @@ see. The point is made in IMPLEMENTATION.md.
 - **Point values of the height**, the random-fields app's point evaluation
   on the `η` copy. Noise isotropic on the data space: 0.02 m at the gauges,
   0.03 m on the tracks.
-- **The window**: three days, twelve analyses. The exact references use its
-  first day, four analyses.
-- **Two truths**, from the same initial state and the same wind
-  innovations: the linear option's for part B and the nonlinear model's for
-  part C, so that they differ only by the nonlinearity.
+- **The window**: three days, twelve analyses, at the full scale; the quick
+  scale's filters run over its first day, four.
+- **The truth** is a run of the nonlinear model from a draw of the initial
+  state's law, with the wind's kicks and the data's errors drawn in time
+  order.
 
 ## 9. The library addition: the free-forecast background
 
@@ -287,10 +297,14 @@ the process noise and no data, `B_k = Φ_k B_{k−1} Φ_k* + Q_k`.
 
 Built and tested in the library first (stage 4), against `ExactCovariance`
 on a small linear system: equal when the rank holds every datum, never
-below it when it does not. Part B needs it in the filter; whether the
-smoother takes it is settled at that stage, and if not, the smoother
-refuses it with a message. The API (how the free forecast is asked for) is
-settled there too, in the library's naming.
+below it when it does not; the smoother takes it too. Asked for as
+`LowRankCovariance.free_forecast(rank=...)`. Two changes came with it, for
+a state space without white noise and for the cost: the compressions draw
+their probes from the background's own law where it can be drawn from (the
+free forecast through its history, a fixed background given as a measure);
+and where the data are no more than the rank and ten, an analysis forms the
+reduction from its range, `P_f H*` and the factorized `S^-1`, at one
+application of the forecast covariance a datum in place of five.
 
 ## 10. Threads
 
@@ -316,49 +330,67 @@ settled there too, in the library's naming.
 
 ## 11. Parts
 
+The app's runs are the ensemble filters. The Kalman filters on the linear
+option (exact, the smoother and the batch posterior, and the low-rank filter
+with the free-forecast background) and the extended filter on the nonlinear
+model stay possible, since the operators they need are built and checked in
+part A, but the app does not run them: measured at the quick scale they
+cost too much to be part of it, which at this size is the point.
+
 **Part A, the model.** Printed: a lake at rest over the shelf stays at rest;
 the loop against MFEM's nonlinear form on an all-sea layout; mass conserved;
 energy never rising unforced and without friction; the linear option the
-derivative at rest; `check_derivative` (the Taylor remainder second order)
-on the nonlinear propagator; `check_operator`'s adjoint identities in the
-space's metric, linear and tangent; `check_propagator`; concurrent against
-serial. The time step and the cost of a propagation at both scales. The
-linear-nonlinear gap against the amplitude, which sets its default.
-Figures: the shelf's depth, the gap, and a free run (wind off) from a bump
-at the coast, a Kelvin wave travelling with the coast on its right.
+derivative at rest; the residual's derivative by a Taylor test and the
+propagator's by `check_derivative`'s central differences;
+`check_operator`'s adjoint identities in the space's metric, linear and
+tangent; `check_propagator`; concurrent against serial. The time step and
+the cost of a propagation at both scales. The linear-nonlinear gap against
+the amplitude, which sets its default. Figures: the shelf's depth, the gap,
+and a free run (wind off) from a bump at the coast, a Kelvin wave
+travelling with the coast on its right.
 
-**Part B, the linear option.** On the first day, the Kalman filter with
-`ExactCovariance`, the smoother and the batch posterior, agreeing to
-rounding in their expectations, their variances at points and their
-evidence. Over the window, the low-rank filter with the free-forecast
-background: its variance never below the exact one on the first day, its
-coverage of the truth after; its rank stated once, not swept. Figures:
-gauge records with the filter's bands, and maps of forecast and analysis.
-
-**Part C, the nonlinear model**, with the nonlinear truth. The extended
-filter, low rank with the free-forecast background through its
-derivatives; the ensemble filter in both forms, with inflation and
-localization, the correlation the random-fields app's extension prior and
-the multiplication that of values at the space's nodes; and part B's linear
-filter on the same data, for what the nonlinearity costs at the chosen
-amplitude. Each method's figures show its own forecast against its
-analysis; no head-to-head figure; the numbers printed.
+**Part B, the ensemble Kalman filter** on the nonlinear model, the truth a
+run of the nonlinear model: with perturbed observations, localized, the
+correlation the random-fields app's extension prior and the multiplication
+that of values at the space's nodes; and in square-root form with inflation
+alone (the library refuses a taper there). Each form's figure shows its own
+forecast against its own analysis at four gauges; no head-to-head figure;
+the numbers printed.
 
 ## 12. Scales
 
 One level coarser than the random-fields app's: quick on its coarse mesh
 (100 km cells, 528 sea elements, about 2,300 unknowns a field), full on its
-quick mesh (8,797 a field). A rough costing, before measurement: one
-propagation at the random-fields app's quick mesh about 1.5 s a model
-hour, the stability limit keeping the step near a minute; stage 2 measures,
-and if the measured costs are far from that, stop and ask.
+quick mesh (8,797 a field). Measured on one thread, order 2, quadrature of
+order 2p + 3 (lower orders lose the lake at rest at a raised level, by
+about 1e-7):
+
+| | quick | full |
+|---|---|---|
+| DG unknowns | 31,536 | 126,144 |
+| time step (CFL 0.5) | 62 s | 30 s |
+| nonlinear model, a model hour | 0.88 s | 7.0 s |
+| linear option's sparse product | 0.8 ms | 2.9 ms |
+
+The nonlinear model's time is almost all MFEM's integrators recomputing
+geometry and shapes at every point; the linear option, one sparse matrix,
+runs about seven times faster. Runs on threads scale about five times on
+six. The Kalman filters on the linear option cost, at quick on eight
+threads over the first two analyses, 202 s exact and 227 s low rank with
+the free-forecast background; the exact filter's cost doubles with each
+analysis and the low-rank filter's grows with the analyses behind it,
+which is why the app leaves them out. The localized ensemble filter's
+analysis costs about `N (m + N)` applications of the taper's correlation,
+`N` members and `m` data, and holds the GIL; at quick, twenty members and
+four analyses take about a quarter of an hour, and the full preset keeps
+twenty members over the twelve analyses.
 
 Every setting is an option of the scale, with a command-line option of its
-own name, as in the random-fields app: the cadence, the window, the exact
-references' analyses, the wind's correlation time, wind on or off, the
-amplitude, both depths, Coriolis, friction, the noise, the gauge and track
-counts and the track spacing, the refinements and orders, the ensemble's
-size, inflation and localization length, and the rank. `--quick` or
+own name, as in the random-fields app: the cadence, the window, the
+analyses the filters run over, the wind's correlation time, wind on or off,
+the amplitude, both depths, Coriolis, friction, the noise, the gauge and
+track counts and the track spacing, the refinements and orders, the
+ensemble's size, inflation and localization length, and the workers. `--quick` or
 `--full` chooses the preset; `--outdir` and `--threads` as in the
 random-fields app; one seed, one generator a part, the truth and the record
 one of their own.
@@ -384,9 +416,8 @@ Each stage ends with a stop and a report, and gets an independent review
    option, the tangent and adjoint with checkpointing, the initial and
    wind measures, the amplitude's default.
 4. **The library addition** of section 9, with its tests and documentation.
-5. **Part B.**
-6. **Part C.**
-7. **The app complete.** `run_all.py`, the app's slow test, README (what
+5. **Part B**, the ensemble filters.
+6. **The app complete.** `run_all.py`, the app's slow test, README (what
    the app is, how to build and run it, the numbers at the full scale) and
    IMPLEMENTATION.md (how it uses the library, in the order of the other
    apps' implementation documents); the app's row in
@@ -397,9 +428,10 @@ Each stage ends with a stop and a report, and gets an independent review
 
 - The particle filter (tutorial 17 shows its weights collapsing; here they
   would collapse at the first analysis).
+- Runs of the Kalman filters and of the extended filter (section 11).
 - MPI.
 - Wetting and drying, bores, limiters; a β-plane; tides.
 - Nonlinear variational assimilation, MAP, point and set answers.
-- Tuning sweeps of the ensemble's size, inflation, localization length or
-  the rank: each set once and stated.
+- Tuning sweeps of the ensemble's size, inflation or localization length:
+  each set once and stated.
 - Library changes beyond section 9.
