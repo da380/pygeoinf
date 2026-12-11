@@ -190,7 +190,7 @@ def save(fig: Any, path: pathlib.Path, /, *, title: str) -> None:
     print(f"figure written to {path}")
 
 
-# The colours of land and of the coast's edges on every map.
+# The colors of land and of the coast's edges on every map.
 LAND = "#d8c9a8"
 
 

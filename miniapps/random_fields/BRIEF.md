@@ -236,7 +236,7 @@ the representer `G⁻¹ b`, or both.
   data-space product `A Q A*` the library applies the Riesz map and then the
   Gram product, which cancel: the shortcut skips both. With `lazy=False`
   (`--no-lazy`) the backend computes every one the library asks for, the
-  answer agreeing to `5e-14`. This is the app's example of a backend
+  data-space products agreeing to `6.9e-13` (part A, full scale). This is the app's example of a backend
   optimizing what the library does correctly from operators alone; part A
   prints both costs (quick scale: 17 solves against 41 a product).
 - **One representation from the other, or one alone.** A field holds both
@@ -331,7 +331,7 @@ correlation, and its variance field costs one covariance application per
 point or carries sampling noise.
 
 **The coast-following prior.** A coast potential `ψ` (`src/coast.py`) from
-one multigrid solve of `(1 − L_c² Δ) ψ = 0` on the sea's interior degrees of
+one multigrid solve of `(1 + L_c² Δ) ψ = 0` on the sea's interior degrees of
 freedom, lifted by `ψ = 1` on the coast's, and
 
 ```
@@ -539,27 +539,56 @@ posterior. The README says once that the app gives the measure answer only,
 because it is an app about priors, and that the `mfem` app shows all three
 answers on a finite element space.
 
-- `LinearGaussianInversion`, matrix-free, the library's default solver.
+- `LinearGaussianInversion`, its normal equations solved in the data space
+  by Cholesky (`solver=CholeskySolver()`, set explicitly and said so in the
+  part): the data space is small and every application of `A Q A*` is a
+  covariance application, so the matrix is formed once (one covariance
+  application a datum) and every later solve is free. Conjugate gradients,
+  the default, take about as many iterations as there are data for the mean
+  (60 data-space products for 63 data at the quick scale), and again for
+  every posterior draw: 14 s a draw against 0.35 s. The model space stays
+  matrix-free.
 - The posterior mean, and the pointwise standard deviation of prior and
   posterior as sampled maps (with their standard errors), on the plotting
   grid.
-- Two regional averages, prior against posterior marginals: a disc in the
-  bay, where data are sparse and the coastal treatment matters, and a disc
-  in open water between tracks.
+- Two regional averages, prior against posterior marginals, exactly by
+  pushing each measure forward: a disc of radius 40 km in the bay (a gauge
+  on its coast), and a disc of open water in the southern channel at least
+  200 km from any coast, placed as far from the tracks' samples as that
+  allows.
 - The low-rank posterior, `LowRankGaussianPosterior.from_linear_problem`:
   the spectrum of the prior-preconditioned misfit Hessian (how many
   directions the data inform; along-track points closer than a correlation
   distance are largely redundant), and its pointwise standard deviation
-  against the full posterior's. The space has no pointwise product, so
-  pointwise quantities go through point evaluation, not
-  `pointwise_variance_reduction`.
+  against the full posterior's (both sampled). The space has no pointwise
+  product, so pointwise quantities go through point evaluation, not
+  `pointwise_variance_reduction`. The exact spectrum comes free from the
+  data-space matrix the Cholesky solver already holds, `R^-1/2 (S − R)
+  R^-1/2`, and checks the randomized eigenvalues. Measured at the quick
+  scale: 43 of 63 eigenvalues above one, the largest 107; the two smallest,
+  0.004, are track crossings, where an ascending and a descending track
+  sample nearly the same point (at the full scale exactly the same point, at
+  six places, and six eigenvalues are zero); rank 30 keeps 67% of the variance the data remove,
+  and its eigenvalues agree with the exact ones to `1.5e-3`, relatively. At
+  the full scale: 71 of 167 above one, the largest 202; rank 40 keeps 52%,
+  and its standard deviation is 1.17 times the full posterior's (median).
 - The evidence, `log_evidence`, an `Estimate`: over a grid of isotropic
   Robin priors in `ℓ` and `ν ∈ {3/2, 2, 5/2, 3}`; and at the truth's `ℓ`
   and `ν`, the coast-following Robin prior (the truth's own family), the
-  isotropic Neumann prior and the extension. The evidence then ranks
+  isotropic Robin prior, the isotropic Neumann prior and the extension. The
+  evidence then ranks
   anisotropy and coastal treatment as well as scale and smoothness. It
-  costs about one data-space application per datum for each prior, which
-  sets the grid and the data count together (section 11).
+  costs two covariance applications a datum for each prior: the Cholesky
+  solver forms the data-space matrix for the misfit, and the dense
+  log-determinant forms it again, the library keeping no matrix it has
+  probed. Measured at the quick scale (63 data): the coast-following Robin
+  prior first, the extension 1.8 below it, the isotropic Neumann 4.0, the
+  isotropic Robin at the same `ℓ` and `ν` 6.4, the grid's best 5.0. At the
+  full scale (167 data, another draw of the truth): the extension and the
+  coast-following prior level (0.05 apart), the Neumann 5.5 below, the
+  isotropic Robin 6.4, the grid's best (`ℓ = 120` km, `ν = 2`) 5.0. One
+  truth decides between priors this close; the evidence's spread over
+  truths is not measured.
 
 ## 10. Parts
 
@@ -615,8 +644,10 @@ written to `results/` (`results/quick/` at the quick scale).
   posterior mean, prior and posterior standard deviation maps, the two
   regional marginals, the low-rank spectrum and its standard deviation
   against the full posterior's.
-- **E, the evidence** (`evidence.py`). The `ℓ`, `ν` grid and the three
-  variants at the truth's `ℓ` and `ν`, as a figure and a printed table.
+- **E, the evidence** (`evidence.py`). The `ℓ`, `ν` grid and four priors
+  at the truth's `ℓ` and `ν` (coast-following Robin, isotropic Robin,
+  isotropic Neumann, the extension), as a figure and a printed table, with
+  each log evidence's misfit and `log det S` beside it.
 
 `run_all.py` runs them in order. `tests/test_miniapp_random_fields.py`,
 marked `slow`, skips with a reason when MFEM is not installed or the
@@ -628,28 +659,39 @@ the same command line, and runs every part at it.
 ## 11. Scales
 
 Measured cost of one data-space product `A Q A* e` (point values, the
-Robin prior at `ν = 5/2`, four threads): 17 solves and 76 ms at the quick
-scale, 19 solves and 0.42 s at the full; without the shortcut 40 and 46
-solves, 0.13 s and 0.78 s. The evidence costs about one product a datum for
-each prior, so the data count, the grid and the evidence's own mesh are all
-options, the presets moderate:
+isotropic Robin prior at `ν = 5/2`, four threads): 17 solves and 76 ms at
+the quick scale, 19 solves and 0.42 s at the full; without the shortcut 40
+and 46 solves, 0.13 s and 0.78 s. The coast-following prior's covariance,
+`L L*`, takes 38 solves at the quick scale and 46 at the full. The
+posterior's data-space matrix costs one covariance application a datum, and
+each prior's evidence two, so the data count, the rank, the draws, the grid
+and the evidence's own mesh are all options:
 
 | | quick | full |
 |---|---|---|
 | mesh (`--refinements`) | `h = 50` km, 8.8k sea dofs | `h = 25` km, 34k sea dofs |
-| data | about 60: 12 gauges, 4 tracks | about 200: 20 gauges, 8 tracks |
+| data | 63: 12 gauges, 4 tracks sampled every 140 km | 167: 20 gauges, 8 tracks every 80 km |
+| low-rank posterior (`--rank`) | 30 | 40 |
+| draws a map (`--samples`) | 60 | 150 |
 | evidence `ℓ` | `{80, 120}` km | `{60, 80, 100, 120}` km |
 | evidence `ν` | `{2, 3}` | `{3/2, 2, 5/2, 3}` |
-| evidence mesh (`--evidence-refinements`) | the quick mesh | the quick mesh (the full one costs about five times as much) |
-| run time | under a minute a part (the test runs it) | a few minutes a part |
+| evidence mesh (`--evidence-refinements`) | the quick mesh | the quick mesh |
+| run time, parts A to E | 32 s, 72 s, 29 s, 101 s, 2 min: 6 min | 3, 7, 5, 28, 9 min: 52 min |
 
-The evidence on the quick mesh: part A's torus check puts its covariances
-within `5e-4` of exact at `ℓ = 100` km, and within a few times that at
-`ℓ = 60`; the README states the effect on the log evidence once, measured.
-Domain, space (`s = 5/4`, `ℓ_s = 25` km), `σ = 0.1` m, the noise and the
-truth are the same at both scales. Every field of the scale is an option of
-its own name, with `--quick` or `--full` choosing the preset, `--outdir`,
-`--threads` and `--lazy/--no-lazy`; one seed, one generator per part.
+At the full scale part D's posterior mean takes 5.4 min (167 covariance
+applications at 46 solves), the 450 draws of the three sampled maps 14 min,
+and the rank-40 low-rank posterior 7.4 min. `--samples`, `--rank` and the
+data's own options lower it.
+
+The evidence on a coarser mesh than the truth's: at the quick design, on
+the mesh of no refinements against one, the coast-following prior's log
+evidence is 73.55 against 73.47 and the other variants' differences from it
+move by at most 0.04. Domain, space (`s = 5/4`, `ℓ_s = 25` km), `σ = 0.1`
+m, the noise, the truth's prior and the seed are the same at both scales;
+the truth is drawn on the working mesh, so it differs between them. Every
+field of the scale is an option of its own name, with `--quick` or `--full`
+choosing the preset, `--outdir`, `--threads` and `--lazy/--no-lazy`; one
+seed, one generator per part, and the truth and the data one of their own.
 
 ## 12. Order of work
 

@@ -40,7 +40,7 @@ void panel_point(int side, double s, double phi, double& xi, double& eta) {
     }
 }
 
-// The coast's angle at a panel parameter: equiangular, the panel's centre
+// The coast's angle at a panel parameter: equiangular, the panel's center
 // facing its side and its ends at the diagonals.
 double panel_angle(int side, double phi) { return side * PI / 2.0 + phi * PI / 4.0; }
 
@@ -247,7 +247,7 @@ Quality mesh_quality(mfem::Mesh& mesh, const Layout& layout) {
     const int order = 2 * std::max(1, layout.geometry_order);
     Quality quality;
     quality.smallest_determinant = mfem::infinity();
-    mfem::Vector centre(2);
+    mfem::Vector center(2);
     for (int e = 0; e < mesh.GetNE(); ++e) {
         const mfem::IntegrationRule& rule = lobatto.Get(mesh.GetElementBaseGeometry(e), order);
         mfem::ElementTransformation* T = mesh.GetElementTransformation(e);
@@ -264,12 +264,12 @@ Quality mesh_quality(mfem::Mesh& mesh, const Layout& layout) {
         if (ratio < quality.worst_ratio) {
             quality.worst_ratio = ratio;
             quality.worst_element = e;
-            mesh.GetElementCenter(e, centre);
-            quality.worst_block = block_at(layout, centre(0), centre(1));
+            mesh.GetElementCenter(e, center);
+            quality.worst_block = block_at(layout, center(0), center(1));
         }
     }
     // The coast: each face between sea and land inside a block, sampled and
-    // compared with the block's curve in polar coordinates about its centre.
+    // compared with the block's curve in polar coordinates about its center.
     double xy[2];
     mfem::Vector point(xy, 2);
     for (int f = 0; f < mesh.GetNumFaces(); ++f) {

@@ -41,6 +41,19 @@ class Scale:
         along_length: the coast-following prior's along-shore length at a
             straight coast, km.
         coastal_band: the width L_c of the coastal band it follows, km.
+        gauges: the number of tide gauges, at most 24.
+        tracks: the number of altimetry tracks, half ascending and half
+            descending.
+        track_spacing: the spacing of the samples along a track, km.
+        gauge_noise: the gauges' noise standard deviation, m.
+        track_noise: the tracks' noise standard deviation, m.
+        rank: the directions the low-rank posterior keeps, those the data
+            inform most; at most the number of data.
+        evidence_lengths: the prior lengths l of the evidence's grid, km.
+        evidence_smoothness: the smoothness values nu of the evidence's grid.
+        evidence_refinements: the refinements of the mesh the evidence is
+            computed on, at most the working mesh's; the truth and the data
+            are always the working mesh's.
     """
 
     name: str
@@ -62,6 +75,15 @@ class Scale:
     plot_spacing: float
     along_length: float
     coastal_band: float
+    gauges: int
+    tracks: int
+    track_spacing: float
+    gauge_noise: float
+    track_noise: float
+    rank: int
+    evidence_lengths: tuple[float, ...]
+    evidence_smoothness: tuple[float, ...]
+    evidence_refinements: int
 
 
 QUICK = Scale(
@@ -84,7 +106,26 @@ QUICK = Scale(
     plot_spacing=20.0,
     along_length=250.0,
     coastal_band=150.0,
+    gauges=12,
+    tracks=4,
+    track_spacing=140.0,
+    gauge_noise=0.02,
+    track_noise=0.03,
+    rank=30,
+    evidence_lengths=(80.0, 120.0),
+    evidence_smoothness=(2.0, 3.0),
+    evidence_refinements=1,
 )
 FULL = dataclasses.replace(
-    QUICK, name="full", refinements=2, samples=150, plot_spacing=10.0
+    QUICK,
+    name="full",
+    refinements=2,
+    samples=150,
+    plot_spacing=10.0,
+    gauges=20,
+    tracks=8,
+    track_spacing=80.0,
+    rank=40,
+    evidence_lengths=(60.0, 80.0, 100.0, 120.0),
+    evidence_smoothness=(1.5, 2.0, 2.5, 3.0),
 )

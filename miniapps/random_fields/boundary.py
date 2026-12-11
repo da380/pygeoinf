@@ -159,7 +159,7 @@ def run(scale: Scale, /, *, outdir: pathlib.Path) -> dict:
     # The exact profile from the island, on the island alone, against the annulus.
     island_map = dm.build(dm.island_layout(scale), scale)
     island_space = space_of(island_map, scale)
-    cx, cy = dm.block_centre(island_map.layout, 0)
+    cx, cy = dm.block_center(island_map.layout, 0)
     points = np.column_stack(
         [cx + dm.ISLAND_RADIUS + DISTANCES, np.full_like(DISTANCES, cy)]
     )
@@ -232,17 +232,20 @@ def run(scale: Scale, /, *, outdir: pathlib.Path) -> dict:
         ),
     }
     headland = {}
+    across_ratio = {}
     for coast, (field_space, prior, field_grid) in fields.items():
         evaluation = point_evaluation(field_space, [beside, across])
         column = prior.measure.covariance(evaluation.adjoint(np.array([1.0, 0.0])))
         at_points = evaluation(column)
         headland[coast] = field_grid(column) / at_points[0]
+        across_ratio[coast] = float(at_points[1] / at_points[0])
         print(
             f"  beside the headland at ({beside[0]:.0f}, {beside[1]:.0f}) km, {TITLES[coast]}: "
             f"covariance with the far side at ({across[0]:.0f}, {across[1]:.0f}) km over the "
             f"variance {at_points[1] / at_points[0]:.3f}"
         )
     results["headland"] = headland
+    results["across_headland"] = across_ratio
 
     _figures(
         scale,
@@ -305,7 +308,7 @@ def _figures(
         f"{scale.samples} draws each ({scale.name})",
     )
 
-    colours = {
+    colors = {
         "neumann": "#1f5fa8",
         "robin": "#3a8a4a",
         "dirichlet": "#d07a1e",
@@ -317,7 +320,7 @@ def _figures(
             DISTANCES,
             ratio,
             "o",
-            color=colours[coast],
+            color=colors[coast],
             ms=4,
             label=f"{TITLES[coast]}, finite elements",
         )
@@ -325,7 +328,7 @@ def _figures(
             axes[0].plot(
                 DISTANCES,
                 images[coast],
-                color=colours[coast],
+                color=colors[coast],
                 lw=1.5,
                 label=f"{coast}, images",
             )
@@ -335,14 +338,14 @@ def _figures(
             DISTANCES,
             ratio,
             "o",
-            color=colours[coast],
+            color=colors[coast],
             ms=4,
             label=f"{TITLES[coast]}, finite elements",
         )
         axes[1].plot(
             DISTANCES,
             reference,
-            color=colours[coast],
+            color=colors[coast],
             lw=1.5,
             label=f"{coast}, the library's annulus",
         )

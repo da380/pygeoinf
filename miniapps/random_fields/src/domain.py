@@ -31,7 +31,7 @@ __all__ = [
     "WEST",
     "EAST",
     "ISLAND",
-    "block_centre",
+    "block_center",
     "coast_point",
 ]
 
@@ -93,7 +93,7 @@ def channel_layout(scale: Scale, /) -> Any:
 
 def island_layout(scale: Scale, /, *, cells: int = 24) -> Any:
     """A torus of ``cells`` by ``cells`` design cells with the island alone at
-    its centre."""
+    its center."""
     half = cells // 2
     island = mf.Block(
         half - 2,
@@ -143,8 +143,8 @@ def build(layout: Any, scale: Scale, /, *, refinements: int | None = None) -> Do
     return Domain(layout=layout, coarse=coarse, hierarchy=hierarchy)
 
 
-def block_centre(layout: Any, index: int, /) -> tuple[float, float]:
-    """The centre of a block of a map, km."""
+def block_center(layout: Any, index: int, /) -> tuple[float, float]:
+    """The center of a block of a map, km."""
     block = layout.blocks[index]
     return ((block.i0 + 0.5 * block.n) * CELL, (block.j0 + 0.5 * block.n) * CELL)
 
@@ -152,8 +152,8 @@ def block_centre(layout: Any, index: int, /) -> tuple[float, float]:
 def coast_point(
     layout: Any, index: int, theta: float, /, *, offset: float = 0.0
 ) -> tuple[float, float]:
-    """The point of a block's coast at angle *theta* from its centre, moved
+    """The point of a block's coast at angle *theta* from its center, moved
     *offset* km further out along the same ray (into the sea)."""
-    cx, cy = block_centre(layout, index)
+    cx, cy = block_center(layout, index)
     radius = layout.blocks[index].coast.r(theta) + offset
     return (cx + radius * math.cos(theta), cy + radius * math.sin(theta))

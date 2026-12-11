@@ -56,14 +56,14 @@ OPEN_WATER = (
 # The anisotropy of the bare torus's second check: lengths 150 and 70 km,
 # the long axis turned 30 degrees from x.
 ANISOTROPY = (150.0, 70.0, math.radians(30.0))
-# The bare torus: 16 by 16 design cells, the centre the covariances are
+# The bare torus: 16 by 16 design cells, the center the covariances are
 # measured from, and how far out.
 BARE_CELLS = 16
-CENTRE = (800.0, 800.0)
+CENTER = (800.0, 800.0)
 REACH = 400.0
 
 
-def _tensor(long: float, short: float, angle: float) -> tuple[float, float, float]:
+def tensor_of(long: float, short: float, angle: float) -> tuple[float, float, float]:
     """``Theta = R diag(long^2, short^2) R^T`` as ``(xx, xy, yy)``."""
     c, s = math.cos(angle), math.sin(angle)
     xx = long**2 * c * c + short**2 * s * s
@@ -72,25 +72,25 @@ def _tensor(long: float, short: float, angle: float) -> tuple[float, float, floa
     return (xx, xy, yy)
 
 
-def _rays(centre: tuple[float, float], /) -> tuple[np.ndarray, np.ndarray]:
-    """Points along x, along y and along the diagonal from the centre, and
+def rays_from(center: tuple[float, float], /) -> tuple[np.ndarray, np.ndarray]:
+    """Points along x, along y and along the diagonal from the center, and
     their distances from it."""
     distances = np.linspace(0.0, REACH, 17)
     directions = np.array([[1.0, 0.0], [0.0, 1.0], [1.0, 1.0] / np.sqrt(2.0)])
     points = np.array(
-        [np.asarray(centre) + d * u for u in directions for d in distances]
+        [np.asarray(center) + d * u for u in directions for d in distances]
     )
     return points, distances
 
 
-def _covariance_column(measure: Any, evaluation: Any, /) -> np.ndarray:
+def covariance_column(measure: Any, evaluation: Any, /) -> np.ndarray:
     """The covariance of the value at the first point with the value at each."""
     unit = np.zeros(evaluation.codomain.dim)
     unit[0] = 1.0
     return evaluation(measure.covariance(evaluation.adjoint(unit)))
 
 
-def _exact_torus(
+def exact_torus(
     lengths: tuple[float, float],
     points: np.ndarray,
     /,
@@ -109,7 +109,7 @@ def _exact_torus(
     quadratic = xx * k[0] ** 2 + 2.0 * xy * k[0] * k[1] + yy * k[1] ** 2
     symbol = eta**2 * (1.0 + quadratic) ** -(smoothness + 1.0)
     measure = space.invariant_measure(symbol * gram)
-    return _covariance_column(measure, space.point_evaluation_operator(points))
+    return covariance_column(measure, space.point_evaluation_operator(points))
 
 
 def run(scale: Scale, /, *, outdir: pathlib.Path) -> dict:
@@ -231,7 +231,7 @@ def run(scale: Scale, /, *, outdir: pathlib.Path) -> dict:
     rows = []
     torus_rows = []
     point = np.array([[812.3, 777.7]])
-    rays, distances = _rays(CENTRE)
+    rays, distances = rays_from(CENTER)
     lengths = (BARE_CELLS * 100.0, BARE_CELLS * 100.0)
     exact = {}
     columns = {}
@@ -252,13 +252,13 @@ def run(scale: Scale, /, *, outdir: pathlib.Path) -> dict:
         evaluation = point_evaluation(sobolev, rays)
         for name, tensor in (
             ("isotropic", None),
-            ("anisotropic", _tensor(*ANISOTROPY)),
+            ("anisotropic", tensor_of(*ANISOTROPY)),
         ):
             bare_prior = prior_of(sobolev, scale, coast="neumann", tensor=tensor)
-            column = _covariance_column(bare_prior.measure, evaluation)
+            column = covariance_column(bare_prior.measure, evaluation)
             if name not in exact:
                 theta = tensor or (scale.length**2, 0.0, scale.length**2)
-                exact[name] = _exact_torus(
+                exact[name] = exact_torus(
                     lengths,
                     rays,
                     eta=bare_prior.eta,
@@ -289,27 +289,37 @@ def run(scale: Scale, /, *, outdir: pathlib.Path) -> dict:
 
     # What the shortcut saves: one data-space product, both ways.
     costs = {}
+    products = {}
     for lazy in (True, False):
         lazy_space = space_of(main, scale, lazy=lazy)
         lazy_prior = prior_of(lazy_space, scale, coast="robin")
         evaluation = point_evaluation(lazy_space, OPEN_WATER)
         mf.reset_solves()
         clock = time.perf_counter()
+        product = []
         for k in range(len(OPEN_WATER)):
             unit = np.zeros(len(OPEN_WATER))
             unit[k] = 1.0
-            evaluation(lazy_prior.measure.covariance(evaluation.adjoint(unit)))
+            product.append(
+                evaluation(lazy_prior.measure.covariance(evaluation.adjoint(unit)))
+            )
         costs[lazy] = (
             mf.solves() / len(OPEN_WATER),
             (time.perf_counter() - clock) / len(OPEN_WATER),
         )
+        products[lazy] = np.array(product)
+    agreement = float(
+        np.max(np.abs(products[True] - products[False]))
+        / np.max(np.abs(products[False]))
+    )
     print(
         "  one data-space product A Q A* e: "
         f"{costs[True][0]:.0f} solves and {costs[True][1] * 1e3:.0f} ms with representers held "
         f"as loads, {costs[False][0]:.0f} solves and {costs[False][1] * 1e3:.0f} ms with every "
-        "Riesz map and Gram product computed"
+        f"Riesz map and Gram product computed; the two agree to {agreement:.1e}"
     )
     results["costs"] = costs
+    results["lazy_agreement"] = agreement
 
     _figures(scale, outdir, main, rows, limit, columns, exact, distances, powers)
     print(f"  part A: {time.perf_counter() - started:.1f} s")
@@ -337,9 +347,9 @@ def _figures(
     fig, axes = plt.subplots(
         1, 2, figsize=(15, 5.4), gridspec_kw={"width_ratios": [1.6, 1]}
     )
-    for attribute, colour in ((2, "#a8957a"), (1, "#3b6ea5")):
+    for attribute, color in ((2, "#a8957a"), (1, "#3b6ea5")):
         edges = outlines[attributes == attribute].reshape(-1, 12, 2)
-        axes[0].add_collection(LineCollection(edges, colors=colour, linewidths=0.5))
+        axes[0].add_collection(LineCollection(edges, colors=color, linewidths=0.5))
     frame_map(axes[0], main.lengths)
     axes[0].set_title("coarse mesh: sea (blue) and land (brown) elements")
     finest = main.hierarchy.levels - 1
@@ -381,7 +391,7 @@ def _figures(
     axes[0].legend(frameon=False, fontsize=8)
     tidy(axes[0])
     finest_refinement = max(r for _, r in columns)
-    colours = ("#1f5fa8", "#d07a1e", "#3a8a4a")
+    colors = ("#1f5fa8", "#d07a1e", "#3a8a4a")
     rays = ("along x", "along y", "along the diagonal")
     for ax, name in zip(axes[1:], ("isotropic", "anisotropic")):
         reference = exact[name].reshape(3, -1)
@@ -390,12 +400,12 @@ def _figures(
             ax.plot(
                 distances,
                 reference[k] / reference[0, 0],
-                color=colours[k],
+                color=colors[k],
                 lw=2,
                 label=f"exact, {rays[k]}",
             )
             ax.plot(
-                distances, computed[k] / reference[0, 0], "o", color=colours[k], ms=4
+                distances, computed[k] / reference[0, 0], "o", color=colors[k], ms=4
             )
         if name == "isotropic":
             ax.plot(
@@ -409,7 +419,7 @@ def _figures(
                 label="Matérn in the plane",
             )
         ax.set_xlabel("distance (km)")
-        ax.set_ylabel("correlation with the centre")
+        ax.set_ylabel("correlation with the center")
         ax.set_title(
             f"Bare torus, {name}: exact lines, finite element dots", fontsize=11
         )
@@ -423,7 +433,7 @@ def _figures(
 
     # The rational approximations' errors.
     fig, ax = plt.subplots(figsize=(8, 4.6))
-    for (name, power), colour in zip(
+    for (name, power), color in zip(
         powers, ("#1f5fa8", "#d07a1e", "#3a8a4a", "#8a3a8a")
     ):
         x = np.geomspace(1.0, power.upper, 4000)
@@ -431,7 +441,7 @@ def _figures(
         ax.loglog(
             x,
             np.maximum(error, 1e-17),
-            color=colour,
+            color=color,
             lw=1.5,
             label=f"{name}, {power.rational.terms} terms",
         )

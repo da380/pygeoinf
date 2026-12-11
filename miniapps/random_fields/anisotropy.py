@@ -1,8 +1,8 @@
 """Part C, the coast-following prior: correlations longer along the shore
 than across it, fading offshore.
 
-The coast potential ``psi`` (``src/coast.py``) solves ``(1 - L_c^2
-Laplacian) psi = 0`` in the sea with ``psi = 1`` on every coast, and
+The coast potential ``psi`` (``src/coast.py``) solves ``(1 + L_c^2
+Laplacian) psi = 0`` (the Laplacian the positive one, ``-div grad``) in the sea with ``psi = 1`` on every coast, and
 
     Theta = l^2 I + (l_along^2 - l^2) L_c^2 (grad^perp psi)(grad^perp psi)^T
 
@@ -61,7 +61,7 @@ OFFSHORE = 30.0
 def _places(main: dm.Domain, /) -> dict[str, tuple[float, float]]:
     """The four places: off the south coast, off the island's east side, off
     the headland's tip, and in the open sea."""
-    island = dm.block_centre(main.layout, dm.ISLAND)
+    island = dm.block_center(main.layout, dm.ISLAND)
     return {
         "straight coast": (1600.0, 200.0 + OFFSHORE),
         "island": (island[0] + dm.ISLAND_RADIUS + OFFSHORE, island[1]),
@@ -366,11 +366,11 @@ def _figures(
     draw_land(ax, polygons)
     xs = np.arange(100.0, main.lengths[0], 200.0)
     ys = np.arange(260.0, 1800.0, 200.0)
-    centres = np.array([(x, y) for x in xs for y in ys])
-    _, _, _, inside = field.potential.evaluate(np.ascontiguousarray(centres))
-    centres = centres[inside > 0]
-    tensors = field.tensor.tensor(np.ascontiguousarray(centres))
-    for centre, (xx, xy, yy) in zip(centres, tensors):
+    centers = np.array([(x, y) for x in xs for y in ys])
+    _, _, _, inside = field.potential.evaluate(np.ascontiguousarray(centers))
+    centers = centers[inside > 0]
+    tensors = field.tensor.tensor(np.ascontiguousarray(centers))
+    for center, (xx, xy, yy) in zip(centers, tensors):
         values, vectors = np.linalg.eigh(np.array([[xx, xy], [xy, yy]]))
         half = [
             half_distance(length=math.sqrt(v), smoothness=scale.smoothness)
@@ -379,7 +379,7 @@ def _figures(
         angle = math.degrees(math.atan2(vectors[1, 1], vectors[0, 1]))
         ax.add_patch(
             Ellipse(
-                centre,
+                center,
                 width=2 * half[1] * 0.35,
                 height=2 * half[0] * 0.35,
                 angle=angle,

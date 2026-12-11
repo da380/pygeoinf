@@ -1,6 +1,7 @@
 """The coast potential and the coast-following tensor.
 
-The potential solves ``(1 - L_c^2 Laplacian) psi = 0`` in the sea with
+The potential solves ``(1 + L_c^2 Laplacian) psi = 0``, the Laplacian the
+positive one, ``-div grad``, in the sea with
 ``psi = 1`` on every coast: one elliptic solve on the sea's interior degrees
 of freedom, lifted by the coast's. Near a straight coast it is
 ``exp(-d / L_c)``, ``d`` the distance from the coast; where two coasts are

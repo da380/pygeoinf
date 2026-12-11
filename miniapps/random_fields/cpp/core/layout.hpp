@@ -15,14 +15,14 @@ constexpr int SEA = 1;
 constexpr int LAND = 2;
 
 // A Gaussian bump in a coast's radius: amplitude in km (negative for a bay),
-// the angle of its centre and its angular width, in radians.
+// the angle of its center and its angular width, in radians.
 struct Bump {
     double amplitude = 0.0;
     double angle = 0.0;
     double width = 0.3;
 };
 
-// A star-shaped coast about its block's centre: r(theta) is the radius plus
+// A star-shaped coast about its block's center: r(theta) is the radius plus
 // the bumps.
 struct Coast {
     double radius = 100.0;
