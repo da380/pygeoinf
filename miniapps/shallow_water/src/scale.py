@@ -1,9 +1,11 @@
 """The scale: every setting of a run, with a quick and a full preset.
 
-Every field is an option of the scripts' command line, of its own name. The
-quick preset runs on the map's coarse mesh with a day of analyses; the full
-one on the mesh refined once, with more gauges and tracks and the whole
-window. The model and its measures are otherwise the same at both.
+Every field is an option of the scripts' command line, of its own name.
+Both presets run on the map's coarse mesh: the quick one with a day of
+analyses, the full one with more gauges and tracks and the whole window.
+The model and its measures are otherwise the same at both;
+``--refinements 1`` refines the mesh once, at four times the unknowns and
+twice the steps.
 """
 
 from __future__ import annotations
@@ -192,19 +194,18 @@ QUICK = Scale(
     arrow_spacing=100.0,
     animation_start="draw",
     animation_hours=48.0,
-    frame_minutes=30.0,
-    frames_per_second=12,
+    frame_minutes=15.0,
+    frames_per_second=8,
     animation_dpi=100,
     animation_spacing=None,
     animation_format="gif",
     animation_form="stochastic",
-    analysis_hold=6,
+    analysis_hold=8,
     animation_error=False,
 )
 FULL = dataclasses.replace(
     QUICK,
     name="full",
-    refinements=1,
     filter_analyses=12,
     gauges=20,
     tracks=8,

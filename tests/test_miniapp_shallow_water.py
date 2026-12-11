@@ -166,6 +166,7 @@ def test_b_the_ensemble_filter(results):
     assert abs(b["correlation_variance"] - 1.0) < 0.1
     for form in ("stochastic", "square_root"):
         score = b[form]
+        assert score["broke"] is None
         assert len(score["errors"]) == 2
         assert all(math.isfinite(e) and e > 0.0 for e in score["errors"])
         assert all(spread > 0.0 for spread in score["spreads"])
@@ -176,6 +177,51 @@ def test_b_the_ensemble_filter(results):
             assert np.sqrt(np.mean(analysis[1] ** 2)) < np.sqrt(
                 np.mean(forecast[1] ** 2)
             )
+
+
+class _Breaking:
+    """A started filter whose forecast to the second datum raises."""
+
+    def __init__(self, error: Exception) -> None:
+        self.error, self.analyzed = error, []
+
+    def analyze(self, datum):
+        if len(self.analyzed) == 1:
+            raise self.error
+        self.analyzed.append(datum)
+
+    def result(self):
+        return tuple(self.analyzed)
+
+
+def test_a_filter_whose_member_runs_dry_ends_at_the_analysis_before(app):
+    error = app["native"].mfemfields.ModelBreak(
+        "The sea ran dry: a depth of -0.1 m, at a depth at rest of 25 m."
+    )
+    result, broke = app["filtering"].assimilate(_Breaking(error), ["a", "b", "c"])
+    assert result == ("a",)
+    assert broke == str(error)
+
+
+def test_a_filter_raises_errors_other_than_the_models_break(app):
+    with pytest.raises(RuntimeError, match="singular"):
+        app["filtering"].assimilate(_Breaking(RuntimeError("singular")), ["a", "b"])
+
+
+def test_a_run_that_leaves_the_models_range_raises_its_break(app, scale):
+    """A height far below the depth at rest runs the sea dry at once, and a
+    state that is not a number is caught at the run's end if not before."""
+    s = app["experiment"].setup(scale)
+    native, n = s.water.native, s.water.native.sea_size
+    break_ = app["native"].mfemfields.ModelBreak
+    assert issubclass(break_, RuntimeError)
+    dry = native.copy_in(np.full(n, -1000.0), np.zeros(n), np.zeros(n))
+    with pytest.raises(break_, match="ran dry"):
+        native.run(dry, 1, s.water.dt)
+    broken = native.copy_in(np.zeros(n), np.zeros(n), np.zeros(n))
+    broken[-1] = np.nan
+    with pytest.raises(break_, match="not a number"):
+        native.run(broken, 1, s.water.dt)
 
 
 def test_the_figures_were_written(results):

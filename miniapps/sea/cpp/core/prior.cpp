@@ -73,20 +73,26 @@ void MaternPrior::set_threads(int threads) {
     factor_->set_threads(threads);
 }
 
-Field MaternPrior::covariance(Field& x) {
+Field MaternPrior::covariance(Field& x) { return covariance_of_load(space_.load(x)); }
+
+Field MaternPrior::factor(Field& w) { return factor_of_values(white_.values(w)); }
+
+Field MaternPrior::factor_adjoint(Field& x) { return factor_adjoint_of_load(space_.load(x)); }
+
+Field MaternPrior::covariance_of_load(const mfem::Vector& load) const {
     if (weighted_mass_) {
-        Field w = factor_adjoint(x);
-        return factor(w);
+        const Field w = factor_adjoint_of_load(load);
+        return factor_of_values(w.values);
     }
     mfem::Vector u;
-    covariance_->apply_load(load_to_prior(space_.load(x)), u);
+    covariance_->apply_load(load_to_prior(load), u);
     u *= eta_ * eta_;
     return space_.from_values(values_to_space(u));
 }
 
-Field MaternPrior::factor(Field& w) {
+Field MaternPrior::factor_of_values(const mfem::Vector& values) const {
     mfem::Vector u;
-    factor_->apply_values(white_.values(w), u);
+    factor_->apply_values(values, u);
     if (weighted_mass_) {
         mfem::Vector load(u.Size());
         weighted_mass_->Mult(u, load);
@@ -96,15 +102,15 @@ Field MaternPrior::factor(Field& w) {
     return space_.from_values(values_to_space(u));
 }
 
-Field MaternPrior::factor_adjoint(Field& x) {
+Field MaternPrior::factor_adjoint_of_load(const mfem::Vector& load) const {
     mfem::Vector u;
-    mfem::Vector load = load_to_prior(space_.load(x));
+    mfem::Vector prior_load = load_to_prior(load);
     if (weighted_mass_) {
         mfem::Vector v;
-        white_.mass_solver().solve(load, v);
-        weighted_mass_->Mult(v, load);
+        white_.mass_solver().solve(prior_load, v);
+        weighted_mass_->Mult(v, prior_load);
     }
-    factor_->apply_load(load, u);
+    factor_->apply_load(prior_load, u);
     u *= eta_;
     return white_.from_values(u);
 }

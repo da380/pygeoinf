@@ -3,11 +3,13 @@
 // -div(Theta grad) and R the Robin term on the coast, solved by conjugate
 // gradients preconditioned by geometric multigrid (or by Jacobi, for
 // comparison); and sums of such solves over several shifts, the solves run
-// on threads.
+// on threads. Solves may be called from several threads at once: each call
+// leases work vectors of its own from a pool, and shares only what it reads.
 #pragma once
 
 #include "hierarchy.hpp"
 #include "layout.hpp"
+#include "pool.hpp"
 
 #include "mfem.hpp"
 
@@ -76,21 +78,36 @@ public:
     ShiftedSolver& operator=(const ShiftedSolver&) = delete;
 
     // x = A^{-1} b; raises std::runtime_error if the solve does not converge.
-    // One call at a time: the solver's work vectors are its own.
-    SolveReport solve(const mfem::Vector& b, mfem::Vector& x);
+    // Calls on several threads at once each lease a conjugate-gradient
+    // solver, a multigrid cycle and smoothers of their own; the matrices and
+    // the coarse level's factors are shared, and only read.
+    SolveReport solve(const mfem::Vector& b, mfem::Vector& x) const;
     int size() const { return matrices_.back()->Height(); }
     const mfem::SparseMatrix& matrix() const { return *matrices_.back(); }
     double shift() const { return shift_; }
 
 private:
+    // What a solve writes to: the conjugate-gradient solver, the
+    // preconditioner and the smoothers above the coarse level.
+    struct Work {
+        std::vector<std::unique_ptr<mfem::Solver>> smoothers;
+        std::unique_ptr<mfem::Solver> preconditioner;
+        mfem::CGSolver cg;
+    };
+    std::unique_ptr<Work> make_work() const;
+
     double shift_;
     SolveSettings settings_;
+    const OperatorFamily& family_;
     std::vector<std::unique_ptr<mfem::SparseMatrix>> matrices_;
-    std::vector<std::unique_ptr<mfem::Solver>> smoothers_;
+    // Each level's diagonal and the smoother's eigenvalue estimate, made
+    // once: a smoother keeps a reference to its diagonal.
+    std::vector<mfem::Vector> diagonals_;
+    std::vector<double> eigenvalues_;
+    const mfem::Array<int> none_;
     std::unique_ptr<mfem::DenseMatrix> coarse_;
-    std::unique_ptr<mfem::Solver> preconditioner_;
-    std::unique_ptr<mfem::CGSolver> cg_;
-    std::mutex lock_;
+    std::unique_ptr<mfem::DenseMatrixInverse> coarse_inverse_;
+    mutable Pool<Work> pool_;
 };
 
 // y = sum_k weights[k] A_k^{-1} b, with A_k the operator shifted by
@@ -103,8 +120,11 @@ public:
     ShiftedSum(const ShiftedSum&) = delete;
     ShiftedSum& operator=(const ShiftedSum&) = delete;
 
-    void apply(const mfem::Vector& b, mfem::Vector& y, int threads);
-    const std::vector<SolveReport>& reports() const { return reports_; }
+    // Calls on several threads at once are safe, each with solutions of its
+    // own.
+    void apply(const mfem::Vector& b, mfem::Vector& y, int threads) const;
+    // The reports of the last call to finish.
+    std::vector<SolveReport> reports() const;
     int terms() const { return static_cast<int>(solvers_.size()); }
     int size() const { return size_; }
 
@@ -112,9 +132,8 @@ private:
     int size_;
     std::vector<std::unique_ptr<ShiftedSolver>> solvers_;
     std::vector<double> weights_;
-    std::vector<mfem::Vector> solutions_;
-    std::vector<SolveReport> reports_;
-    std::mutex lock_;
+    mutable std::vector<SolveReport> reports_;
+    mutable std::mutex reports_lock_;
 };
 
 // The number of threads OpenMP would use, or 1 without OpenMP.

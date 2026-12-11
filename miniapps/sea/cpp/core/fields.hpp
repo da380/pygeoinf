@@ -17,6 +17,7 @@
 // product the library asks for.
 #pragma once
 
+#include "pool.hpp"
 #include "shifted.hpp"
 
 #include "mfem.hpp"
@@ -42,22 +43,33 @@ void reset_solves();
 void count_solve();
 
 // Mass solves on a family's finest level, by Jacobi-preconditioned conjugate
-// gradients, one call at a time.
+// gradients; calls on several threads at once each lease a solver of their
+// own.
 class MassSolver {
 public:
     MassSolver(const OperatorFamily& family, double rtol);
     MassSolver(const MassSolver&) = delete;
     MassSolver& operator=(const MassSolver&) = delete;
-    void solve(const mfem::Vector& b, mfem::Vector& x);
+    void solve(const mfem::Vector& b, mfem::Vector& x) const;
 
 private:
+    struct Work {
+        std::unique_ptr<mfem::OperatorJacobiSmoother> jacobi;
+        mfem::CGSolver cg;
+    };
+    std::unique_ptr<Work> make_work() const;
+
     const mfem::SparseMatrix& mass_;
-    std::unique_ptr<mfem::OperatorJacobiSmoother> jacobi_;
-    mfem::CGSolver cg_;
-    std::mutex lock_;
+    double rtol_;
+    // The diagonal a smoother keeps a reference to, and no essential dofs.
+    mfem::Vector diagonal_;
+    const mfem::Array<int> none_;
+    mutable Pool<Work> pool_;
 };
 
-// r(A) A^{-power}, applied to values or to a load (the function M^{-1} b).
+// r(A) A^{-power}, applied to values or to a load (the function M^{-1} b);
+// calls on several threads at once are safe, their solves leasing work
+// vectors of their own.
 class PowerOperator {
 public:
     PowerOperator(const OperatorFamily& family, int power, const Rational& rational,
@@ -65,15 +77,16 @@ public:
     PowerOperator(const PowerOperator&) = delete;
     PowerOperator& operator=(const PowerOperator&) = delete;
 
-    void apply_values(const mfem::Vector& u, mfem::Vector& out);
-    void apply_load(const mfem::Vector& b, mfem::Vector& out);
+    void apply_values(const mfem::Vector& u, mfem::Vector& out) const;
+    void apply_load(const mfem::Vector& b, mfem::Vector& out) const;
     // M + K, the operator at shift zero.
     const mfem::SparseMatrix& base_matrix() const { return base_->matrix(); }
+    // Set before any solve: the solves read it without a lock.
     void set_threads(int threads) { threads_ = threads; }
     int terms() const { return sum_ ? sum_->terms() : 0; }
 
 private:
-    void rational_values(const mfem::Vector& u, mfem::Vector& out);
+    void rational_values(const mfem::Vector& u, mfem::Vector& out) const;
 
     const OperatorFamily& family_;
     int power_;
@@ -82,18 +95,23 @@ private:
     std::unique_ptr<ShiftedSolver> base_;
     std::unique_ptr<ShiftedSum> sum_;
     int threads_ = 1;
-    std::mutex lock_;
 };
 
 // A vector of a space: values, a load, or both (then values == G^{-1} load),
 // and the space that made it, which every operation checks: a load means
 // G^{-1} load only in its own space's metric.
+//
+// Its generation counts the writes that change the vector it stands for
+// (axpy into it, scaling it), and not those that only fill in the other
+// form: what is computed from a field without the GIL is kept in it only if
+// no such write came in the meantime.
 struct Field {
     mfem::Vector values;
     mfem::Vector load;
     bool has_values = false;
     bool has_load = false;
     const void* owner = nullptr;
+    std::uint64_t generation = 0;
 };
 
 class SobolevSpace {
@@ -124,16 +142,20 @@ public:
     void scale(double a, Field& x);
     // White noise in the space's own inner product, and independent standard
     // normal values, both from a seed.
-    Field white_noise(std::uint64_t seed);
+    Field white_noise(std::uint64_t seed) const;
     Field random(std::uint64_t seed) const;
     // A load with covariance M, from a seed: the finite element white noise.
     mfem::Vector noise_load(std::uint64_t seed) const;
     // Raises std::invalid_argument unless x is this space's and of its size.
     void check(const Field& x) const;
 
+    // The Gram product of values, b = G u, and the Riesz map of a load,
+    // u = G^{-1} b: on vectors rather than fields, and safe on several
+    // threads at once.
+    void gram(const mfem::Vector& u, mfem::Vector& b) const;
+    void riesz(const mfem::Vector& b, mfem::Vector& u) const;
+
 private:
-    void gram(const mfem::Vector& u, mfem::Vector& b);
-    void riesz(const mfem::Vector& b, mfem::Vector& u);
 
     const OperatorFamily& family_;
     double order_;

@@ -12,8 +12,8 @@ map: the channel periodic east to west, two continents and an island.
 
 - **The model.** Nonlinear shallow water on an f-plane, with linear bottom
   friction and a wind stress, over a shelf along every coast; discontinuous
-  Galerkin through MFEM's conservation-law integrators, the coasts
-  reflecting walls. Its derivative and the derivative's adjoint are
+  Galerkin, the residual MFEM's conservation-law integrator's from geometry
+  tabulated once, the coasts reflecting walls. Its derivative and the derivative's adjoint are
   computed in C++ too, so that the nonlinear evolution is a nonlinear
   operator with a derivative. The **linear option** is that derivative at
   rest: a damped, rotating wave equation over the shelf.
@@ -317,15 +317,16 @@ application of the forecast covariance a datum in place of five.
   evaluator of its own (integrators, caller-owned transformations, work
   vectors) from a pool, one a thread. MFEM is thread safe in its work space,
   but `HyperbolicFormIntegrator` writes its largest wave speed into itself
-  at every call, so no two threads share one.
+  at every call, so no two threads share one; the residual itself reads
+  geometry tabulated once and shared.
 - One thread inside each propagation: no OpenMP there, so nothing nests;
   the random-fields app's solves called within it run on one thread.
-- The shared C++ is safe to call concurrently: of its calls only a shifted
-  solve and a shifted sum release the GIL, and each locks its own object,
-  so two calls on one object run one after the other and calls on two
-  objects run together; the mesh's shared transformation objects are used
-  only in setup, under the GIL. This app's evaluators own their solvers
-  and transformations, so nothing of theirs waits on another's lock.
+- The shared C++ is safe to call concurrently: the space's and the
+  priors' solves release the GIL and lease their work vectors from a pool,
+  so calls on one object run together, bit for bit as one at a time, and a
+  field is read and written only with the GIL held; the mesh's shared
+  transformation objects are used only in setup, under the GIL. The
+  ensemble's analysis applies the taper's correlation on threads so.
 - Checks: concurrent propagations bit for bit against serial ones.
 
 ## 11. Parts
@@ -359,31 +360,33 @@ the numbers printed.
 
 ## 12. Scales
 
-One level coarser than the random-fields app's: quick on its coarse mesh
-(100 km cells, 528 sea elements, about 2,300 unknowns a field), full on its
-quick mesh (8,797 a field). Measured on one thread, order 2, quadrature of
-order 2p + 3 (lower orders lose the lake at rest at a raised level, by
-about 1e-7):
+Both presets on the random-fields app's coarse mesh (100 km cells, 528 sea
+elements, about 2,300 unknowns a field); `--refinements 1` refines it once
+(8,797 a field), where part B's localized filter over the window takes
+about 1¾ hours. Measured on one thread, order 2, quadrature of order
+2p + 3 (lower orders lose the lake at rest at a raised level, by about
+1e-7):
 
-| | quick | full |
+| | coarse mesh | refined once |
 |---|---|---|
 | DG unknowns | 31,536 | 126,144 |
 | time step (CFL 0.5) | 62 s | 30 s |
-| nonlinear model, a model hour | 0.88 s | 7.0 s |
+| nonlinear model, a model hour | 0.21 s | 1.8 s |
 | linear option's sparse product | 0.8 ms | 2.9 ms |
 
-The nonlinear model's time is almost all MFEM's integrators recomputing
-geometry and shapes at every point; the linear option, one sparse matrix,
-runs about seven times faster. Runs on threads scale about five times on
+The nonlinear model reads its geometry from tables made once; through
+MFEM's integrators, which recompute every transformation at every
+evaluation, a model hour costs four times as much (0.88 s and 7.0 s), and
+the derivative paths still go through them. Runs on threads scale about five times on
 six. The Kalman filters on the linear option cost, at quick on eight
 threads over the first two analyses, 202 s exact and 227 s low rank with
 the free-forecast background; the exact filter's cost doubles with each
 analysis and the low-rank filter's grows with the analyses behind it,
 which is why the app leaves them out. The localized ensemble filter's
-analysis costs about `N (m + N)` applications of the taper's correlation,
-`N` members and `m` data, and holds the GIL; at quick, twenty members and
-four analyses take about a quarter of an hour, and the full preset keeps
-twenty members over the twelve analyses.
+analysis costs `N m` applications of the taper's correlation, `N`
+members and `m` data, run on threads; at quick, twenty members and
+four analyses take about 3 minutes, and the full preset keeps twenty
+members over the twelve analyses.
 
 Every setting is an option of the scale, with a command-line option of its
 own name, as in the random-fields app: the cadence, the window, the

@@ -68,6 +68,7 @@ nb::tuple fields_of(const mfem::Vector fields[3]) {
 }  // namespace
 
 void bind_water(nb::module_& m) {
+    nb::exception<sw::ModelBreak>(m, "ModelBreak", PyExc_RuntimeError);
     nb::class_<sw::ShallowWater>(m, "ShallowWater")
         .def(
             "__init__",
@@ -180,15 +181,19 @@ void bind_water(nb::module_& m) {
             "qx"_a, "qy"_a, "The transpose of the balance.")
         .def(
             "residual",
-            [](const sw::ShallowWater& self, const Input& u, bool sources) {
+            [](const sw::ShallowWater& self, const Input& u, bool sources, bool by_mfem) {
                 require_size(u, self.size(), "The state");
                 sw::ShallowWater::Lease evaluator(self);
                 mfem::Vector r;
-                evaluator->residual(wrap(u), sources, r);
+                if (by_mfem)
+                    evaluator->residual_by_mfem(wrap(u), sources, r);
+                else
+                    evaluator->residual(wrap(u), sources, r);
                 return copied(r);
             },
-            "u"_a, "sources"_a = true,
-            "M du/dt but the wind's: the flux, the walls and, if asked, the other sources.")
+            "u"_a, "sources"_a = true, "by_mfem"_a = false,
+            "M du/dt but the wind's: the flux, the walls and, if asked, the other sources; "
+            "from the tabulated geometry, or by MFEM's integrator.")
         .def(
             "rate",
             [](const sw::ShallowWater& self, const Input& u, const std::optional<Input>& tau) {

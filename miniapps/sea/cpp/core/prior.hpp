@@ -42,6 +42,16 @@ public:
     Field factor(Field& w);
     // L* x, a vector of the white-noise space.
     Field factor_adjoint(Field& x);
+
+    // The same from what a field holds: Q x from x's load, L w from w's
+    // values, L* x from x's load. They read no field and change nothing, and
+    // may run on several threads at once.
+    Field covariance_of_load(const mfem::Vector& load) const;
+    Field factor_of_values(const mfem::Vector& values) const;
+    Field factor_adjoint_of_load(const mfem::Vector& load) const;
+
+    SobolevSpace& space() const { return space_; }
+    SobolevSpace& white() const { return white_; }
     void set_threads(int threads);
     double eta() const { return eta_; }
     bool weighted() const { return static_cast<bool>(weighted_mass_); }

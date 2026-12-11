@@ -15,6 +15,7 @@ controls that break it.
 Every comparison is relative to the size of what is compared.
 """
 
+import joblib
 import numpy as np
 import pytest
 from numpy.random import Generator
@@ -25,6 +26,7 @@ from pygeoinf.algebra.spaces import EuclideanSpace
 from pygeoinf.assimilation import (
     AdditiveDrivenSystem,
     AssimilationProblem,
+    AutonomousSystem,
     DampedAdvection,
     DenseCovariance,
     EnsembleFilterResult,
@@ -1807,10 +1809,10 @@ class TestLocalization:
         correlation for each member. With three data and seven members the
         Kalman operator is applied through the basis of the data space, at
         one application of the covariance for each datum; a factorization
-        assembles the normal operator at one more for each datum; and the
-        default solver, which assembles nothing, applies the covariance
-        once for each iteration of the three solves. With more data than
-        members each member is moved at one application and one solve."""
+        takes ``S`` from those columns at no more; and the default solver,
+        which assembles nothing, applies the covariance once for each
+        iteration of the three solves. With more data than members a
+        factorization costs one application for each datum as well."""
         calls = []
         inner = correlation_operator(dense.space, taper_matrix(4, 1.2))
 
@@ -1838,12 +1840,12 @@ class TestLocalization:
             del calls[:]
             state.analyze(dense.data[0])
             spent[name] = len(calls)
-        assert spent["direct"] == 2 * size * count
+        assert spent["direct"] == size * count
         assert spent["default"] % size == 0
         # One application for each datum, and at least one and no more than
         # a few for each of the three solves on a space of three dimensions.
         assert 2 * size * count <= spent["default"] <= (count + 4) * size * count
-        # Two members and three data: one solve for each member.
+        # Two members and three data: the columns, one for each datum.
         few = ensemble_filter(
             dense,
             "stochastic",
@@ -1854,7 +1856,7 @@ class TestLocalization:
         ).start()
         del calls[:]
         few.analyze(dense.data[0])
-        assert len(calls) == 2 * count + 2 * 2
+        assert len(calls) == 2 * count
 
     def test_the_square_root_form_refuses_it(self, dense):
         taper = componentwise(dense.space, taper_matrix(4, 1.2))
@@ -1942,6 +1944,337 @@ class TestLocalization:
             difference(mine.matrix(form="galerkin"), theirs.matrix(form="galerkin"))
             < ROUNDING
         )
+
+
+def counting_taper(space, matrix):
+    """The localization whose correlation has a given covariance of
+    components, counting the applications of the correlation: the
+    localization, and the count."""
+    inner = correlation_operator(space, matrix)
+    calls = [0]
+
+    def value(vector):
+        calls[0] += 1
+        return inner(vector)
+
+    operator = LinearOperator.self_adjoint(
+        space, value, traits=Traits.POSITIVE_SEMIDEFINITE
+    )
+    return Localization(operator, multiplication="componentwise"), calls
+
+
+def tapered_analysis(
+    setting, localization, *, size, solver, evidence=None, n_jobs=None
+):
+    """The one analysis of a :class:`ManyData` setting by a stochastic filter
+    with the localization: the filter's state after it."""
+    state = EnsembleKalmanFilter(
+        setting.problem(),
+        setting.prior,
+        form="stochastic",
+        size=size,
+        localization=localization,
+        solver=solver,
+        evidence=evidence,
+        rng=np.random.default_rng(3),
+        n_jobs=n_jobs,
+    ).start()
+    state.analyze(setting.datum)
+    return state
+
+
+class TestATaperedAnalysisThroughTheColumns:
+    """Six members, and three data or fourteen: fewer data than members,
+    and more. Twenty state variables on a dense metric, data on a dense
+    metric of their own, and an error that is neither centered nor
+    diagonal. Only the stochastic form takes a localization; the
+    square-root form refuses one (above)."""
+
+    SIZE = 6
+    TAPER = taper_matrix(20, 3.0)
+
+    @pytest.mark.parametrize("count", [3, 14])
+    @pytest.mark.parametrize(
+        "solver", [gi.CholeskySolver(), gi.LUSolver()], ids=["cholesky", "lu"]
+    )
+    def test_it_is_the_inversion_s_analysis_member_by_member(self, count, solver):
+        """A factorization of the Galerkin matrix and one of the components:
+        to rounding, each member moved by the Kalman operator of the
+        inversion whose prior has the tapered covariance, applied to its
+        own perturbed innovation; that is, the tapered Kalman analysis of
+        the components by hand. The evidence is the density of the data
+        under the Gaussian of the predictions' mean and ``S``, with respect
+        to the volume of the data space's inner product. The control: an
+        ``S`` whose ``H P_f H*`` is the Galerkin matrix taken for the
+        components, the data space's metric applied once too often, moves
+        the members elsewhere."""
+        setting = ManyData(count)
+        localization = componentwise(setting.space, self.TAPER)
+        state = tapered_analysis(
+            setting, localization, size=self.SIZE, solver=solver, evidence=True
+        )
+        cycle = state._cycles[0]
+        forecast, draws = cycle.forecast, cycle.update.perturbations
+        data_space, observe = setting.data_space, setting.operator
+
+        prior = gi.GaussianMeasure(
+            setting.space,
+            expectation=forecast.expectation,
+            covariance=localization.covariance(forecast.anomalies),
+            unsafe=True,
+        )
+        inversion = gi.LinearGaussianInversion(
+            LinearForwardProblem(observe, error=setting.error),
+            prior,
+            solver=gi.CholeskySolver(),
+        )
+        kalman = inversion.kalman_operator
+        moved = [
+            member
+            + kalman(
+                data_space.subtract(
+                    data_space.subtract(setting.datum, observe(member)), draw
+                )
+            )
+            for member, draw in zip(forecast.members, draws)
+        ]
+        assert difference(stacked(cycle.analysis), np.array(moved)) < ROUNDING
+
+        rows, read = stacked(forecast), setting.read
+        covariance = self.TAPER * sample_covariance(rows)
+        spread = read @ covariance @ read.T + setting.error_covariance
+        gain = covariance @ read.T @ np.linalg.inv(spread)
+        departures = setting.datum - rows @ read.T - np.array(draws)
+        expected = rows + departures @ gain.T
+        assert difference(stacked(cycle.analysis), expected) < ROUNDING
+
+        gram = data_space.gram_matrix()
+        residual = setting.datum - (rows @ read.T).mean(axis=0) - setting.error_mean
+        density = (
+            -0.5 * residual @ np.linalg.solve(spread, residual)
+            - 0.5 * np.linalg.slogdet(2.0 * np.pi * spread)[1]
+            - 0.5 * np.linalg.slogdet(gram)[1]
+        )
+        increment = state.result().log_evidence_increments[0]
+        assert increment.value == pytest.approx(density, rel=ROUNDING)
+        assert increment.standard_error == 0.0
+
+        mistaken = gram @ read @ covariance @ read.T + setting.error_covariance
+        other = rows + departures @ (covariance @ read.T @ np.linalg.inv(mistaken)).T
+        assert difference(expected, other) > 1e-2
+
+    @pytest.mark.parametrize("count", [3, 14])
+    def test_a_factorization_applies_the_taper_once_for_each_datum(self, count):
+        """``N m`` applications of the correlation, ``N`` for each
+        application of the tapered covariance and one of those for each
+        datum, the evidence asked for or not: ``S`` is taken from the
+        columns, and every member is moved through them. Probing ``S``
+        and then moving each member by the inversion's Kalman operator
+        would cost ``N (m + N)``."""
+        setting = ManyData(count)
+        localization, calls = counting_taper(setting.space, self.TAPER)
+        for evidence in (None, True):
+            state = EnsembleKalmanFilter(
+                setting.problem(),
+                setting.prior,
+                form="stochastic",
+                size=self.SIZE,
+                localization=localization,
+                solver=gi.CholeskySolver(),
+                evidence=evidence,
+                rng=np.random.default_rng(3),
+            ).start()
+            calls[0] = 0
+            state.analyze(setting.datum)
+            assert calls[0] == self.SIZE * count
+
+    @pytest.mark.parametrize("count", [3, 6, 14])
+    def test_a_solver_that_iterates_takes_the_fewer_solves(self, count):
+        """Conjugate gradients apply ``S``, and with it the tapered
+        covariance, once in each iteration, whichever way the members are
+        moved: through the columns at one application and one solve for
+        each datum, or through the inversion's Kalman operator at one of
+        each for each member. The analysis makes as many solves as the
+        fewer of the two, and every application of the correlation is
+        accounted for: ``N`` for each column or member and ``N`` for each
+        iteration."""
+        setting = ManyData(count)
+        localization, calls = counting_taper(setting.space, self.TAPER)
+        starts, steps = [0], [0]
+
+        def note(step):
+            if step.iteration == 0:
+                starts[0] += 1
+            else:
+                steps[0] += 1
+
+        state = EnsembleKalmanFilter(
+            setting.problem(),
+            setting.prior,
+            form="stochastic",
+            size=self.SIZE,
+            localization=localization,
+            solver=gi.CGSolver(rtol=1e-10, callback=note),
+            rng=np.random.default_rng(3),
+        ).start()
+        calls[0] = 0
+        state.analyze(setting.datum)
+        assert starts[0] == min(count, self.SIZE)
+        assert calls[0] == self.SIZE * (starts[0] + steps[0])
+        direct = tapered_analysis(
+            setting,
+            componentwise(setting.space, self.TAPER),
+            size=self.SIZE,
+            solver=gi.CholeskySolver(),
+        )
+        assert difference(stacked(state.measure), stacked(direct.measure)) < 1e-6
+
+    def test_the_columns_do_not_depend_on_the_workers(self):
+        """More data than members, the columns made in two processes."""
+        setting = ManyData(14)
+        localization = componentwise(setting.space, self.TAPER)
+        options = dict(size=self.SIZE, solver=gi.CholeskySolver(), evidence=True)
+        serial = tapered_analysis(setting, localization, **options)
+        parallel = tapered_analysis(setting, localization, n_jobs=2, **options)
+        assert same_members(serial.measure, parallel.measure)
+        assert serial.log_evidence.value == parallel.log_evidence.value
+
+    def test_a_factorization_s_own_workers_make_them_where_the_filter_has_none(
+        self, monkeypatch
+    ):
+        """The workers each loop of the analysis is asked to use: the
+        solver's two where the filter names none, and the filter's one
+        where it does. The answer is the same either way."""
+        import pygeoinf.assimilation.ensemble as module
+
+        asked = []
+        original = module.parallel_map
+
+        def recording(function, items, /, *, n_jobs=None):
+            asked.append(n_jobs)
+            return original(function, items, n_jobs=n_jobs)
+
+        monkeypatch.setattr(module, "parallel_map", recording)
+        setting = ManyData(14)
+        localization = componentwise(setting.space, self.TAPER)
+        solver = gi.CholeskySolver(n_jobs=2)
+        runs = {}
+        for workers in (None, 1):
+            del asked[:]
+            runs[workers] = tapered_analysis(
+                setting, localization, size=self.SIZE, solver=solver, n_jobs=workers
+            )
+            assert (2 in asked) == (workers is None)
+        assert same_members(runs[None].measure, runs[1].measure)
+
+    @staticmethod
+    def spent(count, size, *, columns=None, solver=None):
+        """The applications of the correlation in one analysis with a
+        factorization, and the state after it."""
+        setting = ManyData(count)
+        localization, calls = counting_taper(
+            setting.space, TestATaperedAnalysisThroughTheColumns.TAPER
+        )
+        state = EnsembleKalmanFilter(
+            setting.problem(),
+            setting.prior,
+            form="stochastic",
+            size=size,
+            localization=localization,
+            solver=gi.CholeskySolver() if solver is None else solver,
+            columns=columns,
+            rng=np.random.default_rng(3),
+        ).start()
+        state.analyze(setting.datum)
+        return calls[0], state
+
+    @pytest.mark.parametrize(
+        ("size", "count"), [(3, 12), (3, 13), (4, 16), (3, 16), (4, 17)]
+    )
+    def test_a_factorization_holds_the_columns_up_to_four_data_a_member(
+        self, size, count
+    ):
+        """At four data a member and below, ``N m`` applications through
+        the columns; one datum more, or one member fewer, and the members
+        are moved one at a time after the matrix is probed: ``N (m + N)``."""
+        spent, _ = self.spent(count, size)
+        if count <= 4 * size:
+            assert spent == size * count
+        else:
+            assert spent == size * (count + size)
+
+    @pytest.mark.parametrize(
+        ("size", "count", "columns"), [(3, 13, True), (3, 12, False)]
+    )
+    def test_either_way_may_be_forced(self, size, count, columns):
+        """Through the columns beyond four data a member, and one member at
+        a time below: the forced way's applications, and the analysis the
+        other way gives, to rounding."""
+        forced, mine = self.spent(count, size, columns=columns)
+        chosen, theirs = self.spent(count, size)
+        assert forced == size * (count if columns else count + size)
+        assert chosen == size * (count + size if columns else count)
+        assert difference(stacked(mine.measure), stacked(theirs.measure)) < ROUNDING
+
+    @pytest.mark.parametrize(("count", "columns"), [(14, True), (3, False)])
+    def test_forced_with_a_solver_that_iterates(self, count, columns):
+        """Conjugate gradients through the columns with more data than
+        members solve once for each datum, and one member at a time with
+        fewer solve once for each member; every application is accounted
+        for as before, and the analysis is the factorization's to the
+        solver's tolerance."""
+        starts, steps = [0], [0]
+
+        def note(step):
+            if step.iteration == 0:
+                starts[0] += 1
+            else:
+                steps[0] += 1
+
+        solver = gi.CGSolver(rtol=1e-10, callback=note)
+        spent, state = self.spent(count, self.SIZE, columns=columns, solver=solver)
+        assert starts[0] == (count if columns else self.SIZE)
+        assert spent == self.SIZE * (starts[0] + steps[0])
+        _, direct = self.spent(count, self.SIZE)
+        assert difference(stacked(state.measure), stacked(direct.measure)) < 1e-6
+
+    def test_what_columns_takes(self, dense):
+        taper = componentwise(dense.space, taper_matrix(4, 1.2))
+        with pytest.raises(TypeError, match="True, False or None"):
+            ensemble_filter(dense, "stochastic", localization=taper, columns=1)
+        with pytest.raises(TypeError, match="no localization") as refusal:
+            ensemble_filter(dense, "stochastic", columns=True)
+        assert "Leave columns= out" in str(refusal.value)
+        opaque = OpaqueSpace(np.ones(3))
+        observation = LinearOperator.from_callables(
+            dense.space, opaque, lambda x: Opaque(dense.observe @ x)
+        )
+        problem = AssimilationProblem(
+            dense.system,
+            [(0.4, ForwardProblem(observation))],
+            process_error=dense.noise,
+            start=dense.start,
+        )
+        with pytest.raises(TypeError, match="no coordinates") as refusal:
+            ensemble_filter(
+                dense,
+                "stochastic",
+                problem=problem,
+                localization=taper,
+                columns=True,
+                evidence=None,
+            )
+        assert "pass False" in str(refusal.value)
+        for columns in (None, False):
+            ensemble = ensemble_filter(
+                dense,
+                "stochastic",
+                problem=problem,
+                localization=taper,
+                columns=columns,
+                evidence=None,
+            )
+            assert ensemble.columns is columns
 
 
 def advection_record(space, *, cycles):
@@ -2183,6 +2516,82 @@ class TestReproducibility:
 # --------------------------------------------------------------------------- #
 #                         Units, and spaces of any kind                       #
 # --------------------------------------------------------------------------- #
+
+
+class _Breaks(RuntimeError):
+    """The error of a model run out of its range."""
+
+
+class TestAForecastThatRaises:
+    """A forecast whose member's run raises leaves the filter at its last
+    analysis: the record so far is a run on the data before it, bit for
+    bit, under threads too."""
+
+    @staticmethod
+    def setting(limit):
+        space, data_space = EuclideanSpace(3), EuclideanSpace(2)
+
+        def run(x):
+            y = 1.3 * np.asarray(x)
+            if y[0] > limit[0]:
+                raise _Breaks(f"a member reached {y[0]:.3f}")
+            return y
+
+        system = AutonomousSystem(
+            space,
+            propagator=lambda duration: Operator.from_callables(space, space, run),
+        )
+        H = LinearOperator.from_matrix(
+            space, data_space, np.array([[1.0, 0, 0], [0, 1.0, 0]]), form="components"
+        )
+        noise = gi.GaussianMeasure.from_standard_deviation(data_space, 0.1)
+        problem = AssimilationProblem(
+            system,
+            [
+                (float(t), LinearForwardProblem(H, error=noise), gi.CholeskySolver())
+                for t in (1, 2, 3, 4, 5)
+            ],
+            process_error=gi.GaussianMeasure.from_standard_deviation(space, 0.05),
+        )
+        prior = gi.GaussianMeasure.from_standard_deviation(space, 1.0)
+        # Data that pull the members up until one's run raises.
+        data = [np.array([10.0, 0.0]) * (k + 1) for k in range(5)]
+        return problem, prior, data
+
+    @pytest.mark.parametrize("n_jobs", [None, 4])
+    def test_the_record_so_far_is_a_run_on_the_data_before(self, n_jobs):
+        limit = [40.0]
+        problem, prior, data = self.setting(limit)
+
+        def make():
+            return EnsembleKalmanFilter(
+                problem,
+                prior,
+                form="square_root",
+                size=8,
+                inflation=1.05,
+                rng=np.random.default_rng(5),
+                n_jobs=n_jobs,
+            )
+
+        with joblib.parallel_config(backend="threading"):
+            state = make().start()
+            with pytest.raises(_Breaks):
+                for datum in data:
+                    state.analyze(datum)
+            broken = state.result()
+            assert 0 < state.count == len(broken.analyses) < len(data)
+            with pytest.raises(_Breaks):
+                state.analyze(data[state.count])
+            limit[0] = np.inf
+            fresh = make()(data[: len(broken.analyses)])
+        assert broken.times == fresh.times
+        for mine, theirs in zip(
+            broken.forecasts + broken.analyses,
+            fresh.forecasts + fresh.analyses,
+            strict=True,
+        ):
+            assert same_members(mine, theirs)
 
 
 class TestItIsTheSameFilterInOtherUnits:

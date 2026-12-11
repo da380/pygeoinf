@@ -14,10 +14,12 @@ second), with linear bottom friction (a damping time of three days) and a
 wind stress, over a shelf along every coast: the depth at rest runs from
 25 m at the coast to 186 m where the sea is widest, built from the
 random-fields app's coast potential. It is discretized by discontinuous
-Galerkin of order 2 in MFEM, through MFEM's conservation-law integrators
-with a Rusanov flux of the app's own, the coasts walls with a mirror state,
-and stepped by a three-stage strong-stability-preserving Runge-Kutta
-method. The equations are written in the height above rest, so that a lake
+Galerkin of order 2 in MFEM, with a Rusanov flux of the app's own and the
+coasts walls with a mirror state, and stepped by a three-stage
+strong-stability-preserving Runge-Kutta method. The residual reads the
+geometry tabulated once at every quadrature point, and equals bit for bit
+MFEM's conservation-law integrator, kept to check against and for the
+derivative. The equations are written in the height above rest, so that a lake
 at rest stays at rest exactly. The model's derivative, the tangent run, and
 the derivative's adjoint, the run's steps transposed with the state
 recomputed from checkpoints, are computed in C++ too; the **linear option**,
@@ -78,7 +80,7 @@ ignores. Some of the options:
 
 | option | quick | full |
 |---|---|---|
-| `--refinements` | 0: 528 sea elements, 2,285 unknowns a field | 1: 2,112 elements, 8,797 a field |
+| `--refinements` | 0: 528 sea elements, 2,285 unknowns a field | 0 |
 | `--filter-analyses` | 4, a day | 12, the window |
 | `--gauges`, `--tracks` | 12 and 4: 25 data an analysis | 20 and 8: about 55 |
 | `--members` | 20 | 20 |
@@ -88,18 +90,24 @@ ignores. Some of the options:
 
 The runs use joblib's threading backend: the ensemble's members propagate
 at once, each run of the model on a thread of its own with the GIL released.
-At the quick scale on eight threads part A takes 4 minutes and part B 17.
+On eight threads part A takes 2½ minutes at the quick scale and part B 4½;
+at the full scale, on the same mesh, part A 3 minutes and part B half an
+hour, most of it the localized filter's analyses. Refined once
+(`--refinements 1`) the state has 43,985 numbers, a model hour costs 1.8 s
+on one thread, and part B's localized filter over the window takes 1¾
+hours.
 The tests are `tests/test_miniapp_shallow_water.py`, which runs both parts
 at a setting smaller than the quick scale, and `tests/test_miniapp_sea.py`,
 which tests the shared code and the model's runs, transposes and adjoints
 on small meshes; both are marked `slow` and skip without the extension.
 
-## The parts at the quick scale
+## The parts
 
 ### A, the model (`model.py`)
 
-On the coarse mesh the DG state has 31,536 numbers and the library's state
-11,425; the time step is 62 s, 348 to an analysis.
+The same at both scales: on the coarse mesh the DG state has 31,536
+numbers and the library's state 11,425; the time step is 62 s, 348 to an
+analysis.
 
 - **A lake at rest stays at rest**: its rate is zero at rest and 1.7e-15
   at a level 0.3 m up.
@@ -121,8 +129,9 @@ On the coarse mesh the DG state has 31,536 numbers and the library's state
   2e-15; two propagators of an hour one propagator of two, but for what the
   projection drops between them, 1.7e-3; runs on threads the serial runs
   bit for bit.
-- **The cost of a model hour**, one thread: nonlinear 0.82 s, tangent 3.9 s,
-  adjoint 5.2 s, the linear option 0.13 s.
+- **The cost of a model hour**, one thread: nonlinear 0.21 s, tangent 3.3 s,
+  adjoint 3.7 s, the linear option 0.12 s. The derivative paths go through
+  MFEM's integrators, the nonlinear model through the tabulated geometry.
 - **The two models apart**: over the window the nonlinear height departs
   from the linear option's by 4% at an amplitude of one, 12% at three
   (the largest height 9% of the depth) and 43% at ten (34%); at thirty the
@@ -136,22 +145,31 @@ Figures: `model_depth.png`, `model_gap.png`, `model_kelvin.png`.
 ### B, the ensemble Kalman filter (`ensemble.py`)
 
 The truth is a run of the nonlinear model; its height at the observed
-points is 0.45 m on average. Twenty members over the first four analyses:
+points is 0.45 m on average over the quick scale's first day and twelve
+gauges, 0.67 m over the full scale's window and twenty. Twenty members:
 
-| form | the height's error at the points, first and last analysis | the members' spread | the truth within two standard deviations |
-|---|---|---|---|
-| perturbed observations, localized | 0.076 m, 0.105 m | 0.029 m | 84% |
-| square root, inflation alone | 0.487 m, 0.352 m | 0.016 m | 20% |
+| scale | form | the height's error at the points, first and last analysis | the members' spread | the truth within two standard deviations |
+|---|---|---|---|---|
+| quick, 4 analyses | perturbed observations, localized | 0.076 m, 0.105 m | 0.029 m | 84% |
+| | square root, inflation alone | 0.487 m, 0.352 m | 0.016 m | 20% |
+| full, 12 analyses | perturbed observations, localized | 0.080 m, 0.101 m | 0.018 m | 58% |
+| | square root, inflation alone | 0.266 m, 2.109 m at the ninth | 0.013 m | 5% |
 
-Localized, the filter follows the truth to about a fifth of its size; its
-spread is a little narrow at an inflation of 1.05. Without a taper the
-twenty members' covariance has nineteen directions on a state of 11,425
-numbers, its spurious long-range correlations move the whole sea at every
-analysis, and the ensemble collapses: its spread is a twentieth of its
-error. The taper is the extension prior of 300 km, divided by its variance
+Localized, the filter follows the truth to a fifth of its size or better
+through the window; its spread is narrow at an inflation of 1.05, the more
+so with the full scale's twice as many data. Without a taper the twenty
+members' covariance has nineteen directions on a state of 11,425 numbers,
+its spurious long-range correlations move the whole sea at every analysis,
+and the ensemble collapses: its spread is a twentieth of its error at the
+quick scale. Over the window it diverges: at the ninth analysis its error
+is three times the truth's height, and the forecast after it runs a member
+dry. Where a member's run breaks, part B ends that form's record at the
+analysis before and prints the break, as part A does at an amplitude of
+thirty. The taper is the extension prior of 300 km, divided by its variance
 as discretized (1.06 on this mesh). The localized analysis applies the
-taper's correlation about `N (m + N)` times, `N` members and `m` data, and
-takes 14 minutes over the four analyses; the square root takes 2.
+taper's correlation `N m` times, `N` members and `m` data, on threads: 3
+minutes over the quick scale's four analyses and 26 over the full scale's
+twelve; the square root a minute or two.
 
 Figures: `ensemble_stochastic.png`, `ensemble_square_root.png`.
 
@@ -163,10 +181,10 @@ Two scripts besides the parts write animations to `results/`.
 model as the record's truth runs, from a draw of the initial state's law
 with the wind renewed at every analysis, and writes
 `results/quick/animation.gif`: the height in colour and the currents as
-arrows, a frame every half hour over two days, in a minute and a half at
-the quick scale. `--animation-start bump --no-wind` starts it instead from
-a bump of water at the south coast, at rest, and lets it go: the Kelvin
-wave of part A.
+arrows, a frame every quarter hour over two days, eight frames a second,
+in about a minute at the quick scale. `--animation-start bump --no-wind`
+starts it instead from a bump of water at the south coast, at rest, and
+lets it go: the Kelvin wave of part A.
 
 **The filter** (`animate_filter.py`). `python animate_filter.py --quick`
 runs part B's localized filter on part B's truth and record and writes
@@ -175,14 +193,15 @@ members' mean, side by side on one colour scale, and beside them its
 uncertainty, the members' standard deviation, on a logarithmic scale, since
 it falls from about 0.4 m to a few centimetres; `--animation-error` adds the
 estimate's error, the mean less the truth.
-Between analyses the members are run on, a frame every half
+Between analyses the members are run on, a frame every quarter
 hour, and the mean moves with the dynamics as the spread grows; at each
 analysis the forecast is held with the data arriving, marked on the maps,
-and then the analysis, the nudge they give. The members are run from the
-filter's own initial ensemble and analyses, which the library's stepwise
-interface keeps, and end each interval where the filter's forecast does:
+and then the analysis, the nudge they give, each for a second. The
+members are run from the filter's own initial ensemble and analyses, which
+the library's stepwise interface keeps, and end each interval where the
+filter's forecast does:
 the same mean to rounding, the spread in the ratio of the inflation, which
-the script prints. It runs the filter afresh, a quarter of an hour at the
+the script prints. It runs the filter afresh, about 5 minutes at the
 quick scale; `--animation-form square_root` animates the other form.
 
 Both take the resolution and the format as options:
@@ -199,9 +218,11 @@ Both take the resolution and the format as options:
 
 A GIF has 256 colours a frame, here one palette shared by the maps' colour
 maps, each pixel taken to its nearest colour, so that the colours hold from
-frame to frame; a WebP keeps every
-colour and is the smaller file at high resolution: at the quick scale the
-sea's GIF at 100 dpi is 13 MB, its WebP at 200 dpi 7 MB.
+frame to frame; a WebP keeps every colour and is the smaller file at high
+resolution: at the quick scale the sea's GIF at 100 dpi is 21 MB, its WebP
+at 200 dpi 14 MB; the filter's GIF at 100 dpi 10 MB. `--frames-per-second`
+alone sets how fast an animation plays at no cost in frames:
+`--frame-minutes 30` halves the frames and the files.
 
 ## Choices
 
@@ -212,9 +233,11 @@ sea's GIF at 100 dpi is 13 MB, its WebP at 200 dpi 7 MB.
   matters (a tenth) and the shelf stays far from running dry.
 - **The ensemble's size, its inflation and the localization's length** are
   set once (20, 1.05, 300 km) and not tuned.
-- **The nonlinear model's evaluation** is MFEM's integrators in the app's
-  own loop, which recompute geometry and shapes at every point: almost all
-  of its cost.
+- **The nonlinear model's evaluation** reads its geometry from tables made
+  once, rather than through MFEM's integrators, which recompute every
+  transformation at every evaluation: the same arithmetic in the same
+  order, about four times faster. The derivative paths still go through
+  the integrators.
 
 | file | what it is |
 |---|---|

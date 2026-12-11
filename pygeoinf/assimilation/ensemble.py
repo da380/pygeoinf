@@ -48,8 +48,9 @@ that the filter's ``solver=``, or failing that conjugate gradients.
   :class:`~pygeoinf.inference.gaussian.LinearGaussianInversion` with the
   Gaussian of the members' mean and tapered covariance as its prior. ``S``
   is its normal operator, ``H P_f H* + R``, applied at one application each
-  of ``H``, of its adjoint and of the tapered covariance, and
-  ``K = P_f H* S^-1`` its Kalman operator. This is the one analysis of an
+  of ``H``, of its adjoint and of the tapered covariance, or formed as a
+  matrix for a solver that factorizes, and ``K = P_f H* S^-1`` its Kalman
+  operator. This is the one analysis of an
   ensemble that takes the adjoint of an observation, which a localization
   therefore needs the observation to have.
 
@@ -94,14 +95,27 @@ vector operations beside the solves grow as ``N r``, and the small
 matrices are ``r`` by ``N`` and ``r`` by ``r``: with fewer data than
 members nothing is of the size of the members squared, and with at least
 as many data as members those matrices are, as an ensemble transform's
-are. Under a localization the
-covariance has full rank, and the solves and the applications of the tapered
-covariance to the observation's adjoint are as many as the data or as the
-members, whichever are fewer; each application of the tapered covariance,
-those inside ``S`` included, is ``N`` applications of the correlation, made
-one after another whatever ``n_jobs`` is. A
-solver that factorizes assembles ``S``, at one application of it for each
-datum, and every solve is then a back-substitution.
+are.
+
+Under a localization the covariance has full rank, and each application of
+the tapered covariance, those inside ``S`` included, is ``N`` applications
+of the correlation, made one after another whatever ``n_jobs`` is. The
+members are moved through the columns ``P_f H* q_k`` for a basis ``q_k`` of
+the data space, one application of the tapered covariance for each datum,
+or through the Kalman operator one member at a time, one for each member:
+whichever applies it fewer times, the columns or the members shared among
+the workers. With a solver that factorizes, the columns also give ``S``,
+so that an analysis applies the tapered covariance once for each datum and
+no more, ``N m`` applications of the correlation for ``m`` data, where the
+members cost ``N (m + N)``, and every solve is a back-substitution. The
+columns are one vector of the state for each datum, held while the members
+are moved, and they save the share ``N / (m + N)`` of the applications: so
+by default they are taken while the data are no more than four times the
+members, where that share is at least a fifth and they hold about as much
+as the ensemble, and the members are moved one at a time beyond. A solver
+that iterates applies the tapered covariance in each of its iterations, as
+part of ``S``, and by default makes as many solves as the data or as the
+members, whichever are fewer. The filter's ``columns=`` forces either way.
 
 **Data with no error are taken where the solver can invert** ``S``. With no
 localization the ensemble's part of ``S`` has rank at most ``N - 1``, and
@@ -200,7 +214,7 @@ from ..algebra.spaces import (
 from ..inference.gaussian import LinearGaussianInversion
 from ..inference.problem import ForwardProblem, LinearForwardProblem
 from ..numerics.randomized import Estimate
-from ..numerics.solvers import ModelSpace, resolve_solver
+from ..numerics.solvers import DirectSolver, LinearSolver, ModelSpace, resolve_solver
 from ..parallel import parallel_map
 from ..probability.absolutely_continuous import combine_log_normalizer
 from ..probability.base import ProbabilityMeasure
@@ -637,13 +651,18 @@ class Localization:
     whenever ``C`` is, in any metric. A filter gives it to the linear
     Gaussian inversion of an observation as the covariance of its prior, so
     that the tapered ``P_f H*`` and the tapered ``H P_f H*`` are the
-    inversion's own, applied and not assembled. Any linear observation is
-    taken, an average or an integral as much as a point value, and no
-    location is asked of a datum. One application costs ``N`` of ``C``. An
-    analysis makes one for each iteration of each of its solves, which are
-    as many as the data or the members, whichever are fewer, and as many
-    again to move the members; with a solver that factorizes, one for each
-    datum in place of those of the solves.
+    inversion's own, applied, and assembled only for a solver that
+    factorizes. Any linear observation is taken, an average or an integral
+    as much as a point value, and no location is asked of a datum. One
+    application costs ``N`` of ``C``. With a solver that factorizes an
+    analysis makes one for each datum and no more, ``N m`` applications of
+    ``C`` for ``m`` data, while the data are no more than four times the
+    members: they give the matrix of ``H P_f H*`` and move the members.
+    Beyond that it makes one more for each member, ``N (m + N)``, and holds
+    no vector for each datum. With one that iterates it makes one for each
+    iteration of each of its solves, which are as many as the data or the
+    members, whichever are fewer, and as many again to move the members.
+    The filter's ``columns=`` sets the way.
 
     **How far it is the product of the kernels.** Applied to the representer
     of evaluation at ``y``, the operator gives the function
@@ -929,9 +948,111 @@ def _basis(
     return frame, dual
 
 
+#: By default a localized analysis with a solver that factorizes holds its
+#: columns, one vector of the state for each datum, while the data are no
+#: more than this many times the members; see :func:`_by_columns`.
+_COLUMNS_PER_MEMBER = 4
+
+
+def _by_columns(
+    data_space: HilbertSpace,
+    solver: LinearSolver,
+    size: int,
+    columns: bool | None,
+    /,
+) -> bool:
+    """Whether a localized analysis of *size* members is made through the
+    columns ``g_k = P_f H* q_k``, one for each basis vector ``q_k`` of the
+    data space, rather than through the inversion's Kalman operator applied
+    to each member: as *columns* says, where it is True or False, and
+    otherwise as follows.
+
+    With ``m`` data and ``N`` members, the columns cost ``m`` applications
+    of the tapered covariance and the members ``N``, besides what the
+    solves with ``S`` cost. A solver that factorizes forms ``S`` as a
+    matrix, and the columns give it at no further application: ``m``
+    against ``m + N``, the matrix probed at one application a datum before
+    each member is moved at one more. The columns save the share
+    ``N / (m + N)`` of the applications, and are ``m`` vectors of the state
+    held beside the ensemble's ``N``. They are taken while ``m`` is no more
+    than four times ``N`` (:data:`_COLUMNS_PER_MEMBER`, the default), where
+    the share saved is at least a fifth and the vectors held are of the
+    order of the ensemble's own; beyond that the saving is small and the
+    vectors held grow with the data, and the members are moved through the
+    Kalman operator.
+
+    Any other solver applies ``S``, and with it the tapered covariance,
+    once in each of its ``k`` iterations, and the columns take ``m`` solves
+    where the members take ``N``: ``m (1 + k)`` against ``N (1 + k)``, and
+    the fewer is taken. A tie goes to the members, which hold no vectors
+    beyond themselves. A data space without coordinates has no basis to
+    form columns on.
+    """
+    if columns is not None:
+        return columns
+    if not isinstance(data_space, CoordinateSpace):
+        return False
+    count = data_space.dim
+    if isinstance(solver, DirectSolver):
+        return count <= _COLUMNS_PER_MEMBER * size
+    # The iterations of a solve, k, multiply both counts alike.
+    through_columns, through_members = count, size
+    return through_columns < through_members
+
+
+def _from_columns(
+    data_space: CoordinateSpace,
+    images: Sequence[Any],
+    dual: Sequence[Any],
+    error: GaussianMeasure | None,
+    /,
+    *,
+    n_jobs: int | None,
+) -> LinearOperator:
+    """``S = H P_f H* + R`` as a matrix, from the images ``H g_k`` of the
+    columns ``g_k = P_f H* q_k`` and the vectors ``q^k`` dual to the
+    ``q_k``.
+
+    Every vector of the data space is ``v = sum_k (q^k, v) q_k``, so
+    ``H P_f H* v = sum_k (q^k, v) H g_k``: the matrix of components of
+    ``H P_f H*`` is ``Y L^T``, with ``Y`` the components of the ``H g_k``
+    and ``L`` the Gram matrix applied to the components of the ``q^k``. The
+    Galerkin form of that, the Gram matrix applied once more, has the
+    error's Galerkin matrix added, and is what the operator holds: a direct
+    solver reads it, and so does a dense log-determinant, with no
+    application of either operator.
+    """
+    lowered = data_space.apply_gram_to_columns(data_space.components_of(dual))
+    covariance = data_space.components_of(images) @ lowered.T
+    matrix = data_space.apply_gram_to_columns(covariance)
+    if error is not None:
+        matrix = matrix + error.covariance.matrix(form="galerkin", n_jobs=n_jobs)
+    return LinearOperator.from_matrix(
+        data_space, data_space, matrix, form="galerkin", traits=_DEFINITE
+    )
+
+
+def _combined(
+    space: HilbertSpace, vectors: Sequence[Any], weights: np.ndarray, /
+) -> list[Any]:
+    """The vectors ``sum_i weights[i, j] v_i``, one for each column, as
+    :func:`_combinations` gives them, but on a space whose arithmetic runs
+    on component arrays a block of the ``v_i`` at a time, each block no
+    larger than the result: so that the components of many vectors, as
+    many as the data, are never copied all at once beside the vectors."""
+    count = weights.shape[1]
+    if not (_fast(space) and vectors and count):
+        return _combinations(space, vectors, weights)
+    total = np.zeros((space.dim, count))
+    for start in range(0, len(vectors), count):
+        block = space.components_of(vectors[start : start + count])
+        total += block @ weights[start : start + count]
+    return space.vectors_from(total)
+
+
 class _EnsembleUpdate:
-    """One analysis of an ensemble, in the data space, with nothing
-    assembled there.
+    """One analysis of an ensemble, in the data space, where nothing is
+    assembled unless a solver that factorizes asks for the matrix of ``S``.
 
     With ``a_i`` the anomalies of the members, ``b_i`` those of the data
     they predict, ``S`` the innovation covariance and ``K`` the Kalman
@@ -943,7 +1064,8 @@ class _EnsembleUpdate:
       member and its adjoint is not taken, whether it is linear or not;
     * **with a localization** ``S`` is the normal operator of the linear
       Gaussian inversion whose prior is the Gaussian of the ensemble's mean
-      and tapered covariance, and ``S^-1`` the inverse its solver made.
+      and tapered covariance. A solver that factorizes is given its matrix,
+      formed from the columns below; any other inverts the operator.
 
     **The Kalman operator is applied through a frame.** The cross-covariance
     of the ensemble is ``P_f H* = A B* / (N - 1)``, with ``A`` and ``B`` the
@@ -961,13 +1083,54 @@ class _EnsembleUpdate:
     at ``r`` solves, whatever the number of data, and vector operations that
     grow as ``N r``. For a linear observation this is the Kalman operator
     ``P_f H* S^-1`` of the inversion with the ensemble's Gaussian as its
-    prior. With a localization the tapered covariance is
-    of full rank and has no such factors. With fewer data than members the
-    Kalman operator is then applied through the basis ``q_k`` of the data
-    space, ``g_k = P_f H* q_k`` and ``w_k = S^-1 q^k`` with the ``q^k`` dual
-    to the ``q_k``: one application of the tapered covariance and one solve
-    for each datum. Otherwise the inversion's Kalman operator is applied to
-    one vector at a time, at one of each for each member.
+    prior.
+
+    **With a localization** the tapered covariance is of full rank and has
+    no such factors. The Kalman operator is applied in one of two ways, as
+    *columns* says, or chosen by :func:`_by_columns` where it is None.
+    Through the **columns**, the same sum over the
+    basis ``q_k`` of the data space, with ``g_k = P_f H* q_k`` and
+    ``w_k = S^-1 q^k``, the ``q^k`` dual to the ``q_k``: one application of
+    the tapered covariance and one solve for each datum, the columns made
+    in parallel and held, one vector of the state space for each datum,
+    while the members are moved. Or through the **members**: the
+    inversion's Kalman operator applied to one vector at a time, at one of
+    each for each member. A data space with no coordinates has no basis,
+    and only the second is open to it.
+
+    A solver that factorizes needs the matrix of ``S``, and the columns
+    give it with no further application of the tapered covariance:
+    ``H P_f H* v = sum_k (q^k, v) H g_k`` (:func:`_from_columns`), with the
+    error's matrix added. With ``m`` data and ``N`` members an analysis then
+    applies the tapered covariance ``m`` times, ``N m`` applications of the
+    correlation, where probing the normal operator for the matrix would
+    cost ``m`` applications of its own and moving each member through the
+    Kalman operator ``N`` more. The columns are chosen while ``m`` is no
+    more than ``4 N``, by default: they are ``m`` vectors of the state held
+    beside the ensemble's ``N``, and save the share ``N / (m + N)`` of the
+    applications, which beyond that is small while the vectors held grow
+    with the data. The image
+    of each column under ``H`` is taken in the job that made it. The
+    solves for the ``q^k`` are one block back-substitution, the evidence's
+    is one more, and the evidence's log-determinant is read from the
+    matrix. A solver that iterates applies ``S``, and with it the tapered
+    covariance, once in each of its iterations, as many for a solve in
+    either way; so by default the analysis makes the fewer solves: through
+    the columns with fewer data than members, and through the members
+    otherwise. Forced through the columns, it solves once for each datum
+    with ``S`` applied as the inversion's normal operator. The columns are
+    made by the filter's workers or, where it has none, by a
+    factorization's own, and combined a block at a time
+    (:func:`_combined`), so that they are not copied all at once.
+
+    **What it keeps.** ``analysis``, the ensemble after it;
+    ``innovation``; ``perturbations``, the stochastic form's draws of the
+    error; ``log_evidence``, or None; and ``normal``, ``S`` as an operator:
+    the sample covariance of the predictions plus the error's without a
+    localization, and with one the inversion's normal operator. Where a
+    factorization inverts the matrix formed from the columns, ``normal`` is
+    still that normal operator, which the matrix equals to rounding, and
+    not the operator inverted.
 
     The stochastic form applies ``K`` to each member's perturbed innovation.
     The square-root form applies it to the innovation of the mean and
@@ -1000,6 +1163,7 @@ class _EnsembleUpdate:
         form: str,
         localization: Localization | None,
         solver: Any,
+        columns: bool | None,
         evidence: dict[str, Any] | None,
         rng: Generator,
         n_jobs: int | None,
@@ -1067,8 +1231,44 @@ class _EnsembleUpdate:
             inverse = resolve_solver(solver, normal)(normal)
         self.normal = normal
 
+        by_columns = inversion is not None and _by_columns(
+            data_space, inversion.solver, size, columns
+        )
+        factorized = by_columns and isinstance(inversion.solver, DirectSolver)
+        if by_columns:
+            # The Kalman operator through the basis of the data space,
+            # K v = sum_k g_k (w_k, v) with g_k = P_f H* q_k and
+            # w_k = S^-1 q^k, the q^k dual to the q_k: one application of
+            # the tapered covariance for each datum, the columns made in
+            # parallel, and one solve. A factorization's own workers make
+            # them where the filter is given none.
+            frame, dual = _basis(data_space, spread)
+            tapered = gaussian.covariance
+            workers = n_jobs
+            if workers is None and factorized:
+                workers = inversion.solver.n_jobs
+
+            def column(vector: Any) -> tuple[Any, Any]:
+                # With a factorization the column's image under H is taken
+                # in the same job, so the column does not travel again.
+                made = tapered(observe.adjoint(vector))
+                return made, (observe(made) if factorized else None)
+
+            pairs = parallel_map(column, frame, n_jobs=workers)
+            cross = [vector for vector, _ in pairs]
+            images = [image for _, image in pairs]
+            del pairs
+            if factorized:
+                # S from the same columns, sum_k (q^k, .) H g_k plus R, for
+                # the solver to factorize in place of the normal operator,
+                # whose matrix would cost one more application of the
+                # tapered covariance for each datum. Every solve, the
+                # evidence's among them, is then a back-substitution.
+                normal = _from_columns(data_space, images, dual, error, n_jobs=workers)
+                inverse = inversion.solver(normal)
+
         if evidence is not None:
-            if inversion is not None:
+            if inversion is not None and not factorized:
                 self.log_evidence = inversion.log_evidence(data, **evidence)
             else:
                 from ..numerics.functional_calculus import log_determinant
@@ -1082,36 +1282,31 @@ class _EnsembleUpdate:
                     [(-0.5, constant), (-0.5, volume)]
                 )
 
-        if localization is not None and not (
-            isinstance(data_space, CoordinateSpace) and data_space.dim < size
-        ):
-            # A tapered covariance is of full rank, and with no fewer
-            # members than data it is applied once for each member: the
-            # inversion's Kalman operator, one vector at a time. A block of
-            # them through a covariance held as members would be a matrix
-            # of the members by the members.
+        if by_columns:
+            # A solver that holds the inverse's matrix, a factorization,
+            # solves for every q^k at once; any other solves one at a time.
+            held = inverse.known_matrix(form="components")
+            if held is not None:
+                solved = data_space.vectors_from(held @ data_space.components_of(dual))
+            else:
+                solved = parallel_map(inverse, dual, n_jobs=n_jobs)
+
+            def moves(vectors: Sequence[Any]) -> list[Any]:
+                return _combined(space, cross, _pairings(data_space, solved, vectors))
+
+        elif inversion is not None:
+            # The inversion's Kalman operator, one vector at a time: at one
+            # application of the tapered covariance and one solve for each
+            # member, where a solver that iterates would cost as much for
+            # each datum, the columns would hold more than four vectors of
+            # the state for each member, the data space has no basis for
+            # them, or the caller asks for it. A block of them through a
+            # covariance held as members would be a matrix of the members
+            # by the members.
             kalman = inversion.kalman_operator
 
             def moves(vectors: Sequence[Any]) -> list[Any]:
                 return parallel_map(kalman, vectors, n_jobs=n_jobs)
-
-        elif localization is not None:
-            # Fewer data than members: the Kalman operator through the
-            # basis of the data space, K v = sum_k g_k (w_k, v) with
-            # g_k = P_f H* q_k and w_k = S^-1 q^k, the q^k dual to the q_k.
-            # One application of the tapered covariance and one solve for
-            # each datum, where each member would have cost as much.
-            frame, dual = _basis(data_space, spread)
-            solved = parallel_map(inverse, dual, n_jobs=n_jobs)
-            tapered = gaussian.covariance
-            cross = parallel_map(
-                lambda vector: tapered(observe.adjoint(vector)), frame, n_jobs=n_jobs
-            )
-
-            def moves(vectors: Sequence[Any]) -> list[Any]:
-                return _combinations(
-                    space, cross, _pairings(data_space, solved, vectors)
-                )
 
         else:
             frame, weights = _frame(data_space, spread)
@@ -1381,6 +1576,7 @@ class _EnsembleState(FilterState):
             form=ensemble.form,
             localization=ensemble.localization,
             solver=_observation_solver(problem, index, ensemble.solver),
+            columns=ensemble.columns,
             evidence=_evidence_at(ensemble._evidence, ensemble._evidence_seed, index),
             rng=ensemble._stream(_ANALYSIS, index),
             n_jobs=ensemble.n_jobs,
@@ -1431,6 +1627,7 @@ class EnsembleKalmanFilter(Filter):
         inflation: float = 1.0,
         localization: Localization | None = None,
         solver: Any = None,
+        columns: bool | None = None,
         evidence: Any = None,
         rng: Generator | None = None,
         n_jobs: int | None = None,
@@ -1470,12 +1667,33 @@ class EnsembleKalmanFilter(Filter):
                 callable that is handed ``S`` and returns one: the operator
                 made of the predicted data's sample covariance and the
                 error's, or under a localization the normal operator of the
-                inversion. None, the default, is conjugate gradients, with
+                inversion. Where a localized analysis moves the members
+                through columns (*columns*), a solver that factorizes is
+                given the matrix of that operator, formed from the columns,
+                and not the operator itself, and its own ``n_jobs`` makes
+                the columns where the filter is given none. None, the
+                default, is conjugate gradients, with
                 nothing assembled. ``ModelSpace(...)`` is refused: an
                 ensemble's covariance has rank below its size, and no
                 inverse. An ``S`` that is singular, or nearly, is not
                 looked for, and what it does depends on the solver: see the
                 notes of :mod:`pygeoinf.assimilation`.
+            columns: how a localized analysis moves the members. True:
+                through the columns ``P_f H* q_k`` for the basis ``q_k`` of
+                the data space, one application of the tapered covariance
+                for each datum, the columns held, one vector of the state
+                for each datum, while the members are moved. False: through
+                the inversion's Kalman operator, one member at a time, at
+                one application and one solve for each member, holding
+                nothing more. None, the default, chooses: with a solver that
+                factorizes, the columns while the data are no more than four
+                times the members, where they save at least a fifth of the
+                applications and hold about as much as the ensemble, and
+                the members beyond; with one that iterates, whichever makes
+                fewer solves, each solve applying the tapered covariance
+                once an iteration. Forcing the columns with a solver that
+                iterates solves once for each datum. Only for a filter with
+                a localization.
             evidence: whether the evidence estimate is computed, and how.
                 None or False, the default: it is not, and the result's
                 ``log_evidence`` and ``log_evidence_increments`` are None.
@@ -1497,13 +1715,18 @@ class EnsembleKalmanFilter(Filter):
                 once.
             n_jobs: workers for the loops over the members: their
                 evolution over an interval, the observation of each, the
-                draws of the prior and of each member's perturbed data; and
-                for the solves of an analysis, as many as the data or as
-                the members less one, whichever are fewer. The applications
-                of a correlation that one application of a tapered
-                covariance makes are made one after another. Serial by
-                default; see :mod:`pygeoinf.parallel`. The answer does not
-                depend on it.
+                draws of the prior and of each member's perturbed data; for
+                the solves of an analysis, as many as the data or as the
+                members less one, whichever are fewer; and under a
+                localization for the applications of the tapered
+                covariance, one for each datum or for each member, a
+                factorization solving for the columns all at once. The
+                applications of a correlation that one application of a
+                tapered covariance makes are made one after another. Serial
+                by default, except that a solver that factorizes makes the
+                columns of a localized analysis with its own ``n_jobs`` when
+                none is given here; see :mod:`pygeoinf.parallel`. The answer
+                does not depend on it.
 
         Raises:
             TypeError: if no form is given; if the prior is not a measure,
@@ -1512,8 +1735,11 @@ class EnsembleKalmanFilter(Filter):
                 :class:`Localization`, is asked of the square-root form, or
                 is asked with an observation that is not linear; if a
                 solver, the filter's or an observation's, is a
-                ``ModelSpace``, a class, or not a solver at all; or if
-                *evidence* is not one of the kinds above.
+                ``ModelSpace``, a class, or not a solver at all; if
+                *columns* is not None, True or False, is given without a
+                localization, or is True for an observation whose data
+                space has no coordinates; or if *evidence* is not one of
+                the kinds above.
             ValueError: if the form is neither of the two; if the size is
                 missing, below two, or not that of an ensemble given as the
                 prior; if the inflation is not a positive, finite number;
@@ -1625,7 +1851,30 @@ class EnsembleKalmanFilter(Filter):
                     f"{localization.state_space!r}, not on the state space "
                     f"{space!r}."
                 )
+        if columns is not None:
+            if not isinstance(columns, bool):
+                raise TypeError(
+                    "columns= is True, False or None, to move a localized "
+                    "analysis's members through the columns of the data "
+                    "space's basis, through the Kalman operator one member "
+                    f"at a time, or to choose; got {columns!r}."
+                )
+            if localization is None:
+                raise TypeError(
+                    "columns= chooses how a localized analysis moves the "
+                    "members, and this filter has no localization. Leave "
+                    "columns= out, or give localization=."
+                )
         for index, forward_problem in enumerate(problem.forward_problems):
+            data_space = forward_problem.forward_operator.codomain
+            if columns is True and not isinstance(data_space, CoordinateSpace):
+                raise TypeError(
+                    f"Observation {index} has data in a space with no "
+                    f"coordinates ({type(data_space).__name__}), and "
+                    "columns=True forms one column for each vector of a "
+                    "basis of it. Leave columns= out, or pass False: the "
+                    "members are then moved through the Kalman operator."
+                )
             if isinstance(_observation_solver(problem, index, solver), ModelSpace):
                 raise TypeError(
                     f"The analysis of observation {index} is given a "
@@ -1676,6 +1925,7 @@ class EnsembleKalmanFilter(Filter):
         self._inflation = inflation
         self._localization = localization
         self._solver = solver
+        self._columns = columns
         self._evidence = _evidence_options(evidence)
         _require_errors_for_evidence(problem, self._evidence)
         _require_solver("The filter's solver=", solver)
@@ -1719,6 +1969,13 @@ class EnsembleKalmanFilter(Filter):
         """How the analysis of an observation that carries no solver of its
         own is solved, as given; None for the default."""
         return self._solver
+
+    @property
+    def columns(self) -> bool | None:
+        """How a localized analysis moves the members, as given: True
+        through the columns of the data space's basis, False one member at
+        a time, None to choose."""
+        return self._columns
 
     @property
     def evidence(self) -> dict[str, Any] | None:

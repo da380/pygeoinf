@@ -18,7 +18,10 @@ no derivative is asked for. In both forms, with multiplicative inflation:
 Each form's figure shows its own forecast against its own analysis at four
 gauges; the numbers that compare them, the error of the height at points
 against the truth, the members' spread and how often the truth lies within
-two standard deviations, are printed.
+two standard deviations, are printed. A filter whose spread has collapsed
+moves its members out of the model's range: where a member's run breaks in
+a forecast, the form's record ends at the analysis before, and the break is
+printed.
 
 ``python ensemble.py`` for the full scale, ``--quick`` for the small one;
 every field of the scale is an option.
@@ -26,6 +29,7 @@ every field of the scale is an option.
 
 from __future__ import annotations
 
+import math
 import pathlib
 import time
 from typing import Any
@@ -35,7 +39,7 @@ import numpy as np
 
 from src.common import on_threads, parse, part_rng, save
 from src.experiment import setup
-from src.filtering import FORMS, OFFSHORE, ensemble_filter, localization
+from src.filtering import FORMS, OFFSHORE, assimilate, ensemble_filter, localization
 from src.observing import record
 from src.scale import FULL, QUICK, Scale
 from src.space import point_evaluation
@@ -65,7 +69,7 @@ def _score(result: Any, truth: Any, evaluation: Any, /) -> dict:
     return {
         "errors": errors,
         "spreads": spreads,
-        "coverage": inside / total,
+        "coverage": inside / total if total else math.nan,
         "analyses": analyses,
         "forecasts": forecasts,
         "truth": values,
@@ -100,22 +104,37 @@ def run(scale: Scale, /, *, outdir: pathlib.Path) -> dict:
         )
         for form in FORMS:
             clock = time.perf_counter()
-            result = ensemble_filter(scale, s, problem, form, taper)(truth.data)
+            result, broke = assimilate(
+                ensemble_filter(scale, s, problem, form, taper).start(), truth.data
+            )
             score = _score(result, truth, evaluation)
             score["time"] = time.perf_counter() - clock
+            score["broke"] = broke
             results[form] = score
-            errors, spreads = score["errors"], score["spreads"]
-            print(
-                f"  {FORMS[form]}: the height's error at the points {errors[0]:.3f} m "
-                f"at the first analysis and {errors[-1]:.3f} m at the last, the "
-                f"members' spread {spreads[-1]:.3f} m; the truth within two standard "
-                f"deviations at {100 * score['coverage']:.0f}% of the points; "
-                f"{score['time']:.0f} s"
-            )
+            print(_line(FORMS[form], score, count))
     for form, title in FORMS.items():
         _figure(scale, r, results[form], form, title, outdir)
     print(f"  part B: {time.perf_counter() - started:.1f} s")
     return results
+
+
+def _line(title: str, score: dict, count: int, /) -> str:
+    """A form's printed line: its scores, and where a member's run broke."""
+    errors, spreads, made = score["errors"], score["spreads"], len(score["errors"])
+    line = f"  {title}: "
+    if made:
+        line += (
+            f"the height's error at the points {errors[0]:.3f} m at the first "
+            f"analysis and {errors[-1]:.3f} m at the last, the members' spread "
+            f"{spreads[-1]:.3f} m; the truth within two standard deviations at "
+            f"{100 * score['coverage']:.0f}% of the points; "
+        )
+    if score["broke"] is not None:
+        line += (
+            f"after {made} of {count} analyses a member's forecast broke "
+            f"({score['broke']}); "
+        )
+    return line + f"{score['time']:.0f} s"
 
 
 def _figure(
@@ -157,10 +176,18 @@ def _figure(
         for side in ("top", "right"):
             ax.spines[side].set_visible(False)
     axes[0, 0].legend(frameon=False, fontsize=8)
+    broke = (
+        ""
+        if score["broke"] is None
+        else f"; a member's forecast broke after analysis {count}"
+        if count
+        else "; a member's first forecast broke"
+    )
     save(
         fig,
         outdir / f"ensemble_{form}.png",
-        title=f"shallow_water, part B: the ensemble filter, {title} ({scale.name})",
+        title=f"shallow_water, part B: the ensemble filter, {title} ({scale.name})"
+        f"{broke}",
     )
 
 

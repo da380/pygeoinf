@@ -40,27 +40,30 @@ void reset_solves() { solve_count.store(0); }
 void count_solve() { solve_count.fetch_add(1); }
 
 MassSolver::MassSolver(const OperatorFamily& family, double rtol)
-    : mass_(family.mass(family.levels() - 1)) {
-    mfem::Vector diagonal;
-    mass_.GetDiag(diagonal);
-    const mfem::Array<int> none;
-    jacobi_ = std::make_unique<mfem::OperatorJacobiSmoother>(diagonal, none, 1.0);
-    cg_.SetOperator(mass_);
-    cg_.SetPreconditioner(*jacobi_);
-    cg_.SetRelTol(rtol);
-    cg_.SetAbsTol(0.0);
-    cg_.SetMaxIter(2000);
-    cg_.SetPrintLevel(mfem::IterativeSolver::PrintLevel().None());
-    cg_.iterative_mode = false;
+    : mass_(family.mass(family.levels() - 1)), rtol_(rtol), pool_([this] { return make_work(); }) {
+    mass_.GetDiag(diagonal_);
 }
 
-void MassSolver::solve(const mfem::Vector& b, mfem::Vector& x) {
-    std::lock_guard<std::mutex> guard(lock_);
+std::unique_ptr<MassSolver::Work> MassSolver::make_work() const {
+    auto work = std::make_unique<Work>();
+    work->jacobi = std::make_unique<mfem::OperatorJacobiSmoother>(diagonal_, none_, 1.0);
+    work->cg.SetOperator(mass_);
+    work->cg.SetPreconditioner(*work->jacobi);
+    work->cg.SetRelTol(rtol_);
+    work->cg.SetAbsTol(0.0);
+    work->cg.SetMaxIter(2000);
+    work->cg.SetPrintLevel(mfem::IterativeSolver::PrintLevel().None());
+    work->cg.iterative_mode = false;
+    return work;
+}
+
+void MassSolver::solve(const mfem::Vector& b, mfem::Vector& x) const {
+    Pool<Work>::Lease work(pool_);
     x.SetSize(b.Size());
     x = 0.0;
-    cg_.Mult(b, x);
+    work->cg.Mult(b, x);
     count_solve();
-    if (!cg_.GetConverged()) throw std::runtime_error("A mass solve did not converge.");
+    if (!work->cg.GetConverged()) throw std::runtime_error("A mass solve did not converge.");
 }
 
 PowerOperator::PowerOperator(const OperatorFamily& family, int power, const Rational& rational,
@@ -74,7 +77,7 @@ PowerOperator::PowerOperator(const OperatorFamily& family, int power, const Rati
         sum_ = std::make_unique<ShiftedSum>(family, rational.shifts, rational.weights, settings);
 }
 
-void PowerOperator::rational_values(const mfem::Vector& u, mfem::Vector& out) {
+void PowerOperator::rational_values(const mfem::Vector& u, mfem::Vector& out) const {
     out.SetSize(u.Size());
     if (!sum_) {
         out.Set(rational_.constant, u);
@@ -87,13 +90,12 @@ void PowerOperator::rational_values(const mfem::Vector& u, mfem::Vector& out) {
     out += part;
 }
 
-void PowerOperator::apply_values(const mfem::Vector& u, mfem::Vector& out) {
+void PowerOperator::apply_values(const mfem::Vector& u, mfem::Vector& out) const {
     if (u.Size() != family_.size(family_.levels() - 1))
         throw std::invalid_argument("The values have " + std::to_string(u.Size()) +
                                     " entries, not the " +
                                     std::to_string(family_.size(family_.levels() - 1)) +
                                     " of the operator's domain.");
-    std::lock_guard<std::mutex> guard(lock_);
     const mfem::SparseMatrix& M = family_.mass(family_.levels() - 1);
     mfem::Vector v(u), load(u.Size());
     for (int k = 0; k < power_; ++k) {
@@ -103,7 +105,7 @@ void PowerOperator::apply_values(const mfem::Vector& u, mfem::Vector& out) {
     rational_values(v, out);
 }
 
-void PowerOperator::apply_load(const mfem::Vector& b, mfem::Vector& out) {
+void PowerOperator::apply_load(const mfem::Vector& b, mfem::Vector& out) const {
     if (b.Size() != family_.size(family_.levels() - 1))
         throw std::invalid_argument("The load has " + std::to_string(b.Size()) +
                                     " entries, not the " +
@@ -116,7 +118,6 @@ void PowerOperator::apply_load(const mfem::Vector& b, mfem::Vector& out) {
         apply_values(u, out);
         return;
     }
-    std::lock_guard<std::mutex> guard(lock_);
     const mfem::SparseMatrix& M = family_.mass(family_.levels() - 1);
     mfem::Vector v, load(b.Size());
     base_->solve(b, v);
@@ -261,18 +262,21 @@ void SobolevSpace::axpy(double a, Field& x, Field& y) {
         // the other.
         y.load.Add(a, x.load);
         y.has_values = false;
+        ++y.generation;
         return;
     }
     const mfem::Vector& u = values(x);
     values(y);
     y.values.Add(a, u);
     y.has_load = false;
+    ++y.generation;
 }
 
 void SobolevSpace::scale(double a, Field& x) {
     check(x);
     if (x.has_values) x.values *= a;
     if (x.has_load) x.load *= a;
+    ++x.generation;
 }
 
 mfem::Vector SobolevSpace::noise_load(std::uint64_t seed) const {
@@ -292,7 +296,7 @@ mfem::Vector SobolevSpace::noise_load(std::uint64_t seed) const {
     return load;
 }
 
-Field SobolevSpace::white_noise(std::uint64_t seed) {
+Field SobolevSpace::white_noise(std::uint64_t seed) const {
     const mfem::Vector xi = noise_load(seed);
     Field x;
     if (order_ == 0.0)
@@ -315,7 +319,7 @@ Field SobolevSpace::random(std::uint64_t seed) const {
     return x;
 }
 
-void SobolevSpace::gram(const mfem::Vector& u, mfem::Vector& b) {
+void SobolevSpace::gram(const mfem::Vector& u, mfem::Vector& b) const {
     const mfem::SparseMatrix& M = family_.mass(family_.levels() - 1);
     b.SetSize(u.Size());
     if (order_ == 0.0) {
@@ -328,7 +332,7 @@ void SobolevSpace::gram(const mfem::Vector& u, mfem::Vector& b) {
     gram_->base_matrix().Mult(v, b);
 }
 
-void SobolevSpace::riesz(const mfem::Vector& b, mfem::Vector& u) {
+void SobolevSpace::riesz(const mfem::Vector& b, mfem::Vector& u) const {
     if (order_ == 0.0) {
         mass_solver_->solve(b, u);
         return;

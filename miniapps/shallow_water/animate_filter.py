@@ -16,11 +16,12 @@ and the script prints both.
 
 Not one of the parts: ``python animate_filter.py --quick`` writes
 ``results/quick/filter_stochastic.gif``. ``--animation-form square_root``
-animates the other form; ``--filter-analyses`` sets how many analyses,
-``--frame-minutes`` the time between frames, ``--analysis-hold`` how long
-each forecast and analysis frame is held; the resolution and the format as
-for ``animate.py``. It runs the filter afresh, as part B does: at the quick
-scale the localized form takes about a quarter of an hour.
+animates the other form, up to its last analysis before a member's run
+breaks, as one does over the window; ``--filter-analyses`` sets how many
+analyses, ``--frame-minutes`` the time between frames, ``--analysis-hold``
+how long each forecast and analysis frame is held; the resolution and the
+format as for ``animate.py``. It runs the filter afresh, as part B does: at the quick
+scale the localized form takes about 5 minutes.
 """
 
 from __future__ import annotations
@@ -47,7 +48,7 @@ from src.common import (
     part_rng,
 )
 from src.experiment import setup
-from src.filtering import FORMS, ensemble_filter, localization
+from src.filtering import FORMS, assimilate, ensemble_filter, localization
 from src.movie import every, run_through, spacing, writer
 from src.observing import record
 from src.scale import FULL, QUICK, Scale
@@ -109,10 +110,13 @@ def frames(scale: Scale, s: Any, /) -> tuple[list[Frame], dict]:
         state = ensemble_filter(scale, s, problem, scale.animation_form, taper).start()
         initial = state.measure
         clock = time.perf_counter()
-        for data in truth.data:
-            state.analyze(data)
+        result, broke = assimilate(state, truth.data)
         filtered = time.perf_counter() - clock
-        result = state.result()
+        if not result.analyses:
+            raise RuntimeError(
+                "There is no analysis to animate: "
+                + (f"the first forecast broke ({broke})." if broke else "no data.")
+            )
         pieces = every(scale, water)
         out = [
             Frame(
@@ -128,7 +132,7 @@ def frames(scale: Scale, s: Any, /) -> tuple[list[Frame], dict]:
             initial.members,
             truth.initial_state,
         )
-        for k, t in enumerate(problem.times):
+        for k, t in enumerate(result.times):
             steps = water.steps(t - earlier)
             paths = Parallel(n_jobs=scale.n_jobs)(
                 delayed(_path)(water, x, steps, pieces) for x in (*starts, truth_start)
@@ -157,7 +161,9 @@ def frames(scale: Scale, s: Any, /) -> tuple[list[Frame], dict]:
         "mean_gap": float(max(means)),
         "spread_ratio": (float(min(ratios)), float(max(ratios))),
         "truth_gap": float(max(truths)),
-        "analyses": count,
+        "analyses": len(result.analyses),
+        "planned": count,
+        "broke": broke,
     }
     return out, checks
 
@@ -185,6 +191,12 @@ def run(scale: Scale, /, *, outdir: pathlib.Path) -> dict:
         f"{checks['spread_ratio'][1]:.4f} (the inflation {scale.inflation}); the "
         f"truth's run against its record {checks['truth_gap']:.1e} m"
     )
+    if checks["broke"] is not None:
+        print(
+            f"  the animation ends at analysis {checks['analyses']} of "
+            f"{checks['planned']}: "
+            f"the forecast after it broke ({checks['broke']})"
+        )
     sampling = spacing(scale, s.main.lengths, MAP_WIDTH)
     grid = PlotGrid(s.space, s.main.lengths, spacing=sampling)
 

@@ -164,7 +164,10 @@ OperatorFamily::OperatorFamily(const Hierarchy& hierarchy, Domain domain,
 
 ShiftedSolver::ShiftedSolver(const OperatorFamily& family, double shift,
                              const SolveSettings& settings)
-    : shift_(shift), settings_(settings) {
+    : shift_(shift),
+      settings_(settings),
+      family_(family),
+      pool_([this] { return make_work(); }) {
     if (!(shift >= 0.0) || !std::isfinite(shift))
         throw std::invalid_argument("A shift must be finite and non-negative, so that the "
                                     "operator is at least the mass matrix.");
@@ -174,31 +177,47 @@ ShiftedSolver::ShiftedSolver(const OperatorFamily& family, double shift,
         throw std::invalid_argument("max_iterations must be at least one.");
     if (settings.smoother_order < 1 || settings.smoothing_steps < 1)
         throw std::invalid_argument("The smoother's order and steps must be at least one.");
+    if (settings.method != "multigrid" && settings.method != "jacobi")
+        throw std::invalid_argument("The method is 'multigrid' or 'jacobi'.");
     const int levels = family.levels();
     for (int level = 0; level < levels; ++level)
         matrices_.emplace_back(
             mfem::Add(1.0 + shift, family.mass(level), 1.0, family.stiffness(level)));
-
-    const mfem::Array<int> none;
+    diagonals_.resize(levels);
+    eigenvalues_.assign(levels, 0.0);
+    for (int level = 0; level < levels; ++level) {
+        matrices_[level]->GetDiag(diagonals_[level]);
+        if (settings.method == "multigrid" && level > 0)
+            eigenvalues_[level] = largest_eigenvalue(*matrices_[level], diagonals_[level]);
+    }
     if (settings.method == "multigrid") {
+        coarse_.reset(matrices_[0]->ToDenseMatrix());
+        coarse_inverse_ = std::make_unique<mfem::DenseMatrixInverse>(*coarse_, true);
+    }
+    // One set of work vectors made now, so that a bad setting shows here.
+    Pool<Work>::Lease first(pool_);
+}
+
+std::unique_ptr<ShiftedSolver::Work> ShiftedSolver::make_work() const {
+    auto work = std::make_unique<Work>();
+    const int levels = static_cast<int>(matrices_.size());
+    if (settings_.method == "multigrid") {
         mfem::Array<mfem::Operator*> operators(levels);
         mfem::Array<mfem::Solver*> smoothers(levels);
         mfem::Array<mfem::Operator*> prolongations(levels - 1);
-        coarse_.reset(matrices_[0]->ToDenseMatrix());
-        smoothers_.push_back(std::make_unique<mfem::DenseMatrixInverse>(*coarse_, true));
+        // The coarse level's factors are only read by a solve, and shared.
+        smoothers[0] = coarse_inverse_.get();
         for (int level = 1; level < levels; ++level) {
-            mfem::Vector diagonal;
-            matrices_[level]->GetDiag(diagonal);
-            smoothers_.push_back(std::make_unique<mfem::OperatorChebyshevSmoother>(
-                *matrices_[level], diagonal, none, settings.smoother_order,
-                largest_eigenvalue(*matrices_[level], diagonal)));
+            work->smoothers.push_back(std::make_unique<mfem::OperatorChebyshevSmoother>(
+                *matrices_[level], diagonals_[level], none_, settings_.smoother_order,
+                eigenvalues_[level]));
+            smoothers[level] = work->smoothers.back().get();
         }
         for (int level = 0; level < levels; ++level) {
             operators[level] = matrices_[level].get();
-            smoothers[level] = smoothers_[level].get();
             if (level > 0)
                 prolongations[level - 1] = const_cast<mfem::SparseMatrix*>(
-                    &family.hierarchy().prolongation(level, family.domain()));
+                    &family_.hierarchy().prolongation(level, family_.domain()));
         }
         mfem::Array<bool> owned_operators(levels), owned_smoothers(levels),
             owned_prolongations(levels - 1);
@@ -208,39 +227,36 @@ ShiftedSolver::ShiftedSolver(const OperatorFamily& family, double shift,
         auto multigrid = std::make_unique<mfem::Multigrid>(
             operators, smoothers, prolongations, owned_operators, owned_smoothers,
             owned_prolongations);
-        multigrid->SetCycleType(mfem::Multigrid::CycleType::VCYCLE, settings.smoothing_steps,
-                                settings.smoothing_steps);
-        preconditioner_ = std::move(multigrid);
-    } else if (settings.method == "jacobi") {
-        mfem::Vector diagonal;
-        matrices_.back()->GetDiag(diagonal);
-        preconditioner_ = std::make_unique<mfem::OperatorJacobiSmoother>(diagonal, none, 1.0);
+        multigrid->SetCycleType(mfem::Multigrid::CycleType::VCYCLE, settings_.smoothing_steps,
+                                settings_.smoothing_steps);
+        work->preconditioner = std::move(multigrid);
     } else {
-        throw std::invalid_argument("The method is 'multigrid' or 'jacobi'.");
+        work->preconditioner =
+            std::make_unique<mfem::OperatorJacobiSmoother>(diagonals_.back(), none_, 1.0);
     }
-
-    cg_ = std::make_unique<mfem::CGSolver>();
-    cg_->SetOperator(*matrices_.back());
-    cg_->SetPreconditioner(*preconditioner_);
-    cg_->SetRelTol(settings.rtol);
-    cg_->SetAbsTol(0.0);
-    cg_->SetMaxIter(settings.max_iterations);
-    cg_->SetPrintLevel(mfem::IterativeSolver::PrintLevel().None());
-    cg_->iterative_mode = false;
+    work->cg.SetOperator(*matrices_.back());
+    work->cg.SetPreconditioner(*work->preconditioner);
+    work->cg.SetRelTol(settings_.rtol);
+    work->cg.SetAbsTol(0.0);
+    work->cg.SetMaxIter(settings_.max_iterations);
+    work->cg.SetPrintLevel(mfem::IterativeSolver::PrintLevel().None());
+    work->cg.iterative_mode = false;
+    return work;
 }
 
 ShiftedSolver::~ShiftedSolver() = default;
 
-SolveReport ShiftedSolver::solve(const mfem::Vector& b, mfem::Vector& x) {
-    std::lock_guard<std::mutex> guard(lock_);
+SolveReport ShiftedSolver::solve(const mfem::Vector& b, mfem::Vector& x) const {
     if (b.Size() != size())
         throw std::invalid_argument("The load has " + std::to_string(b.Size()) +
                                     " entries, not the " + std::to_string(size()) + " expected.");
+    Pool<Work>::Lease work(pool_);
     x.SetSize(b.Size());
     x = 0.0;
-    cg_->Mult(b, x);
+    work->cg.Mult(b, x);
     count_solve();
-    SolveReport report{cg_->GetNumIterations(), cg_->GetFinalRelNorm(), cg_->GetConverged()};
+    SolveReport report{work->cg.GetNumIterations(), work->cg.GetFinalRelNorm(),
+                       work->cg.GetConverged()};
     if (!report.converged) {
         std::ostringstream message;
         message << "A shifted solve (shift " << shift_ << ") did not converge in "
@@ -260,23 +276,28 @@ ShiftedSum::ShiftedSum(const OperatorFamily& family, const std::vector<double>& 
         if (!std::isfinite(weight)) throw std::invalid_argument("Every weight must be finite.");
     for (double shift : shifts) solvers_.push_back(std::make_unique<ShiftedSolver>(family, shift, settings));
     size_ = family.size(family.levels() - 1);
-    solutions_.assign(shifts.size(), mfem::Vector(size_));
     reports_.resize(shifts.size());
 }
 
-void ShiftedSum::apply(const mfem::Vector& b, mfem::Vector& y, int threads) {
-    std::lock_guard<std::mutex> guard(lock_);
+std::vector<SolveReport> ShiftedSum::reports() const {
+    std::lock_guard<std::mutex> guard(reports_lock_);
+    return reports_;
+}
+
+void ShiftedSum::apply(const mfem::Vector& b, mfem::Vector& y, int threads) const {
     if (b.Size() != size_)
         throw std::invalid_argument("The load has " + std::to_string(b.Size()) +
                                     " entries, not the " + std::to_string(size_) + " expected.");
     const int terms = static_cast<int>(solvers_.size());
+    std::vector<mfem::Vector> solutions(terms);
+    std::vector<SolveReport> reports(terms);
     std::vector<std::exception_ptr> errors(terms);
 #ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic, 1) num_threads(std::max(1, threads))
 #endif
     for (int k = 0; k < terms; ++k) {
         try {
-            reports_[k] = solvers_[k]->solve(b, solutions_[k]);
+            reports[k] = solvers_[k]->solve(b, solutions[k]);
         } catch (...) {
             errors[k] = std::current_exception();
         }
@@ -285,7 +306,9 @@ void ShiftedSum::apply(const mfem::Vector& b, mfem::Vector& y, int threads) {
         if (error) std::rethrow_exception(error);
     y.SetSize(b.Size());
     y = 0.0;
-    for (int k = 0; k < terms; ++k) y.Add(weights_[k], solutions_[k]);
+    for (int k = 0; k < terms; ++k) y.Add(weights_[k], solutions[k]);
+    std::lock_guard<std::mutex> guard(reports_lock_);
+    reports_ = std::move(reports);
 }
 
 int default_threads() {

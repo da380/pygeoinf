@@ -61,16 +61,20 @@ double DepthTable::depth(const mfem::ElementTransformation& T,
 double ShelfFlux::total_depth(const mfem::Vector& state, double depth) const {
     const double h = depth + state(0);
     if (std::isnan(h))
-        throw std::runtime_error("The state is not a number: a run became unstable.");
+        throw ModelBreak("The state is not a number: a run became unstable.");
     if (!(h > 0.0))
-        throw std::runtime_error("The sea ran dry: a depth of " + std::to_string(h) +
+        throw ModelBreak("The sea ran dry: a depth of " + std::to_string(h) +
                                  " m, at a depth at rest of " + std::to_string(depth) + " m.");
     return h;
 }
 
 mfem::real_t ShelfFlux::ComputeFlux(const mfem::Vector& state, mfem::ElementTransformation& Tr,
                                     mfem::DenseMatrix& flux) const {
-    const double H = depth_at(Tr), eta = state(0), qx = state(1), qy = state(2);
+    return volume_flux(state, depth_at(Tr), flux);
+}
+
+double ShelfFlux::volume_flux(const mfem::Vector& state, double H, mfem::DenseMatrix& flux) const {
+    const double eta = state(0), qx = state(1), qy = state(2);
     const double h = total_depth(state, H), g = physics_.gravity;
     const double p = g * (0.5 * eta * eta + H * eta);
     flux.SetSize(EQUATIONS, 2);
@@ -168,8 +172,13 @@ void ShelfFlux::normal_jacobian(const mfem::Vector& state, const mfem::Vector& n
 mfem::real_t ExactRusanov::Eval(const mfem::Vector& state1, const mfem::Vector& state2,
                                 const mfem::Vector& normal,
                                 mfem::FaceElementTransformations& Tr, mfem::Vector& flux) const {
-    const double H = shelf_.depth_at(Tr);
-    mfem::Vector f1(EQUATIONS), f2(EQUATIONS);
+    return flux_at(state1, state2, normal, shelf_.depth_at(Tr), flux);
+}
+
+double ExactRusanov::flux_at(const mfem::Vector& state1, const mfem::Vector& state2,
+                             const mfem::Vector& normal, double H, mfem::Vector& flux) const {
+    double data1[EQUATIONS], data2[EQUATIONS];
+    mfem::Vector f1(data1, EQUATIONS), f2(data2, EQUATIONS);
     const double s1 = shelf_.normal_flux(state1, normal, H, f1);
     const double s2 = shelf_.normal_flux(state2, normal, H, f2);
     const double lambda = std::max(s1, s2), length = std::sqrt(normal * normal);
@@ -273,6 +282,112 @@ void Evaluator::sea_solve(const mfem::Vector& b, mfem::Vector& x) {
 }
 
 void Evaluator::residual(const mfem::Vector& u, bool sources, mfem::Vector& r) {
+    const int size = model_.dg_space_->GetVSize();
+    if (u.Size() != size)
+        throw std::invalid_argument("The state has " + std::to_string(u.Size()) +
+                                    " entries, not the " + std::to_string(size) + " expected.");
+    r.SetSize(size);
+    r = 0.0;
+    flux_terms(u, r);
+    wall_terms(u, r);
+    if (sources) source_terms(u, &r, nullptr);
+}
+
+void Evaluator::flux_terms(const mfem::Vector& u, mfem::Vector& r) {
+    const ShallowWater& m = model_;
+    const int dof = m.dg_shape_.Width(), points = m.dg_shape_.Height();
+    const int width = dof * EQUATIONS;
+    const int face_points = static_cast<int>(m.face_weight_.size());
+    const ShelfFlux& shelf = *m.flux_;
+    const ExactRusanov& rusanov = *m.rusanov_;
+    shape_.SetSize(dof);
+    state1_.SetSize(EQUATIONS);
+    state2_.SetSize(EQUATIONS);
+    flux_normal_.SetSize(EQUATIONS);
+    flux_.SetSize(EQUATIONS, 2);
+    // The elements: (F(u), grad v), as MFEM's integrator adds it.
+    elfun_.SetSize(width);
+    elvect_.SetSize(width);
+    for (std::size_t n = 0; n < m.sea_elements_.size(); ++n) {
+        const mfem::Array<int> vdofs(const_cast<int*>(m.element_vdofs_.data() + n * width), width);
+        u.GetSubVector(vdofs, elfun_);
+        elvect_ = 0.0;
+        const mfem::DenseMatrix U(elfun_.GetData(), dof, EQUATIONS);
+        mfem::DenseMatrix R(elvect_.GetData(), dof, EQUATIONS);
+        const int start = m.depth_.element_start[m.sea_elements_[n]];
+        for (int k = 0; k < points; ++k) {
+            const std::size_t at = n * points + k;
+            m.dg_shape_.GetRow(k, shape_);
+            U.MultTranspose(shape_, state1_);
+            shelf.volume_flux(state1_, m.depth_.element_depth[start + k], flux_);
+            const mfem::DenseMatrix dshape(const_cast<double*>(m.element_dshape_.data() + at * dof * 2),
+                                           dof, 2);
+            mfem::AddMult_a_ABt(m.weight_[at], dshape, flux_, R);
+        }
+        r.AddElementVector(vdofs, elvect_);
+    }
+    // The faces between two sea elements: the numerical flux, out of the first.
+    elfun_.SetSize(2 * width);
+    elvect_.SetSize(2 * width);
+    both_.SetSize(2 * width);
+    for (std::size_t j = 0; j < m.interior_.size(); ++j) {
+        const int n1 = m.face_elements_[2 * j], n2 = m.face_elements_[2 * j + 1];
+        for (int i = 0; i < width; ++i) {
+            both_[i] = m.element_vdofs_[n1 * width + i];
+            both_[width + i] = m.element_vdofs_[n2 * width + i];
+        }
+        u.GetSubVector(both_, elfun_);
+        elvect_ = 0.0;
+        const mfem::DenseMatrix U1(elfun_.GetData(), dof, EQUATIONS);
+        const mfem::DenseMatrix U2(elfun_.GetData() + width, dof, EQUATIONS);
+        mfem::DenseMatrix R1(elvect_.GetData(), dof, EQUATIONS);
+        mfem::DenseMatrix R2(elvect_.GetData() + width, dof, EQUATIONS);
+        for (int k = 0; k < face_points; ++k) {
+            const std::size_t at = j * face_points + k;
+            const mfem::Vector shape1(const_cast<double*>(m.face_shape1_.data() + at * dof), dof);
+            const mfem::Vector shape2(const_cast<double*>(m.face_shape2_.data() + at * dof), dof);
+            const mfem::Vector normal(const_cast<double*>(m.face_normal_.data() + at * 2), 2);
+            U1.MultTranspose(shape1, state1_);
+            U2.MultTranspose(shape2, state2_);
+            rusanov.flux_at(state1_, state2_, normal, m.face_depth_[at], flux_normal_);
+            mfem::AddMult_a_VWt(-m.face_weight_[k], shape1, flux_normal_, R1);
+            mfem::AddMult_a_VWt(+m.face_weight_[k], shape2, flux_normal_, R2);
+        }
+        r.AddElementVector(both_, elvect_);
+    }
+}
+
+void Evaluator::wall_terms(const mfem::Vector& u, mfem::Vector& r) {
+    const ShallowWater& m = model_;
+    const int dof = m.dg_shape_.Width(), width = dof * EQUATIONS;
+    const int face_points = static_cast<int>(m.face_weight_.size());
+    const ExactRusanov& rusanov = *m.rusanov_;
+    state1_.SetSize(EQUATIONS);
+    state2_.SetSize(EQUATIONS);
+    flux_normal_.SetSize(EQUATIONS);
+    elfun_.SetSize(width);
+    elvect_.SetSize(width);
+    for (std::size_t j = 0; j < m.wall_element_.size(); ++j) {
+        const int n = m.wall_element_[j];
+        const mfem::Array<int> vdofs(const_cast<int*>(m.element_vdofs_.data() + n * width), width);
+        u.GetSubVector(vdofs, elfun_);
+        elvect_ = 0.0;
+        const mfem::DenseMatrix U(elfun_.GetData(), dof, EQUATIONS);
+        mfem::DenseMatrix R(elvect_.GetData(), dof, EQUATIONS);
+        for (int k = 0; k < face_points; ++k) {
+            const std::size_t at = j * face_points + k;
+            const mfem::Vector shape(const_cast<double*>(m.wall_shape_.data() + at * dof), dof);
+            const mfem::Vector normal(const_cast<double*>(m.wall_normal_.data() + at * 2), 2);
+            U.MultTranspose(shape, state1_);
+            mirror(state1_, normal, state2_);
+            rusanov.flux_at(state1_, state2_, normal, m.wall_depth_[at], flux_normal_);
+            mfem::AddMult_a_VWt(-m.face_weight_[k], shape, flux_normal_, R);
+        }
+        r.AddElementVector(vdofs, elvect_);
+    }
+}
+
+void Evaluator::residual_by_mfem(const mfem::Vector& u, bool sources, mfem::Vector& r) {
     const mfem::FiniteElementSpace& fes = *model_.dg_space_;
     mfem::Mesh& mesh = model_.mesh_;
     if (u.Size() != fes.GetVSize())
@@ -368,17 +483,18 @@ void Evaluator::walls(const mfem::Vector& u, mfem::Vector* r, MatrixSink* sink) 
 }
 
 void Evaluator::source_terms(const mfem::Vector& u, mfem::Vector* r, MatrixSink* sink) {
-    const mfem::FiniteElementSpace& fes = *model_.dg_space_;
     const Physics& physics = model_.physics_;
     const DepthTable& depth = model_.depth_;
     const mfem::DenseMatrix& shapes = model_.dg_shape_;
     const int points = shapes.Height(), dof = shapes.Width();
     const double g = physics.gravity, f = physics.coriolis, friction = physics.friction;
+    const int width = dof * EQUATIONS;
     mfem::Vector shape(dof), state(EQUATIONS);
     for (std::size_t n = 0; n < model_.sea_elements_.size(); ++n) {
         const int e = model_.sea_elements_[n];
-        element_vdofs(fes, e, vdofs_);
-        u.GetSubVector(vdofs_, elfun_);
+        const mfem::Array<int> vdofs(const_cast<int*>(model_.element_vdofs_.data() + n * width),
+                                     width);
+        u.GetSubVector(vdofs, elfun_);
         const mfem::DenseMatrix U(elfun_.GetData(), dof, EQUATIONS);
         elvect_.SetSize(dof * EQUATIONS);
         elvect_ = 0.0;
@@ -412,8 +528,8 @@ void Evaluator::source_terms(const mfem::Vector& u, mfem::Vector* r, MatrixSink*
                                     w * ds[c - 1][d] * shape(i) * shape(j);
             }
         }
-        if (r) r->AddElementVector(vdofs_, elvect_);
-        if (sink) sink->add(vdofs_, elmat_);
+        if (r) r->AddElementVector(vdofs, elvect_);
+        if (sink) sink->add(vdofs, elmat_);
     }
 }
 
@@ -496,6 +612,14 @@ void Evaluator::run(mfem::Vector& u, const mfem::Vector* tau, int steps, double 
         stage2_.Add(dt, rate_);
         u *= 1.0 / 3.0;
         u.Add(2.0 / 3.0, stage2_);
+    }
+    // The state returned passes what every stage's does: every number finite,
+    // and the depth positive at every point of the rules, which the flux's
+    // terms check.
+    if (steps > 0) {
+        if (u.CheckFinite() > 0)
+            throw ModelBreak("The state is not a number: a run became unstable.");
+        residual(u, false, residual_);
     }
 }
 
@@ -941,6 +1065,69 @@ ShallowWater::ShallowWater(const rf::Hierarchy& hierarchy, const mfem::Vector& p
     };
     for (int f : interior_) tabulate(f);
     for (const auto& [f, sea_first] : coast_) tabulate(f);
+    // The residual's tables, from the transformations MFEM's integrator
+    // builds, at the points of the rules it takes.
+    std::vector<int> sea_index(mesh_.GetNE(), -1);
+    for (std::size_t n = 0; n < sea_elements_.size(); ++n)
+        sea_index[sea_elements_[n]] = static_cast<int>(n);
+    {
+        mfem::DenseMatrix dshape(dg_dof, 2);
+        for (int e : sea_elements_) {
+            element_vdofs(*dg_space_, e, vdofs);
+            if (vdofs.Size() != dg_dof * EQUATIONS)
+                throw std::logic_error("A sea element's degrees of freedom are not the tables' count.");
+            element_vdofs_.insert(element_vdofs_.end(), vdofs.begin(), vdofs.end());
+            mesh_.GetElementTransformation(e, &T);
+            for (int k = 0; k < points; ++k) {
+                T.SetIntPoint(&element_rule->IntPoint(k));
+                dg_space_->GetFE(e)->CalcPhysDShape(T, dshape);
+                element_dshape_.insert(element_dshape_.end(), dshape.Data(),
+                                       dshape.Data() + dg_dof * 2);
+            }
+        }
+        const mfem::IntegrationRule& face_rule =
+            rule(mfem::Geometry::SEGMENT, 2 * order_ + offset_);
+        const int face_points = face_rule.GetNPoints();
+        for (int k = 0; k < face_points; ++k) face_weight_.push_back(face_rule.IntPoint(k).weight);
+        mfem::Vector shape1(dg_dof), shape2(dg_dof), normal(2);
+        auto append = [](std::vector<double>& table, const mfem::Vector& v) {
+            table.insert(table.end(), v.GetData(), v.GetData() + v.Size());
+        };
+        for (int f : interior_) {
+            mesh_.GetFaceElementTransformations(f, face, T1, T2);
+            face_elements_.push_back(sea_index[face.Elem1No]);
+            face_elements_.push_back(sea_index[face.Elem2No]);
+            const int start = depth_.face_start[f];
+            for (int k = 0; k < face_points; ++k) {
+                const mfem::IntegrationPoint& ip = face_rule.IntPoint(k);
+                if (ip.index != k) throw std::logic_error("A face rule's points are out of order.");
+                face.SetAllIntPoints(&ip);
+                dg_space_->GetFE(face.Elem1No)->CalcShape(face.GetElement1IntPoint(), shape1);
+                dg_space_->GetFE(face.Elem2No)->CalcShape(face.GetElement2IntPoint(), shape2);
+                mfem::CalcOrtho(face.Jacobian(), normal);
+                append(face_shape1_, shape1);
+                append(face_shape2_, shape2);
+                append(face_normal_, normal);
+                face_depth_.push_back(depth_.face_depth[start + k]);
+            }
+        }
+        for (const auto& [f, sea_first] : coast_) {
+            mesh_.GetFaceElementTransformations(f, face, T1, T2);
+            const int e = sea_first ? face.Elem1No : face.Elem2No;
+            wall_element_.push_back(sea_index[e]);
+            const int start = depth_.face_start[f];
+            for (int k = 0; k < face_points; ++k) {
+                face.SetAllIntPoints(&face_rule.IntPoint(k));
+                dg_space_->GetFE(e)->CalcShape(
+                    sea_first ? face.GetElement1IntPoint() : face.GetElement2IntPoint(), shape1);
+                mfem::CalcOrtho(face.Jacobian(), normal);
+                if (!sea_first) normal.Neg();
+                append(wall_shape_, shape1);
+                append(wall_normal_, normal);
+                wall_depth_.push_back(depth_.face_depth[start + k]);
+            }
+        }
+    }
 
     flux_ = std::make_unique<ShelfFlux>(physics_, depth_);
     rusanov_ = std::make_unique<ExactRusanov>(*flux_);

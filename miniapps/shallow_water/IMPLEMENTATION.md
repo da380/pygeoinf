@@ -250,9 +250,9 @@ below the exact one and its cost grows with the analyses behind it.
 adjoint over every interval behind each application of its forecast
 covariance. Each is affordable for a few analyses and not over the window.
 
-**The filter animated.** `animate_filter.py` runs the same filter through
-its stepwise interface, which keeps what an animation needs and a call
-discards:
+**The filter stepped.** Part B and `animate_filter.py` run the filter
+through its stepwise interface, which keeps the initial ensemble, and which
+leaves what was assimilated in hand when a forecast fails:
 
 ```python
 state = ensemble_filter(scale, s, problem, form, taper).start()
@@ -262,12 +262,20 @@ for data in truth.data:
 result = state.result()                  # forecasts and analyses, in time
 ```
 
-The same seed gives the same run as part B's call. The library's outputs
-are laws at the observation times, not trajectories; the animation makes
-the trajectories between them itself, running each member of the initial
-ensemble and of every analysis through the interval after it, the DG field
-carried whole and projected for each frame only, with the wind decaying
-over each piece as over the interval (`run_through` in `src/movie.py`).
+`assimilate` in `src/filtering.py` is that loop, stopping where a member's
+run leaves the model's range in a forecast: the run raises the extension's
+`ModelBreak`, a `RuntimeError` thrown where the depth is not positive at a
+point of a rule or a number is not finite, at any stage and at the run's
+end, and its message is returned beside the result. A failed forecast
+leaves the state at its last analysis.
+
+**The filter animated.** The same seed gives the same run as part B's.
+The library's outputs are laws at the observation times, not trajectories;
+the animation makes the trajectories between them itself, running each
+member of the initial ensemble and of every analysis through the interval
+after it, the DG field carried whole and projected for each frame only,
+with the wind decaying over each piece as over the interval (`run_through`
+in `src/movie.py`).
 Each member's run so ends at the propagator's value, and the forecast's
 members are those values with the wind's kicks, which leave the height
 alone, inflated: the script checks the means agree to rounding and the
@@ -279,12 +287,28 @@ from `truth.initial_state` and `truth.states`.
 The library's loops of independent applications take `n_jobs`, and the
 app's scripts run them under joblib's threading backend with BLAS and OpenMP
 held to one thread inside them (`on_threads()` in `miniapps/sea/common.py`):
-the extension's objects cannot be pickled for processes. What gains is the
-ensemble's forecast, its members propagated at once: every run of the model
+the extension's objects cannot be pickled for processes. Both halves of the
+filter gain. The forecast's members run the model at once: every run
 releases the GIL and takes an evaluator of its own from a pool, so runs on
-threads are the serial runs bit for bit. The analysis does not: the space's
-Gram products and Riesz maps and the taper's correlation hold the GIL, and
-run one at a time whatever `n_jobs` is.
+threads are the serial runs bit for bit. The analysis forms its columns of
+the tapered covariance at once: the space's Gram products and Riesz maps
+and the taper's correlation release the GIL for their solves, each leasing
+its work vectors from a pool, again bit for bit as one at a time; a field
+is read and written only with the GIL held, and a write that lands while
+another thread solves from the same field makes that solve start again.
+The solves are sparse and bound by memory bandwidth, and gain less from
+threads than the model's runs do. Where a member's run raises, the
+library's map starts no member after it, waits for the runs already going
+and raises the first member's error, in the members' order: no run is left
+going behind the script, and the error is the same whatever the timing.
+
+What the analysis applies is the taper's correlation alone. The vectors it
+is applied to are representers of point values, held as their loads, so
+the multiplications' adjoints, the copy's adjoint and the correlation itself
+read loads and no Gram product or Riesz map is solved for; the analysis
+applies the correlation `N m` times, `N` members and `m` data, through the
+columns of the tapered covariance the library forms once for the
+innovation's matrix and reuses for every member.
 
 ## 7. What a reader would change
 

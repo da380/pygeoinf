@@ -465,8 +465,9 @@ count. The threaded loop only does arithmetic on objects built at setup,
 keeping MFEM's lazily built tables and allocations out of it; MFEM is built
 thread safe with OpenMP. The thread count is `--threads` (default: the
 OpenMP default); the test suite's `threadpoolctl` cap reaches OpenMP. Calls
-into the backend are one at a time (a lock), and the app leaves the
-library's `n_jobs` at one: one level of parallelism, never nested. Measured
+into the backend may run on several threads at once, each solve leasing
+work vectors of its own; the app leaves the library's `n_jobs` at one: one
+level of parallelism, never nested. Measured
 on 16 shifts from 0.02 to 5e4, bit for bit at every count: 0.14 s on one
 thread and 0.06 s on four at the quick scale; 0.73 s on one, 0.38 s on
 four and 0.41 s on eight at the full scale. Sparse products are limited by
@@ -513,7 +514,10 @@ or parallel when serial is asked for.
 `Layout`) are values, built whole by keyword constructors and read back as
 copies. Setup (meshes, hierarchies, operator families, solvers) holds the
 GIL, since MFEM's assembly shares each mesh's transformation objects; only
-solves release it, and each solver and sum takes one call at a time. A
+solves release it, each leasing its conjugate-gradient solver, multigrid
+cycle and smoothers from a pool and sharing only what it reads, so calls on
+several threads run together and give what they give one at a time; a
+field is read and written only with the GIL held. A
 smoother's eigenvalue estimate starts from a fixed vector, so setup is the
 same however it is reached (MFEM's own estimate seeds C's global random
 generator).

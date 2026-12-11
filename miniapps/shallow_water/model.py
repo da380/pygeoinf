@@ -310,7 +310,7 @@ def _gap(scale: Scale, s: Any, rng: Any, /) -> dict:
                 if kick is not None:
                     x = water.state.add(x, water.state.scale(amplitude, kick))
                 heights.append(water.arrays(x)[0])
-        except RuntimeError as error:
+        except mf.ModelBreak as error:
             return str(error)
         return heights
 

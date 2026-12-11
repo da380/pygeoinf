@@ -24,7 +24,12 @@
 // sea elements, the periodic seam included, with this file's flux and an
 // exact Rusanov numerical flux; the coasts are walls with a mirror state;
 // the sources are integrated here. The residual is assembled by this file's
-// own loop, since MFEM's nonlinear form takes no marker for interior faces.
+// own loop, since MFEM's nonlinear form takes no marker for interior faces,
+// from the geometry tabulated once at every quadrature point (the shapes,
+// their physical gradients, the normals, the weights and the depths): the
+// same arithmetic as MFEM's integrator, in the same order, without
+// recomputing a transformation at every evaluation. MFEM's integrator itself
+// is kept, to check against and for the derivative.
 #pragma once
 
 #include "../core/hierarchy.hpp"
@@ -33,6 +38,7 @@
 
 #include <memory>
 #include <mutex>
+#include <stdexcept>
 #include <vector>
 
 namespace sw {
@@ -65,6 +71,13 @@ struct DepthTable {
     double depth(const mfem::ElementTransformation& T, const mfem::IntegrationPoint& ip) const;
 };
 
+// A run that leaves the model's range: the depth is not positive at a point
+// of a rule, or a number of the state is not finite. In Python it is
+// mfemfields.ModelBreak, a RuntimeError.
+struct ModelBreak : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
 // The flux of the pre-balanced equations, over KM.
 class ShelfFlux : public mfem::FluxFunction {
 public:
@@ -73,6 +86,8 @@ public:
 
     mfem::real_t ComputeFlux(const mfem::Vector& state, mfem::ElementTransformation& Tr,
                              mfem::DenseMatrix& flux) const override;
+    // The flux, (equations, 2), at a depth at rest given, and the wave speed.
+    double volume_flux(const mfem::Vector& state, double depth, mfem::DenseMatrix& flux) const;
     mfem::real_t ComputeFluxDotN(const mfem::Vector& state, const mfem::Vector& normal,
                                  mfem::FaceElementTransformations& Tr,
                                  mfem::Vector& flux) const override;
@@ -111,6 +126,9 @@ public:
     mfem::real_t Eval(const mfem::Vector& state1, const mfem::Vector& state2,
                       const mfem::Vector& normal, mfem::FaceElementTransformations& Tr,
                       mfem::Vector& flux) const override;
+    // The same at a depth at rest given.
+    double flux_at(const mfem::Vector& state1, const mfem::Vector& state2,
+                   const mfem::Vector& normal, double depth, mfem::Vector& flux) const;
     // For MFEM's face assembly, which adds the second side's block with the
     // wrong sign: the second side's derivative is returned negated, so that
     // the gradient MFEM assembles is the residual's.
@@ -149,8 +167,10 @@ public:
     Evaluator(const Evaluator&) = delete;
     Evaluator& operator=(const Evaluator&) = delete;
 
-    // M du/dt from the flux and the walls, and the sources but the wind if asked.
+    // M du/dt from the flux and the walls, and the sources but the wind if asked:
+    // from the tables, and by MFEM's integrator, which it equals.
     void residual(const mfem::Vector& u, bool sources, mfem::Vector& r);
+    void residual_by_mfem(const mfem::Vector& u, bool sources, mfem::Vector& r);
     // du/dt, with the wind if one is given, scaled.
     void rate(const mfem::Vector& u, const mfem::Vector* tau, mfem::Vector& dudt,
               double wind_scale = 1.0);
@@ -164,7 +184,9 @@ public:
     // exp(-t / T_w) from its value at the start; its tangent,
     // carried with it; and its adjoint, which recomputes the run from
     // checkpoints every sqrt(steps) steps. On return the adjoint's ubar is the
-    // initial state's and taubar the wind's.
+    // initial state's and taubar the wind's. A run that leaves the model's
+    // range throws ModelBreak: at any stage, and for the nonlinear run at its
+    // end too, so that the state it returns has passed every stage's checks.
     void run(mfem::Vector& u, const mfem::Vector* tau, int steps, double dt);
     void tangent_run(mfem::Vector& u, mfem::Vector& du, const mfem::Vector* tau,
                      const mfem::Vector* dtau, int steps, double dt);
@@ -185,6 +207,10 @@ public:
 
 private:
     void linearize(const mfem::Vector& u, bool sources, MatrixSink& sink);
+    // The flux's terms on the elements and the faces between them, and the
+    // walls', from the tables.
+    void flux_terms(const mfem::Vector& u, mfem::Vector& r);
+    void wall_terms(const mfem::Vector& u, mfem::Vector& r);
     void walls(const mfem::Vector& u, mfem::Vector* r, MatrixSink* sink);
     void source_terms(const mfem::Vector& u, mfem::Vector* r, MatrixSink* sink);
     // The step's stages: u -> (u1, u2, the step's end) and the rate's
@@ -201,6 +227,8 @@ private:
     mfem::FaceElementTransformations face_;
     mfem::Array<int> vdofs_, vdofs2_, both_;
     mfem::Vector elfun_, elvect_, stage1_, stage2_, rate_, residual_, work_;
+    mfem::Vector shape_, state1_, state2_, flux_normal_;
+    mfem::DenseMatrix flux_;
     mfem::DenseMatrix elmat_;
     mfem::CGSolver cg_;
     mfem::DSmoother jacobi_;
@@ -282,6 +310,21 @@ private:
     // Per sea element: the weights times the Jacobian at the rule's points,
     // the DG mass matrix and its inverse.
     std::vector<double> weight_;
+    // The residual's tables. Per sea element, its DG degrees of freedom
+    // (dofs times equations) and, at each point of the rule, the shapes'
+    // physical gradients, (dofs, 2) by columns. The face rule's weights;
+    // per face between two sea elements, the two elements' indices among the
+    // sea's and at each point both sides' shapes, the normal (its length the
+    // face's Jacobian, out of the first) and the depth at rest; per coast
+    // face, the sea element's index and at each point its shapes, the normal
+    // out of the sea and the depth at rest.
+    std::vector<int> element_vdofs_;
+    std::vector<double> element_dshape_;
+    std::vector<double> face_weight_;
+    std::vector<int> face_elements_;
+    std::vector<double> face_shape1_, face_shape2_, face_normal_, face_depth_;
+    std::vector<int> wall_element_;
+    std::vector<double> wall_shape_, wall_normal_, wall_depth_;
     std::vector<mfem::DenseMatrix> mass_, mass_inverse_;
     // The continuous sea space's mass matrix by the same quadrature; the
     // linear option's operator; the wind's; the balance's loads, (sea, sea).

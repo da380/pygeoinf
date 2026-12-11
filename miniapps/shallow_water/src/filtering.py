@@ -1,5 +1,5 @@
 """The ensemble filter of part B, shared with its animation: its two forms,
-its taper and the filter itself."""
+its taper, the filter itself and its run through the data."""
 
 from __future__ import annotations
 
@@ -9,11 +9,13 @@ import numpy as np
 
 from pygeoinf.assimilation import (
     AssimilationProblem,
+    EnsembleFilterResult,
     EnsembleKalmanFilter,
     Localization,
 )
 
 from .common import part_rng
+from .native import mfemfields
 from .priors import matern
 from .scale import Scale
 from .space import point_evaluation
@@ -76,3 +78,21 @@ def ensemble_filter(
         rng=part_rng(scale.seed, "b"),
         n_jobs=scale.n_jobs,
     )
+
+
+def assimilate(state: Any, data: Any, /) -> tuple[EnsembleFilterResult, str | None]:
+    """A started filter through the data in turn, stopping where a member's
+    run breaks in a forecast: what was assimilated before it, and the
+    model's error, or None when every datum was assimilated.
+
+    A filter whose spread has collapsed can move its members out of the
+    model's range: the forecast after such an analysis runs a member dry,
+    and the model raises its ``ModelBreak``. Errors of any other kind are
+    raised.
+    """
+    for datum in data:
+        try:
+            state.analyze(datum)
+        except mfemfields.ModelBreak as error:
+            return state.result(), str(error)
+    return state.result(), None

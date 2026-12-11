@@ -43,6 +43,91 @@ using bind::owned;
 using bind::require_size;
 using bind::wrap;
 
+// A field's values and load, computed where a solve is needed without the
+// GIL, on a copy of what the field holds, and kept in the field with the GIL
+// held again: the solves of several threads overlap, and a field is changed
+// only while the GIL is held, as Python's own objects are. Where another
+// thread wrote to the field during the solve (its generation moved on), the
+// solve is done again from what the field now holds, so that a call is as if
+// it ran at one moment.
+mfem::Vector values_of(rf::SobolevSpace& space, rf::Field& x) {
+    for (;;) {
+        space.check(x);
+        if (x.has_values) return x.values;
+        const std::uint64_t generation = x.generation;
+        const mfem::Vector load(x.load);
+        mfem::Vector values;
+        {
+            nb::gil_scoped_release release;
+            space.riesz(load, values);
+        }
+        if (x.generation != generation) continue;
+        if (!x.has_values) {
+            x.values = values;
+            x.has_values = true;
+        }
+        return x.values;
+    }
+}
+
+// As the space's own load: kept in the field only when the space is lazy.
+mfem::Vector load_of(rf::SobolevSpace& space, rf::Field& x) {
+    for (;;) {
+        space.check(x);
+        if (x.has_load) return x.load;
+        const std::uint64_t generation = x.generation;
+        const mfem::Vector values(x.values);
+        mfem::Vector load;
+        {
+            nb::gil_scoped_release release;
+            space.gram(values, load);
+        }
+        if (x.generation != generation) continue;
+        if (space.lazy() && !x.has_load) {
+            x.load = load;
+            x.has_load = true;
+        }
+        return load;
+    }
+}
+
+// The space's inner product, by the same cases, its solves without the GIL.
+double inner_of(rf::SobolevSpace& space, rf::Field& x, rf::Field& y) {
+    space.check(x);
+    space.check(y);
+    if (space.lazy()) {
+        if (x.has_load && y.has_values) return x.load * y.values;
+        if (x.has_values && y.has_load) return x.values * y.load;
+        if (x.has_load && y.has_load) return x.load * values_of(space, y);
+    }
+    const mfem::Vector u = values_of(space, x);
+    return u * load_of(space, y);
+}
+
+// The space's axpy, by the same cases, its solves without the GIL.
+// The sum is added with the GIL held, to y as it is then: where a solve for
+// y's values let another write to y in, it is done again.
+void axpy_of(rf::SobolevSpace& space, double a, rf::Field& x, rf::Field& y) {
+    for (;;) {
+        space.check(x);
+        space.check(y);
+        if (space.lazy() && x.has_load && y.has_load) {
+            y.load.Add(a, x.load);
+            y.has_values = false;
+            ++y.generation;
+            return;
+        }
+        const mfem::Vector u = values_of(space, x);
+        const std::uint64_t generation = y.generation;
+        values_of(space, y);
+        if (y.generation != generation) continue;
+        y.values.Add(a, u);
+        y.has_load = false;
+        ++y.generation;
+        return;
+    }
+}
+
 // The coarse mesh, with the layout it was built from.
 struct CoarseMesh {
     explicit CoarseMesh(const rf::Layout& layout) : layout(layout), mesh(rf::coarse_mesh(layout)) {}
@@ -405,9 +490,16 @@ NB_MODULE(mfemfields, m) {
         .def("set_threads", &rf::PowerOperator::set_threads, "threads"_a)
         .def_prop_ro("terms", &rf::PowerOperator::terms)
         .def("apply_values",
-             [](rf::PowerOperator& self, const Input& u) {
+             [](const rf::PowerOperator& self, const Input& u) {
+                 // A copy, made with the GIL held: the caller's array may
+                 // change once it is released.
+                 const mfem::Vector view = wrap(u);
+                 const mfem::Vector values(view);
                  mfem::Vector out;
-                 self.apply_values(wrap(u), out);
+                 {
+                     nb::gil_scoped_release release;
+                     self.apply_values(values, out);
+                 }
                  return copied(out);
              },
              "values"_a, "r(A) A^{-power} applied to a function's values.");
@@ -445,13 +537,19 @@ NB_MODULE(mfemfields, m) {
         .def("from_load",
              [](rf::SobolevSpace& self, const Input& b) { return self.from_load(mfem::Vector(wrap(b))); },
              "load"_a)
-        .def("values", [](rf::SobolevSpace& self, rf::Field& x) { return copied(self.values(x)); },
+        .def("values", [](rf::SobolevSpace& self, rf::Field& x) { return copied(values_of(self, x)); },
              "x"_a)
-        .def("load", [](rf::SobolevSpace& self, rf::Field& x) { return copied(self.load(x)); }, "x"_a)
-        .def("inner", &rf::SobolevSpace::inner, "x"_a, "y"_a)
-        .def("axpy", &rf::SobolevSpace::axpy, "a"_a, "x"_a, "y"_a)
+        .def("load", [](rf::SobolevSpace& self, rf::Field& x) { return copied(load_of(self, x)); },
+             "x"_a)
+        .def("inner", &inner_of, "x"_a, "y"_a)
+        .def("axpy", &axpy_of, "a"_a, "x"_a, "y"_a)
         .def("scale", &rf::SobolevSpace::scale, "a"_a, "x"_a)
-        .def("white_noise", &rf::SobolevSpace::white_noise, "seed"_a)
+        .def("white_noise",
+             [](const rf::SobolevSpace& self, std::uint64_t seed) {
+                 nb::gil_scoped_release release;
+                 return self.white_noise(seed);
+             },
+             "seed"_a)
         .def("random", &rf::SobolevSpace::random, "seed"_a)
         .def("noise_load", [](const rf::SobolevSpace& self, std::uint64_t seed) {
             return copied(self.noise_load(seed));
@@ -476,9 +574,29 @@ NB_MODULE(mfemfields, m) {
         .def_prop_ro("weighted", &rf::MaternPrior::weighted)
         .def_prop_ro("eta", &rf::MaternPrior::eta)
         .def("set_threads", &rf::MaternPrior::set_threads, "threads"_a)
-        .def("covariance", &rf::MaternPrior::covariance, "x"_a)
-        .def("factor", &rf::MaternPrior::factor, "w"_a)
-        .def("factor_adjoint", &rf::MaternPrior::factor_adjoint, "x"_a);
+        // Each reads what its argument holds with the GIL, and solves without
+        // it.
+        .def("covariance",
+             [](const rf::MaternPrior& self, rf::Field& x) {
+                 const mfem::Vector load = load_of(self.space(), x);
+                 nb::gil_scoped_release release;
+                 return self.covariance_of_load(load);
+             },
+             "x"_a)
+        .def("factor",
+             [](const rf::MaternPrior& self, rf::Field& w) {
+                 const mfem::Vector values = values_of(self.white(), w);
+                 nb::gil_scoped_release release;
+                 return self.factor_of_values(values);
+             },
+             "w"_a)
+        .def("factor_adjoint",
+             [](const rf::MaternPrior& self, rf::Field& x) {
+                 const mfem::Vector load = load_of(self.space(), x);
+                 nb::gil_scoped_release release;
+                 return self.factor_adjoint_of_load(load);
+             },
+             "x"_a);
 
     nb::class_<rf::PointSet>(m, "PointSet")
         .def("__init__",

@@ -282,6 +282,108 @@ class TestThreads:
             answers.append(space.values(prior.measure.covariance(space.from_values(x))))
         assert np.array_equal(answers[0], answers[1])
 
+    def test_calls_on_threads_at_once_are_the_calls_one_at_a_time(
+        self, sea, quick, rng
+    ):
+        """The space's Gram products and Riesz maps and a prior's covariance,
+        factor and factor's adjoint, called from eight threads at once, give
+        what they give one call at a time, bit for bit: each solve leases its
+        own work vectors, and a field is changed only with the GIL held."""
+        from concurrent.futures import ThreadPoolExecutor
+
+        dm = sea["domain"]
+        main = dm.build(dm.main_layout(quick), quick, refinements=0)
+        space = sea["space"].space_of(main, quick)
+        prior = sea["priors"].prior_of(space, quick, coast="robin")
+        native, covariance = space.native, prior.measure.covariance
+        factor = prior.measure.covariance_factor
+        values = [space.values(space.random(rng=rng)) for _ in range(16)]
+
+        def calls(x):
+            field = space.from_values(x)
+            load = native.load(space.from_values(x))
+            back = native.values(space.from_load(load))
+            noise = factor.adjoint(field)
+            return (
+                load,
+                back,
+                space.values(covariance(field)),
+                space.values(factor(noise)),
+                np.asarray(native.inner(field, field)),
+            )
+
+        serial = [calls(x) for x in values]
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            threaded = list(pool.map(calls, values))
+        for one, other in zip(serial, threaded, strict=True):
+            for a, b in zip(one, other, strict=True):
+                assert np.array_equal(a, b)
+
+    def test_one_field_read_from_threads_at_once_is_computed_alike(
+        self, sea, quick, rng
+    ):
+        """A field held as its load alone, its values asked for from eight
+        threads at once: every thread gets the values one call would."""
+        from concurrent.futures import ThreadPoolExecutor
+
+        dm = sea["domain"]
+        main = dm.build(dm.main_layout(quick), quick, refinements=0)
+        space = sea["space"].space_of(main, quick)
+        native = space.native
+        load = native.load(space.random(rng=rng))
+        expected = native.values(space.from_load(load))
+        shared = space.from_load(load)
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            answers = list(pool.map(lambda _: native.values(shared), range(8)))
+        for answer in answers:
+            assert np.array_equal(answer, expected)
+
+    def test_a_write_during_another_threads_solve_is_not_lost(self, sea, quick, rng):
+        """One thread solves for a field's values, the GIL released, while
+        another scales the field or adds into it: the field ends as the
+        writes made it, its values and its load still one vector, and two
+        sums into one field both land."""
+        import threading
+        import time
+
+        dm = sea["domain"]
+        main = dm.build(dm.main_layout(quick), quick, refinements=0)
+        space = sea["space"].space_of(main, quick)
+        native = space.native
+        load = native.load(space.random(rng=rng))
+        other = space.values(space.random(rng=rng))
+
+        def overlapping(first, second):
+            started = threading.Event()
+
+            def run():
+                started.set()
+                first()
+
+            worker = threading.Thread(target=run)
+            worker.start()
+            started.wait()
+            time.sleep(0.002)
+            second()
+            worker.join()
+
+        for _ in range(5):
+            x, z = space.from_load(load), space.from_load(load)
+            overlapping(lambda: native.values(x), lambda: native.scale(2.0, x))
+            held = native.values(x)
+            assert np.allclose(held, native.values(space.from_load(native.load(x))))
+            assert np.allclose(held, 2.0 * native.values(z), rtol=1e-12, atol=0.0)
+
+            y, z = space.from_load(load), space.from_load(load)
+            u = space.from_values(other)
+            overlapping(lambda: native.axpy(1.0, u, y), lambda: native.axpy(1.0, z, y))
+            expected = space.from_load(load)
+            native.axpy(1.0, u, expected)
+            native.axpy(1.0, z, expected)
+            assert np.allclose(
+                native.values(y), native.values(expected), rtol=1e-10, atol=0.0
+            )
+
 
 def _sparse(arrays, n):
     import scipy.sparse as sparse
@@ -339,6 +441,26 @@ def main_water(sea, quick):
 
 
 class TestTheShallowWater:
+    @pytest.mark.parametrize("sources", [False, True])
+    def test_the_tabulated_residual_is_mfems_integrator(
+        self, bare_water, main_water, rng, sources
+    ):
+        """The residual from the geometry tabulated once is the residual by
+        MFEM's integrator, transformations recomputed at every point, on a
+        bare torus and on the main map with its coasts, at a smooth state and
+        at a rough one: the same arithmetic in the same order, equal bit for
+        bit where the compiler contracts neither into fused multiply-adds,
+        and to rounding wherever it does."""
+        for water, u in (
+            (bare_water[0], bare_water[1]),
+            (main_water[0], main_water[2]),
+        ):
+            rough = u + 0.05 * np.abs(u).max() * rng.standard_normal(water.size)
+            for state in (u, rough):
+                ours = water.residual(state, sources=sources)
+                theirs = water.residual(state, sources=sources, by_mfem=True)
+                assert np.max(np.abs(ours - theirs)) <= 1e-14 * np.max(np.abs(theirs))
+
     def test_the_loop_is_mfems_nonlinear_form_on_a_sea_alone(self, bare_water):
         water, u = bare_water
         theirs = water.reference_residual(u)

@@ -350,8 +350,13 @@ class Water:
     def multiplication(self, f: tuple, /) -> LinearOperator:
         """Multiplication by a state, field by field, of the values at the
         space's nodes: the product of two continuous functions read back at
-        the nodes. Its adjoint is the state's own, through the Gram product
-        and the Riesz map of each field."""
+        the nodes. Its adjoint is each field's own, through the field's Gram
+        product and Riesz map; the state's weights, one constant a field,
+        commute with an operator that keeps every field to itself, so that
+        adjoint is also the state's. Taken field by field it reads each
+        vector's loads as the vector holds them: a localization applies the
+        adjoints of many multiplications to one vector, and its loads are
+        computed once."""
         values = self.arrays(f)
         space = self.space
 
@@ -367,8 +372,8 @@ class Water:
                 for v, c in zip(values, y)
             )
 
-        return self._lift(
-            LinearOperator.from_callables(self.base, self.base, apply, adjoint=adjoint)
+        return LinearOperator.from_callables(
+            self.state, self.state, apply, adjoint=adjoint
         )
 
     def copies(self, covariance: LinearOperator, /) -> LinearOperator:
