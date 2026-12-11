@@ -3,17 +3,16 @@ The random-fields mini-app keeps working.
 
 ``miniapps/random_fields`` builds Matérn priors by the SPDE method on a
 coastal MFEM mesh, as library measures on the Sobolev space ``H^{5/4}`` of
-the sea, a ``HilbertSpace`` with no coordinates backed by MFEM through a
-nanobind extension. The pieces are tested on small meshes: the map and its
-guards, the space and its white noise, the rational approximations and their
-guards, the bare torus against the library's exact measure on the periodic
-box, and the threads' bit-for-bit claim. Then the quick scale is built
-through the scripts' own command line, every part runs once at it, each
-through its own entry point, and what it shows is asserted.
+the sea, with the mini-apps' shared coastal code in ``miniapps/sea`` (whose
+own pieces ``test_miniapp_sea.py`` tests). Here the app's own pieces are
+tested: the bare torus against the library's exact measure on the periodic
+box, through the ladder's helpers, and the observations. Then the quick
+scale is built through the scripts' own command line, every part runs once
+at it, each through its own entry point, and what it shows is asserted.
 
-The extension needs MFEM, which ``miniapps/install_mfem.py`` builds, and the
-app's ``build.py`` builds the extension; without both the tests skip and say
-so. Everything here is slow.
+The extension needs MFEM, which ``miniapps/install_mfem.py`` builds, and
+``miniapps/sea/build.py`` builds the extension; without both the tests skip
+and say so. Everything here is slow.
 """
 
 from __future__ import annotations
@@ -28,11 +27,11 @@ import sys
 import numpy as np
 import pytest
 
-from pygeoinf import testing
-
 pytestmark = pytest.mark.slow
 
 MINIAPP = pathlib.Path(__file__).resolve().parents[1] / "miniapps" / "random_fields"
+# The shared code the app loads into its package, with the extension.
+SEA = MINIAPP.parent / "sea"
 # The app's modules, in the package ``src``, and its part scripts, which
 # import each other and the package by their plain names. Other mini-apps
 # use the same names.
@@ -44,6 +43,7 @@ MODULES = (
     "src.space",
     "src.priors",
     "src.coast",
+    "src.places",
     "src.data",
     "src.experiment",
     "src.common",
@@ -88,15 +88,13 @@ def _module(name: str):
 @pytest.fixture(scope="module")
 def app():
     """The mini-app's modules and scripts, keyed by their last names."""
-    if not (MINIAPP / "cpp" / "bindings.cpp").exists():
-        pytest.skip(f"The mini-app is not at {MINIAPP}.")
-    spec = importlib.machinery.PathFinder.find_spec(
-        "mfemfields", [str(MINIAPP / "src")]
-    )
+    if not (SEA / "cpp" / "bindings.cpp").exists():
+        pytest.skip(f"The mini-app's shared code is not at {SEA}.")
+    spec = importlib.machinery.PathFinder.find_spec("mfemfields", [str(SEA)])
     if spec is None:
         pytest.skip(
             "The MFEM extension is not built: run python miniapps/install_mfem.py, "
-            "then python miniapps/random_fields/build.py."
+            "then python miniapps/sea/build.py."
         )
     _forget()
     try:
@@ -112,140 +110,6 @@ def app():
 def quick(app):
     """The quick preset."""
     return app["scale"].QUICK
-
-
-@pytest.fixture(scope="module")
-def bare(app, quick):
-    """A small bare torus at no refinement, its space and its isotropic
-    Neumann prior."""
-    dm = app["domain"]
-    domain = dm.build(dm.bare_layout(quick, cells=8), quick, refinements=0)
-    space = app["space"].space_of(domain, quick)
-    prior = app["priors"].prior_of(space, quick, coast="neumann")
-    return domain, space, prior
-
-
-class TestTheMap:
-    def test_the_main_map_passes_its_guards(self, app, quick):
-        dm = app["domain"]
-        main = dm.build(dm.main_layout(quick), quick, refinements=0)
-        ratio, _, _, _, coast_error, _ = main.coarse.quality()
-        # Well clear of the guards, which refuse below 0.05 and above 1 km.
-        assert ratio > 0.3
-        assert coast_error < 0.05
-        mf = app["native"].mfemfields
-        sea = main.hierarchy.size(main.hierarchy.levels - 1, mf.Domain.SEA)
-        torus = main.hierarchy.size(main.hierarchy.levels - 1, mf.Domain.TORUS)
-        assert 0 < sea < torus
-
-    @staticmethod
-    def _layout(mf, dm, quick, bump):
-        coast = mf.Coast(250.0, [mf.Bump(*bump)])
-        return mf.Layout(
-            cell=dm.CELL,
-            nx=dm.NX,
-            ny=dm.NY,
-            land_rows=list(dm.LAND_ROWS),
-            blocks=[mf.Block(8, 4, 12, coast, core=dm.CORE)],
-            geometry_order=quick.geometry_order,
-        )
-
-    def test_a_bump_too_narrow_for_the_cells_is_refused(self, app, quick):
-        dm, mf = app["domain"], app["native"].mfemfields
-        # A headland far narrower than a cell: the cubic coast misses it.
-        layout = self._layout(mf, dm, quick, (150.0, 0.0, 0.05))
-        with pytest.raises(ValueError, match="too narrow"):
-            mf.CoarseMesh(layout)
-        # Wider, the same headland is accepted.
-        mf.CoarseMesh(self._layout(mf, dm, quick, (150.0, 0.0, 0.3)))
-
-    def test_a_coast_beyond_its_block_is_refused(self, app, quick):
-        dm, mf = app["domain"], app["native"].mfemfields
-        with pytest.raises(ValueError, match="edge of its block"):
-            self._layout(mf, dm, quick, (450.0, 0.0, 0.3))
-
-    def test_a_map_with_no_sea_is_refused(self, app, quick):
-        mf = app["native"].mfemfields
-        layout = mf.Layout(
-            cell=100.0,
-            nx=4,
-            ny=4,
-            land_rows=[0, 1, 2, 3],
-            geometry_order=quick.geometry_order,
-        )
-        with pytest.raises(ValueError, match="no sea"):
-            mf.CoarseMesh(layout)
-
-
-class TestTheSpace:
-    def test_the_axioms_hold(self, bare, rng):
-        _, space, prior = bare
-        assert testing.check_space(space, rng=rng, measure=prior.measure).worst < 1e-11
-
-    def test_white_noise_is_white(self, bare, rng):
-        _, space, _ = bare
-        report = testing.check_white_noise(space, rng=rng, samples=2000, rtol=0.2)
-        assert report.worst < 0.2
-
-    def test_the_gram_product_and_the_riesz_map_are_inverses(self, bare, rng):
-        _, space, _ = bare
-        x = space.random(rng=rng)
-        back = space.from_load(space.native.load(x))
-        values = space.values(x)
-        assert np.linalg.norm(space.values(back) - values) < 1e-10 * np.linalg.norm(
-            values
-        )
-
-    def test_point_evaluation_has_its_adjoint(self, app, bare, rng):
-        _, space, prior = bare
-        evaluation = app["space"].point_evaluation(
-            space, [(130.0, 270.0), (500.0, 40.0)]
-        )
-        report = testing.check_operator(evaluation, rng=rng, measure=prior.measure)
-        assert report.worst < 1e-10
-
-    def test_a_point_on_land_is_refused(self, app, quick):
-        dm = app["domain"]
-        channel = dm.build(dm.channel_layout(quick), quick, refinements=0)
-        space = app["space"].space_of(channel, quick)
-        with pytest.raises(ValueError, match="outside the domain"):
-            app["space"].point_evaluation(space, [(100.0, 100.0)])
-
-    def test_the_order_must_bound_values_and_admit_the_elements(self, app, bare):
-        domain, _, _ = bare
-        for order in (1.0, 1.5):
-            with pytest.raises(ValueError):
-                app["space"].sobolev_space(domain.hierarchy, order=order, length=25.0)
-
-    def test_a_prior_must_be_trace_class(self, app, bare, quick):
-        _, space, _ = bare
-        with pytest.raises(ValueError, match="trace class"):
-            app["priors"].prior_of(space, quick, smoothness=1.2)
-
-
-class TestTheRationals:
-    @pytest.mark.parametrize("beta", [0.125, 0.25, 0.5, 0.75, 0.875])
-    @pytest.mark.parametrize("upper", [1e2, 1e4, 1e6])
-    def test_the_guards_and_the_error_hold(self, app, beta, upper):
-        power = app["rational"].fractional_power(beta, upper, rtol=1e-9)
-        rational = power.rational
-        assert power.error <= 1e-9
-        assert rational.constant >= 0.0
-        assert all(w > 0.0 for w in rational.weights)
-        assert all(s > 0.0 for s in rational.shifts)
-        grid = np.geomspace(1.0, upper, 5001)
-        assert np.max(np.abs(rational(grid) * grid**beta - 1.0)) <= 1e-9
-
-    def test_the_reciprocal_is_exact(self, app):
-        power = app["rational"].fractional_power(0.25, 1e4)
-        reciprocal = power.reciprocal()
-        grid = np.geomspace(1.0, 1e4, 5001)
-        assert np.max(np.abs(reciprocal(grid) * power.rational(grid) - 1.0)) < 1e-10
-
-    @pytest.mark.parametrize("beta", [0.0, 1.0, -0.5])
-    def test_an_exponent_outside_the_unit_interval_is_refused(self, app, beta):
-        with pytest.raises(ValueError):
-            app["rational"].fractional_power(beta, 100.0)
 
 
 class TestTheTorus:
@@ -271,24 +135,6 @@ class TestTheTorus:
         assert np.max(np.abs(column - exact)) / exact[0] < 1e-2
 
 
-class TestThreads:
-    def test_a_covariance_is_the_same_bit_for_bit_on_any_number_of_threads(
-        self, app, quick, rng
-    ):
-        dm = app["domain"]
-        main = dm.build(dm.main_layout(quick), quick, refinements=0)
-        answers = []
-        x = None
-        for threads in (1, 4):
-            scale = dataclasses.replace(quick, threads=threads)
-            space = app["space"].space_of(main, scale)
-            prior = app["priors"].prior_of(space, scale, coast="robin")
-            if x is None:
-                x = space.values(space.random(rng=rng))
-            answers.append(space.values(prior.measure.covariance(space.from_values(x))))
-        assert np.array_equal(answers[0], answers[1])
-
-
 class TestTheData:
     def test_the_quadrature_averages_over_the_disc(self, app):
         region = app["data"]._disc("disc", (300.0, 400.0), 40.0)
@@ -301,19 +147,27 @@ class TestTheData:
         assert region.weights @ squared == pytest.approx(0.5 * 40.0**2, rel=0.02)
 
     def test_the_instruments_take_any_count(self, app, quick):
-        dm, data = app["domain"], app["data"]
+        dm, data, places = app["domain"], app["data"], app["places"]
         main = dm.build(dm.main_layout(quick), quick, refinements=0)
         space = app["space"].space_of(main, quick)
         for gauges, tracks in ((1, 0), (24, 3)):
             observed = data.observations(
                 space,
-                data.gauge_points(main, gauges),
-                data.track_points(main, tracks, quick.track_spacing),
+                places.gauge_points(main, gauges),
+                places.track_points(main, tracks, quick.track_spacing),
                 quick,
             )
             assert observed.problem.data_space.dim == observed.count
         with pytest.raises(ValueError):
-            data.gauge_points(main, 25)
+            places.gauge_points(main, 25)
+
+
+def test_a_run_writes_beside_the_app(app):
+    """Results go to the app's own results/, found from the module that
+    defines its scale, whichever directory the script runs from."""
+    common, scale = app["common"], app["scale"]
+    assert common.results_directory(scale.QUICK) == MINIAPP / "results"
+    assert common.results_directory(scale.FULL) == MINIAPP / "results"
 
 
 def test_every_field_of_the_scale_is_an_option(app, tmp_path):

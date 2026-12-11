@@ -1,0 +1,403 @@
+"""
+The mini-apps' shared coastal code keeps working.
+
+``miniapps/sea`` holds what the apps on the coastal sea share: the map and
+its mesh, the Sobolev space ``H^{5/4}`` of the sea backed by MFEM through a
+nanobind extension, the rational approximations of fractional powers, the
+Matérn priors by the SPDE method, and the gauge and track places. The apps
+load these modules into their own package, ``src``; here they are loaded
+into a package of that name holding nothing else. The pieces are tested on
+small meshes: the map and its guards, the space and its white noise, the
+rational approximations and their guards, the places, and the threads'
+bit-for-bit claim.
+
+The extension needs MFEM, which ``miniapps/install_mfem.py`` builds, and
+``miniapps/sea/build.py`` builds the extension; without both the tests skip
+and say so. Everything here is slow.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import importlib
+import importlib.machinery
+import pathlib
+import sys
+import types
+
+import numpy as np
+import pytest
+
+from pygeoinf import testing
+
+pytestmark = pytest.mark.slow
+
+SEA = pathlib.Path(__file__).resolve().parents[1] / "miniapps" / "sea"
+
+# The shared modules, loaded as the apps load them, into a package ``src``.
+MODULES = ("native", "domain", "rational", "space", "priors", "coast", "places")
+
+
+@dataclasses.dataclass(frozen=True)
+class Scale:
+    """The fields the shared modules read from an app's scale, at the
+    random-fields app's quick values."""
+
+    refinements: int = 1
+    order: int = 2
+    geometry_order: int = 3
+    threads: int = 4
+    lazy: bool = True
+    space_order: float = 1.25
+    space_length: float = 25.0
+    rational_rtol: float = 1e-9
+    solver_rtol: float = 1e-12
+    length: float = 100.0
+    smoothness: float = 2.5
+    std: float = 0.1
+    robin_constant: float = 0.7
+
+
+def _forget() -> None:
+    """Drop the package ``src`` and its modules, which other apps' tests use
+    under the same names. The extension, a top-level module, stays."""
+    for name in list(sys.modules):
+        if name == "src" or name.startswith("src."):
+            del sys.modules[name]
+
+
+@pytest.fixture(scope="module")
+def sea():
+    """The shared modules, keyed by their names."""
+    if not (SEA / "cpp" / "bindings.cpp").exists():
+        pytest.skip(f"The shared code is not at {SEA}.")
+    if importlib.machinery.PathFinder.find_spec("mfemfields", [str(SEA)]) is None:
+        pytest.skip(
+            "The MFEM extension is not built: run python miniapps/install_mfem.py, "
+            "then python miniapps/sea/build.py."
+        )
+    _forget()
+    package = types.ModuleType("src")
+    package.__path__ = [str(SEA)]
+    sys.modules["src"] = package
+    try:
+        modules = {name: importlib.import_module(f"src.{name}") for name in MODULES}
+    except ImportError as error:
+        _forget()
+        pytest.skip(f"The MFEM extension is built but does not import: {error}")
+    yield modules
+    _forget()
+
+
+@pytest.fixture(scope="module")
+def quick():
+    """The settings the shared modules read."""
+    return Scale()
+
+
+@pytest.fixture(scope="module")
+def bare(sea, quick):
+    """A small bare torus at no refinement, its space and its isotropic
+    Neumann prior."""
+    dm = sea["domain"]
+    domain = dm.build(dm.bare_layout(quick, cells=8), quick, refinements=0)
+    space = sea["space"].space_of(domain, quick)
+    prior = sea["priors"].prior_of(space, quick, coast="neumann")
+    return domain, space, prior
+
+
+class TestTheMap:
+    def test_the_main_map_passes_its_guards(self, sea, quick):
+        dm = sea["domain"]
+        main = dm.build(dm.main_layout(quick), quick, refinements=0)
+        ratio, _, _, _, coast_error, _ = main.coarse.quality()
+        # Well clear of the guards, which refuse below 0.05 and above 1 km.
+        assert ratio > 0.3
+        assert coast_error < 0.05
+        mf = sea["native"].mfemfields
+        sea_size = main.hierarchy.size(main.hierarchy.levels - 1, mf.Domain.SEA)
+        torus = main.hierarchy.size(main.hierarchy.levels - 1, mf.Domain.TORUS)
+        assert 0 < sea_size < torus
+
+    @staticmethod
+    def _layout(mf, dm, quick, bump):
+        coast = mf.Coast(250.0, [mf.Bump(*bump)])
+        return mf.Layout(
+            cell=dm.CELL,
+            nx=dm.NX,
+            ny=dm.NY,
+            land_rows=list(dm.LAND_ROWS),
+            blocks=[mf.Block(8, 4, 12, coast, core=dm.CORE)],
+            geometry_order=quick.geometry_order,
+        )
+
+    def test_a_bump_too_narrow_for_the_cells_is_refused(self, sea, quick):
+        dm, mf = sea["domain"], sea["native"].mfemfields
+        # A headland far narrower than a cell: the cubic coast misses it.
+        layout = self._layout(mf, dm, quick, (150.0, 0.0, 0.05))
+        with pytest.raises(ValueError, match="too narrow"):
+            mf.CoarseMesh(layout)
+        # Wider, the same headland is accepted.
+        mf.CoarseMesh(self._layout(mf, dm, quick, (150.0, 0.0, 0.3)))
+
+    def test_a_coast_beyond_its_block_is_refused(self, sea, quick):
+        dm, mf = sea["domain"], sea["native"].mfemfields
+        with pytest.raises(ValueError, match="edge of its block"):
+            self._layout(mf, dm, quick, (450.0, 0.0, 0.3))
+
+    def test_a_map_with_no_sea_is_refused(self, sea, quick):
+        mf = sea["native"].mfemfields
+        layout = mf.Layout(
+            cell=100.0,
+            nx=4,
+            ny=4,
+            land_rows=[0, 1, 2, 3],
+            geometry_order=quick.geometry_order,
+        )
+        with pytest.raises(ValueError, match="no sea"):
+            mf.CoarseMesh(layout)
+
+
+class TestTheSpace:
+    def test_the_axioms_hold(self, bare, rng):
+        _, space, prior = bare
+        assert testing.check_space(space, rng=rng, measure=prior.measure).worst < 1e-11
+
+    def test_white_noise_is_white(self, bare, rng):
+        _, space, _ = bare
+        report = testing.check_white_noise(space, rng=rng, samples=2000, rtol=0.2)
+        assert report.worst < 0.2
+
+    def test_the_gram_product_and_the_riesz_map_are_inverses(self, bare, rng):
+        _, space, _ = bare
+        x = space.random(rng=rng)
+        back = space.from_load(space.native.load(x))
+        values = space.values(x)
+        assert np.linalg.norm(space.values(back) - values) < 1e-10 * np.linalg.norm(
+            values
+        )
+
+    def test_point_evaluation_has_its_adjoint(self, sea, bare, rng):
+        _, space, prior = bare
+        evaluation = sea["space"].point_evaluation(
+            space, [(130.0, 270.0), (500.0, 40.0)]
+        )
+        report = testing.check_operator(evaluation, rng=rng, measure=prior.measure)
+        assert report.worst < 1e-10
+
+    def test_a_point_on_land_is_refused(self, sea, quick):
+        dm = sea["domain"]
+        channel = dm.build(dm.channel_layout(quick), quick, refinements=0)
+        space = sea["space"].space_of(channel, quick)
+        with pytest.raises(ValueError, match="outside the domain"):
+            sea["space"].point_evaluation(space, [(100.0, 100.0)])
+
+    def test_the_order_must_bound_values_and_admit_the_elements(self, sea, bare):
+        domain, _, _ = bare
+        for order in (1.0, 1.5):
+            with pytest.raises(ValueError):
+                sea["space"].sobolev_space(domain.hierarchy, order=order, length=25.0)
+
+    def test_a_prior_must_be_trace_class(self, sea, bare, quick):
+        _, space, _ = bare
+        with pytest.raises(ValueError, match="trace class"):
+            sea["priors"].prior_of(space, quick, smoothness=1.2)
+
+
+class TestTheRationals:
+    @pytest.mark.parametrize("beta", [0.125, 0.25, 0.5, 0.75, 0.875])
+    @pytest.mark.parametrize("upper", [1e2, 1e4, 1e6])
+    def test_the_guards_and_the_error_hold(self, sea, beta, upper):
+        power = sea["rational"].fractional_power(beta, upper, rtol=1e-9)
+        rational = power.rational
+        assert power.error <= 1e-9
+        assert rational.constant >= 0.0
+        assert all(w > 0.0 for w in rational.weights)
+        assert all(s > 0.0 for s in rational.shifts)
+        grid = np.geomspace(1.0, upper, 5001)
+        assert np.max(np.abs(rational(grid) * grid**beta - 1.0)) <= 1e-9
+
+    def test_the_reciprocal_is_exact(self, sea):
+        power = sea["rational"].fractional_power(0.25, 1e4)
+        reciprocal = power.reciprocal()
+        grid = np.geomspace(1.0, 1e4, 5001)
+        assert np.max(np.abs(reciprocal(grid) * power.rational(grid) - 1.0)) < 1e-10
+
+    @pytest.mark.parametrize("beta", [0.0, 1.0, -0.5])
+    def test_an_exponent_outside_the_unit_interval_is_refused(self, sea, beta):
+        with pytest.raises(ValueError):
+            sea["rational"].fractional_power(beta, 100.0)
+
+
+class TestThePlaces:
+    def test_any_count_of_gauges_up_to_the_places_there_are(self, sea, quick):
+        dm, places = sea["domain"], sea["places"]
+        main = dm.build(dm.main_layout(quick), quick, refinements=0)
+        assert places.gauge_points(main, 24).shape == (24, 2)
+        with pytest.raises(ValueError):
+            places.gauge_points(main, 25)
+        with pytest.raises(ValueError):
+            places.gauge_points(main, 0)
+
+    def test_the_tracks_lie_in_the_sea(self, sea, quick):
+        dm, places = sea["domain"], sea["places"]
+        mf = sea["native"].mfemfields
+        main = dm.build(dm.main_layout(quick), quick, refinements=0)
+        tracks = places.track_points(main, 3, 140.0)
+        assert len(tracks) == 3
+        for track in tracks:
+            located = mf.PointSet(
+                main.hierarchy, mf.Domain.SEA, np.ascontiguousarray(track)
+            )
+            assert len(track) > 0
+            assert np.all(located.found() > 0)
+        assert places.track_points(main, 0, 140.0) == []
+        with pytest.raises(ValueError):
+            places.track_points(main, 2, 0.0)
+
+
+class TestThreads:
+    def test_a_covariance_is_the_same_bit_for_bit_on_any_number_of_threads(
+        self, sea, quick, rng
+    ):
+        dm = sea["domain"]
+        main = dm.build(dm.main_layout(quick), quick, refinements=0)
+        answers = []
+        x = None
+        for threads in (1, 4):
+            scale = dataclasses.replace(quick, threads=threads)
+            space = sea["space"].space_of(main, scale)
+            prior = sea["priors"].prior_of(space, scale, coast="robin")
+            if x is None:
+                x = space.values(space.random(rng=rng))
+            answers.append(space.values(prior.measure.covariance(space.from_values(x))))
+        assert np.array_equal(answers[0], answers[1])
+
+
+def _sparse(arrays, n):
+    import scipy.sparse as sparse
+
+    indptr, indices, data = arrays
+    return sparse.csr_matrix(
+        (data, indices.astype(int), indptr.astype(int)), shape=(n, n)
+    )
+
+
+def _taylor(f, jacobian, u, v):
+    """The remainders of f's first-order expansion at u along v, relative to
+    f(u), for steps falling by tens."""
+    base = f(u)
+    return [
+        np.linalg.norm(f(u + eps * v) - base - eps * (jacobian @ v))
+        / np.linalg.norm(base)
+        for eps in (1e-2, 1e-3, 1e-4)
+    ]
+
+
+@pytest.fixture(scope="module")
+def bare_water(sea, quick):
+    """Shallow water on a small bare torus, the depth at rest varying with a
+    made-up coast potential, and a smooth state on it."""
+    dm, mf = sea["domain"], sea["native"].mfemfields
+    domain = dm.build(dm.bare_layout(quick, cells=8), quick, refinements=0)
+    top = domain.hierarchy.levels - 1
+    xy = np.asarray(domain.hierarchy.dof_positions(top, mf.Domain.SEA))
+    x, y = (xy / np.asarray(domain.lengths)).T
+    psi = 0.5 + 0.4 * np.sin(2 * np.pi * x) * np.cos(2 * np.pi * y)
+    water = mf.ShallowWater(domain.hierarchy, np.ascontiguousarray(psi))
+    u = water.copy_in(
+        0.5 * np.sin(2 * np.pi * x) * np.cos(2 * np.pi * y),
+        30.0 * np.cos(2 * np.pi * y + 0.3),
+        20.0 * np.sin(2 * np.pi * x - 0.7),
+    )
+    return water, u
+
+
+@pytest.fixture(scope="module")
+def main_water(sea, quick):
+    """Shallow water on the main map at no refinement, its depth at rest from
+    the coast potential, and a bump of water off the south coast."""
+    dm, mf = sea["domain"], sea["native"].mfemfields
+    main = dm.build(dm.main_layout(quick), quick, refinements=0)
+    coast = sea["coast"].coast_field(
+        main.hierarchy, length=100.0, along=250.0, band=150.0
+    )
+    water = mf.ShallowWater(main.hierarchy, np.ascontiguousarray(coast.values))
+    top = main.hierarchy.levels - 1
+    xy = np.asarray(main.hierarchy.dof_positions(top, mf.Domain.SEA))
+    bump = np.exp(-(((xy[:, 0] - 800.0) ** 2 + (xy[:, 1] - 400.0) ** 2) / 12800.0))
+    return water, xy, water.copy_in(0.4 * bump, 3.0 * bump, -2.0 * bump)
+
+
+class TestTheShallowWater:
+    def test_the_loop_is_mfems_nonlinear_form_on_a_sea_alone(self, bare_water):
+        water, u = bare_water
+        theirs = water.reference_residual(u)
+        assert np.linalg.norm(water.residual(u, sources=False) - theirs) <= (
+            1e-13 * np.linalg.norm(theirs)
+        )
+
+    def test_the_derivative_is_exact(self, bare_water, rng):
+        water, u = bare_water
+        v = 0.01 * np.abs(u).max() * rng.standard_normal(water.size)
+        jacobian = _sparse(water.gradient(u, sources=True), water.size)
+        remainders = _taylor(lambda w: water.residual(w), jacobian, u, v)
+        # Second order: a hundredfold fall for each tenfold step.
+        assert all(b < 0.02 * a for a, b in zip(remainders, remainders[1:]))
+
+    def test_mfems_own_rusanov_derivative_is_first_order(self, bare_water, rng):
+        """MFEM's RusanovFlux::Grad, assembled by its HyperbolicFormIntegrator,
+        is not the derivative of the residual: the remainder falls only in
+        proportion to the step. The day it does, this app's flux may be
+        dropped for MFEM's."""
+        water, u = bare_water
+        v = 0.01 * np.abs(u).max() * rng.standard_normal(water.size)
+        theirs = _sparse(water.reference_gradient(u, mfem_rusanov=True), water.size)
+        remainders = _taylor(lambda w: water.residual(w, sources=False), theirs, u, v)
+        assert all(b > 0.05 * a for a, b in zip(remainders, remainders[1:]))
+
+    def test_a_lake_at_rest_stays_at_rest(self, main_water):
+        water, xy, _ = main_water
+        n = len(xy)
+        assert np.all(water.rate(np.zeros(water.size)) == 0.0)
+        level = water.copy_in(np.full(n, 0.3), np.zeros(n), np.zeros(n))
+        assert np.abs(water.rate(level)).max() < 1e-12
+
+    def test_the_coasts_keep_the_mass_and_lose_energy(self, sea, quick, main_water):
+        water, xy, u = main_water
+        mass, energy = water.mass(u), water.energy(u)
+        after = water.run(u, 30, 60.0)
+        assert abs(water.mass(after) - mass) < 1e-13 * abs(mass)
+        assert water.energy(after) < energy
+
+    def test_copying_in_and_projecting_back_returns_a_field(self, main_water):
+        water, xy, _ = main_water
+        eta = np.exp(-(((xy[:, 0] - 900.0) ** 2 + (xy[:, 1] - 700.0) ** 2) / 16200.0))
+        back = water.project(water.copy_in(eta, 2.0 * eta, -eta))
+        for field, expected in zip(back, (eta, 2.0 * eta, -eta)):
+            assert np.abs(field - expected).max() < 1e-12
+
+    def test_a_run_leaves_its_input_alone(self, main_water):
+        water, _, u = main_water
+        before = u.copy()
+        water.run(u, 3, 60.0)
+        assert np.array_equal(u, before)
+
+    def test_runs_on_threads_are_the_serial_runs_bit_for_bit(self, main_water):
+        import threading
+
+        water, xy, u = main_water
+        wind = (0.2 * np.cos(xy[:, 1] / 300.0), 0.1 * np.sin(xy[:, 0] / 400.0))
+        starts = [u * (1.0 + 0.1 * k) for k in range(4)]
+        serial = [water.run(s, 10, 60.0, *wind) for s in starts]
+        threaded = [None] * len(starts)
+
+        def work(k):
+            threaded[k] = water.run(starts[k], 10, 60.0, *wind)
+
+        threads = [threading.Thread(target=work, args=(k,)) for k in range(4)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        assert all(np.array_equal(a, b) for a, b in zip(serial, threaded))

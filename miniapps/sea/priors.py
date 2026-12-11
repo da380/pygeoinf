@@ -21,7 +21,7 @@ treatments differ in:
 - ``"extension"``, the field of the whole torus, continents filled,
   restricted to the sea.
 
-With a coast tensor (``src/coast.py``) in place of ``l^2 I`` the field
+With a coast tensor (``coast.py``) in place of ``l^2 I`` the field
 follows the coast; its factor is then ``eta P_w A^-(nu + 1)/2``, ``P_w`` the
 ``L^2`` projection of multiplication by ``w = (det Theta)^(1/4) / l``,
 which restores the pointwise variance a varying ``Theta`` changes, and its
@@ -128,7 +128,7 @@ def matern(
             ``(det Theta)^(1/4) / l`` on the factor makes the variance
             ``std^2`` exactly where ``Theta`` is constant; where it varies
             within a correlation distance the variance is only near it
-            (part C measures how near).
+            (the random-fields app's part C measures how near).
         robin_constant: ``c`` in the Robin coefficient.
         rational_rtol: the rational approximations' relative error.
         solver_rtol: every solve's relative residual.

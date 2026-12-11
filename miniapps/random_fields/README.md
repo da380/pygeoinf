@@ -46,8 +46,8 @@ a C++17 compiler:
 
 ```
 python miniapps/install_mfem.py                # MFEM 4.10, serial, OpenMP
-python miniapps/random_fields/build.py         # the extension, into src/
-python miniapps/random_fields/build.py --check
+python miniapps/sea/build.py                   # the shared extension, into sea/
+python miniapps/sea/build.py --check
 cd miniapps/random_fields
 MPLBACKEND=Agg python run_all.py               # every part, full scale (about 52 min)
 MPLBACKEND=Agg python run_all.py --quick       # every part, small scale (about 6 min)
@@ -75,8 +75,10 @@ library asks for (section A). Figures go to `results/` (`results/quick/` at
 the quick scale), which git ignores, titled with the app and the part. The
 times are for four threads on a laptop. The test is
 `tests/test_miniapp_random_fields.py`, marked `slow` and skipped without the
-extension: it tests the pieces on small meshes, builds the quick scale
-through the same command line and runs every part at it.
+extension: it tests the app's own pieces, builds the quick scale through the
+same command line and runs every part at it. The shared pieces (the map, the
+space, the rational functions, the places, threads) are tested on small
+meshes in `tests/test_miniapp_sea.py`.
 
 ## The parts at the full scale
 
@@ -250,13 +252,22 @@ Figure: `evidence.png` (the grid and the four priors at the truth's `ℓ` and
 
 | file | what it is |
 |---|---|
-| `src/space.py` | `SeaSpace`, `H^s` and `L²` of the sea over the extension's vectors; point evaluation; the plotting grid |
-| `src/priors.py` | Matérn priors by the SPDE method, the four coasts and the coast-following tensor |
-| `src/rational.py` | fractional powers by AAA in partial fractions, with their guards |
-| `src/domain.py` | the maps: the main one, the channel, the island, the bare torus |
-| `src/coast.py` | the coast potential and its tensor |
-| `src/data.py`, `src/experiment.py` | gauges, tracks, regions; the truth and the data |
-| `src/scale.py`, `src/common.py` | the scale and its presets; the command line and the figures |
-| `cpp/` | the C++ core (mesh and map, hierarchy, shifted solves and multigrid, fields, priors, point location, the coast) and its nanobind binding |
+| `src/data.py`, `src/experiment.py` | the instruments and the regions; the truth and the data |
+| `src/scale.py` | the scale and its presets |
 | `ladder.py`, `boundary.py`, `anisotropy.py`, `posterior.py`, `evidence.py` | parts A to E |
-| `run_all.py`, `build.py` | the parts in order; the extension's build |
+| `run_all.py` | the parts in order |
+
+The rest is the mini-apps' shared coastal code, in `miniapps/sea/`, which
+the app's package `src` takes in as its own modules (`src.space`,
+`src.priors`, ...):
+
+| file in `miniapps/sea/` | what it is |
+|---|---|
+| `space.py` | `SeaSpace`, `H^s` and `L²` of the sea over the extension's vectors; point evaluation; the plotting grid |
+| `priors.py` | Matérn priors by the SPDE method, the four coasts and the coast-following tensor |
+| `rational.py` | fractional powers by AAA in partial fractions, with their guards |
+| `domain.py` | the maps: the main one, the channel, the island, the bare torus |
+| `coast.py` | the coast potential and its tensor |
+| `places.py` | the gauge and track places |
+| `common.py` | the command line built from a scale, and the figures |
+| `cpp/`, `build.py` | the C++ core (mesh and map, hierarchy, shifted solves and multigrid, fields, priors, point location, the coast), its nanobind binding, and the build |

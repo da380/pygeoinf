@@ -1,7 +1,8 @@
 // The Python module mfemfields: the coastal layout and its mesh, the
 // multigrid hierarchy and its domains, shifted solves, the Sobolev spaces of
-// a domain and their vectors, Matern priors and point evaluation, bound with
-// nanobind. Arrays cross as NumPy arrays of a domain's degrees of freedom; a
+// a domain and their vectors, Matern priors and point evaluation, and the
+// shallow-water model (water/bind.cpp), bound with nanobind. Arrays cross as
+// NumPy arrays of a domain's degrees of freedom; a
 // space's vectors are opaque Field objects that only the space reads.
 #include "core/coast.hpp"
 #include "core/fields.hpp"
@@ -10,6 +11,8 @@
 #include "core/points.hpp"
 #include "core/prior.hpp"
 #include "core/shifted.hpp"
+#include "arrays.hpp"
+#include "water/bind.hpp"
 
 #include <nanobind/nanobind.h>
 #include <nanobind/ndarray.h>
@@ -32,28 +35,13 @@ using namespace nb::literals;
 
 namespace {
 
-using Input = nb::ndarray<const double, nb::ndim<1>, nb::c_contig, nb::device::cpu>;
-using Array = nb::ndarray<nb::numpy, double>;
-
-// A new NumPy array of the given shape, owning its memory, and a pointer to
-// write it through.
-Array owned(std::initializer_list<std::size_t> shape, double*& data) {
-    std::size_t total = 1;
-    for (std::size_t s : shape) total *= s;
-    data = new double[total == 0 ? 1 : total];
-    nb::capsule owner(data, [](void* p) noexcept { delete[] static_cast<double*>(p); });
-    return Array(data, shape.size(), shape.begin(), owner);
-}
-
-mfem::Vector wrap(const Input& x) {
-    return mfem::Vector(const_cast<double*>(x.data()), static_cast<int>(x.shape(0)));
-}
-
-void require_size(const Input& x, int size, const char* what) {
-    if (static_cast<int>(x.shape(0)) != size)
-        throw std::invalid_argument(std::string(what) + " has " + std::to_string(x.shape(0)) +
-                                    " entries, not the " + std::to_string(size) + " expected.");
-}
+using bind::Array;
+using bind::copied;
+using bind::csr;
+using bind::Input;
+using bind::owned;
+using bind::require_size;
+using bind::wrap;
 
 // The coarse mesh, with the layout it was built from.
 struct CoarseMesh {
@@ -119,28 +107,6 @@ void check_level(const rf::Hierarchy& h, int level) {
         throw std::invalid_argument("The level must lie in [0, " + std::to_string(h.levels()) + ").");
 }
 
-// A copy of an MFEM vector as a new NumPy array.
-Array copied(const mfem::Vector& v) {
-    double* out;
-    Array result = owned({std::size_t(v.Size())}, out);
-    std::memcpy(out, v.GetData(), sizeof(double) * v.Size());
-    return result;
-}
-
-// A sparse matrix's CSR arrays, (indptr, indices, data), as NumPy arrays.
-nb::tuple csr(const mfem::SparseMatrix& A) {
-    const int n = A.Height(), nnz = A.NumNonZeroElems();
-    double *ip, *jp, *vp;
-    Array indptr = owned({std::size_t(n + 1)}, ip), indices = owned({std::size_t(nnz)}, jp),
-          data = owned({std::size_t(nnz)}, vp);
-    for (int i = 0; i <= n; ++i) ip[i] = A.GetI()[i];
-    for (int k = 0; k < nnz; ++k) {
-        jp[k] = A.GetJ()[k];
-        vp[k] = A.GetData()[k];
-    }
-    return nb::make_tuple(indptr, indices, data);
-}
-
 rf::SolveSettings settings_of(const std::string& method, double rtol, int max_iterations,
                               int smoother_order) {
     rf::SolveSettings s;
@@ -154,7 +120,7 @@ rf::SolveSettings settings_of(const std::string& method, double rtol, int max_it
 }  // namespace
 
 NB_MODULE(mfemfields, m) {
-    m.doc() = "MFEM's coastal mesh, multigrid hierarchy and shifted solves for the random_fields app.";
+    m.doc() = "MFEM's coastal mesh, multigrid hierarchy and shifted solves for the mini-apps on the coastal sea.";
 
     nb::enum_<rf::Domain>(m, "Domain")
         .value("SEA", rf::Domain::Sea)
@@ -600,4 +566,6 @@ NB_MODULE(mfemfields, m) {
     m.def("default_threads", &rf::default_threads);
     m.def("raise_mfem_error", []() { MFEM_VERIFY(false, "an error raised inside MFEM"); },
           "Raise MFEM's own error, to check that it arrives as a Python exception.");
+
+    bind_water(m);
 }

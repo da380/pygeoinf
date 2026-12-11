@@ -8,7 +8,8 @@ covariance and their factor as operators; and one inverse problem answered
 on it with the library's own estimators. It assumes the tutorials under
 `tutorials/`, cited by number; tutorial 12 is the contract and the ladder of
 checks this app applies to its backend. Code is quoted from the app's own
-files.
+files and from the mini-apps' shared coastal code in `miniapps/sea/`, which
+the app's package takes in as its own modules.
 
 ## 1. The spaces
 
@@ -21,7 +22,7 @@ coastal treatment of a prior is a measure on the same space. The space has
 its own length, `ℓ_s = 25` km, a floor on roughness and nothing more: the
 priors carry their own lengths, and none of them is relative to `L²`.
 
-**`SeaSpace`** (`src/space.py`) is a `HilbertSpace` with no component map. Its
+**`SeaSpace`** (`miniapps/sea/space.py`) is a `HilbertSpace` with no component map. Its
 vectors are the extension's `Field` objects, opaque to Python, and every
 member of the contract of tutorial 12 is one call into C++:
 
@@ -116,7 +117,7 @@ points. Point evaluation is written with its adjoint and handed to the
 library by `LinearOperator.from_callables`; everything else is composed from
 it.
 
-**Point evaluation** (`src/space.py`) locates each point in the curved mesh
+**Point evaluation** (`miniapps/sea/space.py`) locates each point in the curved mesh
 once (a bucket grid over the elements and MFEM's inverse transformation),
 and refuses a point on land:
 
@@ -170,7 +171,7 @@ are `problem.synthetic_data(truth, rng=rng)`.
 
 ## 3. The priors and the error measures
 
-**A Matérn prior by the SPDE method** (`src/priors.py`) solves
+**A Matérn prior by the SPDE method** (`miniapps/sea/priors.py`) solves
 `A^{(ν+1)/2} u = η W` with `A = 1 − div(Θ grad)` under the coast's condition
 and `W` white noise in `L²`. Its covariance in components is
 `η² A^{-(ν+1)} M⁻¹`, and as an operator on `H^s` it is `Σ G`; its factor maps
@@ -226,7 +227,7 @@ of the two.
 ## 4. The solvers
 
 **Inside the backend.** Every fractional power is a rational function of `A`
-in partial fractions (`src/rational.py`), from SciPy's AAA with every pole
+in partial fractions (`miniapps/sea/rational.py`), from SciPy's AAA with every pole
 real and negative and every weight positive, so that each term is a
 symmetric positive definite shifted solve, `((1 + b) M + K) x = M u`, by
 conjugate gradients preconditioned by geometric multigrid on the mesh's

@@ -16,6 +16,7 @@ import numpy as np
 
 from . import data as dt
 from . import domain as dm
+from . import places
 from .coast import CoastField, coast_field
 from .priors import Prior, prior_of
 from .scale import Scale
@@ -63,8 +64,8 @@ def experiment(scale: Scale, /) -> Experiment:
         solver_rtol=scale.solver_rtol,
     )
     prior = prior_of(space, scale, coast="robin", coast_tensor=field.tensor)
-    gauges = dt.gauge_points(main, scale.gauges)
-    tracks = dt.track_points(main, scale.tracks, scale.track_spacing)
+    gauges = places.gauge_points(main, scale.gauges)
+    tracks = places.track_points(main, scale.tracks, scale.track_spacing)
     observed = dt.observations(space, gauges, tracks, scale)
     truth, data = dt.truth_and_data(prior, observed, scale)
     return Experiment(

@@ -9,6 +9,10 @@ between them. The test maps are the bare torus, the channel alone, and the
 torus with the island alone. Each is built by the extension as a periodic
 mesh with cubed-sphere blocks about the continents, and a hierarchy of
 refinements on it for multigrid.
+
+A scale here is any object with the fields read from it: ``geometry_order``
+for a map, ``refinements`` and ``order`` for its hierarchy. Each app's scale
+has them.
 """
 
 from __future__ import annotations
@@ -18,7 +22,6 @@ import math
 from typing import Any
 
 from .native import mfemfields as mf
-from .scale import Scale
 
 __all__ = [
     "Domain",
@@ -52,7 +55,7 @@ def _coast(radius: float, bumps: tuple[tuple[float, float, float], ...] = ()) ->
     return mf.Coast(radius, [mf.Bump(*bump) for bump in bumps])
 
 
-def main_layout(scale: Scale, /) -> Any:
+def main_layout(scale: Any, /) -> Any:
     """The main map."""
     west = mf.Block(
         1,
@@ -75,12 +78,12 @@ def main_layout(scale: Scale, /) -> Any:
     )
 
 
-def bare_layout(scale: Scale, /, *, cells: int = 16) -> Any:
+def bare_layout(scale: Any, /, *, cells: int = 16) -> Any:
     """A bare torus of ``cells`` by ``cells`` design cells: no land at all."""
     return mf.Layout(cell=CELL, nx=cells, ny=cells, geometry_order=scale.geometry_order)
 
 
-def channel_layout(scale: Scale, /) -> Any:
+def channel_layout(scale: Any, /) -> Any:
     """The main map's channel with no continents: two straight coasts."""
     return mf.Layout(
         cell=CELL,
@@ -91,7 +94,7 @@ def channel_layout(scale: Scale, /) -> Any:
     )
 
 
-def island_layout(scale: Scale, /, *, cells: int = 24) -> Any:
+def island_layout(scale: Any, /, *, cells: int = 24) -> Any:
     """A torus of ``cells`` by ``cells`` design cells with the island alone at
     its center."""
     half = cells // 2
@@ -134,7 +137,7 @@ class Domain:
         return (self.layout.length_x, self.layout.length_y)
 
 
-def build(layout: Any, scale: Scale, /, *, refinements: int | None = None) -> Domain:
+def build(layout: Any, scale: Any, /, *, refinements: int | None = None) -> Domain:
     """The coarse mesh of a map and its hierarchy at the scale's resolution, or
     at the refinements given."""
     coarse = mf.CoarseMesh(layout)

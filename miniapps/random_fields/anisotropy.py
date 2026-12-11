@@ -1,7 +1,7 @@
 """Part C, the coast-following prior: correlations longer along the shore
 than across it, fading offshore.
 
-The coast potential ``psi`` (``src/coast.py``) solves ``(1 + L_c^2
+The coast potential ``psi`` (``coast.py`` in ``miniapps/sea``) solves ``(1 + L_c^2
 Laplacian) psi = 0`` (the Laplacian the positive one, ``-div grad``) in the sea with ``psi = 1`` on every coast, and
 
     Theta = l^2 I + (l_along^2 - l^2) L_c^2 (grad^perp psi)(grad^perp psi)^T

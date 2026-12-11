@@ -10,7 +10,8 @@ one that can be run on the machine at hand and skips the rest with a reason.
 
 Every app is laid out the same way: its modules in a package `src/`, its
 part scripts, `run_all.py`, `README.md` and `IMPLEMENTATION.md` at the top,
-the sources and build of a C++ extension in `cpp/`, and whatever a run
+the sources and build of a C++ extension in `cpp/` (for the apps on the
+coastal sea, in the shared `sea/`, below), and whatever a run
 writes in `results/` (`results/quick/` at the quick scale), which git
 ignores. Every script takes `--quick` or `--full` (the default) to pick a
 preset scale, then every field of the app's scale as an option of its own
@@ -34,7 +35,18 @@ re-exports the tracer, so the app's scripts and tests import `src.rays` and
 nothing else. The tracer's own tests need only NumPy and SciPy and run with
 the fast suite, in `tests/test_miniapp_raytracer.py`.
 
-MFEM, which the `random_fields` app compiles against, is installed by a
+The apps on the coastal sea share their code in `sea/`, beside them: the
+map and its mesh, the Sobolev space of the sea, the rational functions,
+the Matérn priors, the coast potential, the gauge and track places, the
+command line and figure helpers, and the C++ extension under them all,
+with one CMake file and one `build.py`. It is not a package of its own.
+An app's package `src` adds `sea/` to its own path in its `__init__.py`,
+so the shared modules are the package's too (`src.space`, `src.priors`)
+and the app's scripts import them as their own. The extension is imported
+once, as the top-level module `mfemfields`, whichever app asks first. Its
+tests are in `tests/test_miniapp_sea.py`.
+
+MFEM, which the shared extension compiles against, is installed by a
 script beside the apps rather than assumed of the machine. `install_mfem.py`
 downloads a pinned MFEM release, checks it against a pinned checksum and
 builds it into `external/`, which git ignores: exceptions always on, so that
@@ -45,7 +57,7 @@ the last building hypre and METIS with the machine's MPI compilers). It
 needs CMake and a C++17 compiler. A second run with the same options does
 nothing, and `--check` reports what is installed. `--prefix` or
 `PYGEOINF_MFEM_DIR` says where to install, or names an existing MFEM, which
-it checks and never builds over. The app's own `build.py` then compiles its
+it checks and never builds over. `sea/build.py` then compiles the shared
 extension against that MFEM.
 
 | directory | problem |

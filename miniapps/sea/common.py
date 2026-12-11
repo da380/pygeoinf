@@ -1,9 +1,10 @@
-"""What the part scripts share: the command line built from the scale, where
-a run writes, one generator per part, and the figures' map drawing.
+"""What the apps' part scripts share: the command line built from a scale,
+where a run writes, one generator per part, and the figures' map drawing.
 
 Each part writes its own figures, titled with the app and the part; maps
 draw x across and y up the page in km, with the land filled from the coarse
-mesh's land elements.
+mesh's land elements. A run writes under ``results/`` in the directory of
+the app whose scale it was given.
 """
 
 from __future__ import annotations
@@ -14,6 +15,7 @@ import inspect
 import os
 import pathlib
 import re
+import sys
 import typing
 from typing import Any, Sequence
 
@@ -26,8 +28,6 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 import numpy as np  # noqa: E402
 
-# Where a run writes: ``results/`` in the app's directory, above this package.
-RESULTS = pathlib.Path(__file__).resolve().parents[1] / "results"
 # The scale's fields that are not command-line options.
 FIXED = frozenset({"name"})
 
@@ -164,15 +164,26 @@ def parse(
         if isinstance(getattr(preset, name), tuple):
             changes[name] = tuple(value)
     arguments.scale = dataclasses.replace(preset, **changes)
-    arguments.outdir = output_directory(arguments.quick, arguments.outdir)
+    arguments.outdir = output_directory(arguments.quick, arguments.outdir, scale=preset)
     return arguments
 
 
-def output_directory(quick: bool, outdir: pathlib.Path | None) -> pathlib.Path:
-    """``results/`` beside the scripts at the full scale, ``results/quick/`` at
-    the quick one, unless a directory is given; made if it is not there."""
+def results_directory(scale: Any, /) -> pathlib.Path:
+    """``results/`` in the directory of the app whose scale this is: beside
+    the package that defines the scale's class."""
+    module = sys.modules[type(scale).__module__]
+    return pathlib.Path(module.__file__).resolve().parents[1] / "results"
+
+
+def output_directory(
+    quick: bool, outdir: pathlib.Path | None, /, *, scale: Any
+) -> pathlib.Path:
+    """The app's ``results/`` (:func:`results_directory`) at the full scale
+    and its ``quick/`` at the quick one, unless a directory is given; made if
+    it is not there. The app is looked up only when no directory is given."""
     if outdir is None:
-        outdir = RESULTS / "quick" if quick else RESULTS
+        results = results_directory(scale)
+        outdir = results / "quick" if quick else results
     outdir.mkdir(parents=True, exist_ok=True)
     return outdir
 

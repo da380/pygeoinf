@@ -20,8 +20,13 @@ observing a field read as sea-level anomaly, the posterior, its low-rank
 form, and the evidence across scale, smoothness, anisotropy and coastal
 treatment.
 
-A later app (shallow water, nonlinear with a linear option) will reuse this
-app's mesh and field code; nothing here depends on it.
+The mesh, the space, the priors, the rational functions, the coast
+potential, the gauge and track places and the C++ extension are the
+mini-apps' shared coastal code, in `miniapps/sea/`, written to be shared
+with a shallow-water app; this app's package `src` takes those modules in
+as its own (`src.space`, `src.priors`, ...). File names below beginning
+`src/` for those modules are in `miniapps/sea/`, as are `cpp/` and
+`build.py`.
 
 ## 2. Rules for the work
 
@@ -492,9 +497,9 @@ pinned MFEM locally with the options the apps need.
   a build that matches. `--jobs` for the build.
 - Needs CMake ≥ 3.18 and a C++17 compiler.
 
-**`miniapps/random_fields/build.py`** as in `cpp_backend`: CMake and
+**`miniapps/sea/build.py`** as in `cpp_backend`: CMake and
 nanobind in a scratch directory, `find_package(MFEM)` from the install
-prefix, the module copied into `src/`; `--check` imports it in a separate
+prefix, the module copied into `miniapps/sea/`; `--check` imports it in a separate
 interpreter. Without a suitable MFEM it says why. OpenMP is compiled in
 only against an MFEM built thread safe with OpenMP; otherwise the solves
 run one at a time.
@@ -516,7 +521,7 @@ generator).
 **C++ layout**: a core of sources (mesh and map, spaces and transfers,
 shifted operators and multigrid, rational functions, white noise, point
 location) in a namespace of its own, separate from the nanobind binding
-file, so that a later app can compile the core into its own module.
+file; one module for every app that uses it.
 
 ## 9. The inference
 

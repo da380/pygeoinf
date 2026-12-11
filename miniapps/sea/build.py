@@ -4,10 +4,10 @@
 directory, pointing CMake at the running interpreter, at nanobind's CMake
 package and at the MFEM that ``miniapps/install_mfem.py`` installed (or the
 one ``PYGEOINF_MFEM_DIR`` names), builds it in Release mode and copies the
-module (``mfemfields.abi3.so``, or ``.pyd`` on Windows) into the app's
-``src/``, which imports it from there. Independent solves run on OpenMP
-threads only if that MFEM was built thread safe with OpenMP; otherwise the
-module is built without OpenMP and runs them one at a time. Without a
+module (``mfemfields.abi3.so``, or ``.pyd`` on Windows) into this
+directory, beside the shared modules that import it. Independent solves run
+on OpenMP threads only if that MFEM was built thread safe with OpenMP;
+otherwise the module is built without OpenMP and runs them one at a time. Without a
 suitable MFEM it says why and exits with status 1.
 
 ``python build.py --check`` imports the module, in a separate interpreter,
@@ -31,14 +31,14 @@ import types
 HERE = pathlib.Path(__file__).resolve().parent
 # The C++ sources and their CMake file.
 SOURCES = HERE / "cpp"
-# Where the built module goes: the app's package of modules.
-DESTINATION = HERE / "src"
+# Where the built module goes: beside the shared modules that import it.
+DESTINATION = HERE
 SUFFIXES = (".so", ".pyd", ".dylib")
 NAME = "mfemfields"
 
 
 def _installer() -> types.ModuleType:
-    """``miniapps/install_mfem.py``, loaded as a module from beside this app."""
+    """``miniapps/install_mfem.py``, loaded as a module from beside the apps."""
     path = HERE.parent / "install_mfem.py"
     spec = importlib.util.spec_from_file_location("install_mfem", path)
     module = importlib.util.module_from_spec(spec)
@@ -76,7 +76,7 @@ def _clangd(prefix: pathlib.Path) -> None:
 
 
 def build(*, jobs: int) -> None:
-    """Configure, build and copy the module into the app's ``src/``."""
+    """Configure, build and copy the module into this directory."""
     import nanobind
 
     installer = _installer()
@@ -98,7 +98,7 @@ def build(*, jobs: int) -> None:
             f"-DPython_EXECUTABLE={sys.executable}",
             f"-Dnanobind_DIR={nanobind.cmake_dir()}",
             f"-DMFEM_DIR={installer.cmake_dir(prefix)}",
-            f"-DRANDOM_FIELDS_THREADS={threads}",
+            f"-DSEA_THREADS={threads}",
         ]
         subprocess.run(configure, check=True)
         subprocess.run(

@@ -1,8 +1,8 @@
 """Part B, the boundary: what the SPDE's coastal condition does to a prior,
 and two remedies.
 
-The four treatments of ``src/priors.py``, each a Matérn prior with the
-scale's length and smoothness on the main map:
+The four treatments of ``priors.py`` (in ``miniapps/sea``), each a Matérn
+prior with the scale's length and smoothness on the main map:
 
 - Neumann, the natural condition: the variance doubles at a straight coast,
   ``sigma^2 (1 + rho(2d))`` at distance ``d`` (an even image), more in a bay

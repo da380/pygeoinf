@@ -1,6 +1,6 @@
 """Fractional powers of the SPDE's operators by rational approximation.
 
-Every fractional power the app applies is ``A^-beta`` with ``0 < beta < 1``
+Every fractional power the apps apply is ``A^-beta`` with ``0 < beta < 1``
 and ``A = M^-1 (M + K)``, whose spectrum lies in ``[1, upper]``. On that
 interval ``x^-beta`` is approximated by SciPy's AAA algorithm on
 logarithmically spaced samples, and the result is written in partial
