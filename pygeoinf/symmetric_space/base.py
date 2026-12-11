@@ -2346,19 +2346,94 @@ class SymmetricSpace[V](HilbertModule[V], DiagonalMetricSpace[V]):
         return self.scale(0.5, result)
 
     # ----------------------------------------------------------------- #
+    #                              Diffusion                            #
+    # ----------------------------------------------------------------- #
+
+    def diffusion_operator(self, coefficient: np.ndarray | float, /) -> LinearOperator:
+        r"""The divergence-form operator ``u -> -div(a grad u)``.
+
+        ``a`` is a coefficient field: a diffusivity, a conductivity, or the
+        square of a wave speed. The operator is linear in ``a``, so its
+        derivative with respect to the coefficient, in a direction ``b``, is
+        the operator of ``b`` applied to ``u``. Where ``a > 0`` the
+        continuous operator is elliptic, with quadratic form
+        ``integral a |grad u|^2``.
+
+        Built here from an identity in the positive Laplacian
+        ``L == -div grad`` and pointwise products, as
+        :meth:`gradient_dot_product` is:
+
+        .. code-block:: text
+
+            -div(a grad u) == (a L(u) - u L(a) + L(a u)) / 2
+
+        No gradient or tangent frame is formed. With the products on the grid,
+        the operator is exactly symmetric for the ``L2`` inner product, since
+        an analysis on the grid is a quadrature (see
+        :meth:`multiplication_operator`). With a constant ``a`` it is exactly
+        ``a L``. Its form is ``integral a |grad u|^2`` only up to the aliasing
+        of the products, so where ``a`` varies on the grid's scale it can be
+        far from semidefinite: give it a coefficient that is smooth on the
+        grid. A periodic box overrides this with the direct form, which is
+        exactly semidefinite.
+
+        Self-adjoint with respect to the ``L2`` inner product. On a Sobolev
+        space it is built where that is true and lifted, as
+        :meth:`multiplication_operator` is, and not claimed self-adjoint.
+        Four transforms an application from components: syntheses of ``u``
+        and ``L u``, two analyses.
+
+        Args:
+            coefficient: ``a``, a field of this space, its grid values, or a
+                constant, which takes its value at every point of the grid.
+
+        Returns:
+            The operator.
+
+        Raises:
+            ValueError: for grid values not of the grid's shape.
+        """
+        if self.order != 0.0:
+            base = self.with_order(0.0)
+            return lift_formal_adjoint(base.diffusion_operator(coefficient), self)
+        field = self._as_field(coefficient)
+        return _DiffusionOperator(
+            self,
+            coefficient=self.grid_values(field),
+            laplacian_coefficient=self.grid_values(self.laplacian(field)),
+        )
+
+    # ----------------------------------------------------------------- #
     #                               Flexure                             #
     # ----------------------------------------------------------------- #
 
     def _as_field(self, value: Any, /) -> V:
-        """A scalar as a constant field, or a field unchanged.
+        """A scalar as a constant field, a grid array as the field of its
+        values, or a field unchanged.
 
-        Not ``np.asarray``: on a space whose vectors are not arrays that wraps
-        the field in a zero-dimensional object array, which then survives every
-        arithmetic operation and fails somewhere far away.
+        A constant takes its value at every point of the grid. It is not
+        :meth:`project_function` of a constant, which on a bounded box rolls
+        the function off to zero across the padding. A grid array must have
+        the grid's shape, and a zero-dimensional one is a scalar.
+
+        Not ``np.asarray`` on a field: on a space whose vectors are not arrays
+        that wraps the field in a zero-dimensional object array, which then
+        survives every arithmetic operation and fails somewhere far away.
+
+        Raises:
+            ValueError: for a grid array whose shape is not the grid's.
         """
-        if isinstance(value, (int, float, np.floating, np.integer)):
-            return self.project_function(lambda _: float(value))
-        if isinstance(value, np.ndarray) and value.dtype != object:
+        numeric = isinstance(value, np.ndarray) and value.dtype != object
+        shape = np.shape(self.grid_values(self.zero()))
+        if isinstance(value, (int, float, np.floating, np.integer)) or (
+            numeric and value.ndim == 0
+        ):
+            return self.from_grid_values(np.full(shape, float(value)))
+        if numeric:
+            if value.shape != shape:
+                raise ValueError(
+                    f"A field's grid values have shape {shape}, not {value.shape}."
+                )
             return self.from_grid_values(value)
         return value
 
@@ -3135,7 +3210,89 @@ class SpectralBlockLinearOperator(BlockLinearOperator):
         return f"SpectralBlockLinearOperator({self._count} fields on {self._base!r})"
 
 
-class _FlexureOperator(LinearOperator):
+class _GridProductOperator(LinearOperator):
+    """A self-adjoint operator on an ``L2`` space applied through grid
+    products: subclasses give the action on components, :meth:`_action`,
+    from fields synthesized on the grid, multiplied there and analyzed.
+
+    Self-adjoint because every product is a quadrature, so the action is its
+    own transpose in the orthonormal components; the subclass builds it so.
+    """
+
+    def __init__(self, space: "SymmetricSpace", /) -> None:
+        super().__init__(space, space, traits=Traits.SELF_ADJOINT)
+        self._space = space
+        self._eigenvalues = np.asarray(space.laplacian_eigenvalues, dtype=float)
+
+    def _analyze(self, grid: np.ndarray) -> np.ndarray:
+        # The no-copy wrap is safe here: every array handed in is one
+        # _action has just built from products of its own synthesized grids,
+        # and nothing else holds a reference to it.
+        space = self._space
+        return space.to_components(space._own_grid_values(grid))
+
+    def _synthesize(self, components: np.ndarray) -> np.ndarray:
+        space = self._space
+        return space.grid_values(space.from_components(components))
+
+    def _action(self, components: np.ndarray) -> np.ndarray:
+        raise NotImplementedError
+
+    def _value(self, x: Any) -> Any:
+        space = self._space
+        return space.from_components(self._action(space.to_components(x)))
+
+    def _adjoint_value(self, y: Any) -> Any:
+        return self._value(y)
+
+    def _components_action(self) -> Callable[[np.ndarray], np.ndarray] | None:
+        return self._action
+
+    def _components_adjoint_action(
+        self,
+    ) -> Callable[[np.ndarray], np.ndarray] | None:
+        return self._action
+
+
+class _DiffusionOperator(_GridProductOperator):
+    """``-div(a grad u)`` on an ``L2`` space, by the identity in
+    :meth:`SymmetricSpace.diffusion_operator`, its terms gathered under a
+    common multiplier so that each is analyzed once:
+
+    .. code-block:: text
+
+        Op(u) == G0 + L(G1),    G0 == (a Lu - (La) u) / 2,    G1 == a u / 2
+
+    Four transforms per application from components: syntheses of ``u`` and
+    ``Lu``, analyses of the two ``G``s.
+    """
+
+    def __init__(
+        self,
+        space: "SymmetricSpace",
+        /,
+        *,
+        coefficient: np.ndarray,
+        laplacian_coefficient: np.ndarray,
+    ) -> None:
+        super().__init__(space)
+        # Copies: a field changed in place later must not change the operator.
+        self._coefficient = np.array(coefficient, dtype=float)
+        self._laplacian_coefficient = np.array(laplacian_coefficient, dtype=float)
+
+    def _action(self, components: np.ndarray) -> np.ndarray:
+        lam, a, La = self._eigenvalues, self._coefficient, self._laplacian_coefficient
+        u = self._synthesize(components)
+        Lu = self._synthesize(lam * components)
+        G0 = 0.5 * (a * Lu - La * u)
+        G1 = 0.5 * a * u
+        return self._analyze(G0) + lam * self._analyze(G1)
+
+    def __repr__(self) -> str:
+        return f"DiffusionOperator({self._space!r})"
+
+
+class _FlexureOperator(_GridProductOperator):
     """The variable-coefficient flexure operator on an ``L2`` space.
 
     The expression in :meth:`SymmetricSpace.flexural_operator` is a sum of
@@ -3178,26 +3335,14 @@ class _FlexureOperator(LinearOperator):
         bilaplacian_effective: np.ndarray,
         buoyancy: np.ndarray,
     ) -> None:
-        super().__init__(space, space, traits=Traits.SELF_ADJOINT)
-        self._space = space
-        self._eigenvalues = np.asarray(space.laplacian_eigenvalues, dtype=float)
+        super().__init__(space)
         self._curvature = float(space.gaussian_curvature)
-        self._rigidity = np.asarray(rigidity, dtype=float)
-        self._effective = np.asarray(effective, dtype=float)
-        self._laplacian_effective = np.asarray(laplacian_effective, dtype=float)
-        self._bilaplacian_effective = np.asarray(bilaplacian_effective, dtype=float)
-        self._buoyancy = np.asarray(buoyancy, dtype=float)
-
-    def _analyze(self, grid: np.ndarray) -> np.ndarray:
-        # The no-copy wrap is safe here: every array handed in is one
-        # _action has just built from products of its own synthesized grids,
-        # and nothing else holds a reference to it.
-        space = self._space
-        return space.to_components(space._own_grid_values(grid))
-
-    def _synthesize(self, components: np.ndarray) -> np.ndarray:
-        space = self._space
-        return space.grid_values(space.from_components(components))
+        # Copies: a field changed in place later must not change the operator.
+        self._rigidity = np.array(rigidity, dtype=float)
+        self._effective = np.array(effective, dtype=float)
+        self._laplacian_effective = np.array(laplacian_effective, dtype=float)
+        self._bilaplacian_effective = np.array(bilaplacian_effective, dtype=float)
+        self._buoyancy = np.array(buoyancy, dtype=float)
 
     def _action(self, components: np.ndarray) -> np.ndarray:
         lam, K = self._eigenvalues, self._curvature
@@ -3218,21 +3363,6 @@ class _FlexureOperator(LinearOperator):
             G1 = G1 - 0.5 * K * E * w
         G2 = 0.25 * E * w
         return self._analyze(G0) + lam * self._analyze(G1) + lam**2 * self._analyze(G2)
-
-    def _value(self, x: Any) -> Any:
-        space = self._space
-        return space.from_components(self._action(space.to_components(x)))
-
-    def _adjoint_value(self, y: Any) -> Any:
-        return self._value(y)
-
-    def _components_action(self) -> Callable[[np.ndarray], np.ndarray] | None:
-        return self._action
-
-    def _components_adjoint_action(
-        self,
-    ) -> Callable[[np.ndarray], np.ndarray] | None:
-        return self._action
 
     def __repr__(self) -> str:
         return f"FlexureOperator({self._space!r})"

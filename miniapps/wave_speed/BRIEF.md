@@ -127,12 +127,15 @@ against a reference, not a real application.
 
 ## 6. The library addition: the elliptic operator
 
-`-div(a grad u)` as a method of every symmetric space, beside the
-variable-coefficient flexure operator and built in the same way:
+`-div(a grad u)` as a method of every symmetric space,
+`diffusion_operator(coefficient)`, beside the variable-coefficient flexure
+operator and built in the same way:
 
 - on a box with a derivative operator (`PeriodicBox`, the circle among
-  them), the direct form `D^T diag(a) D`, exactly symmetric and
-  semidefinite;
+  them), the direct form `sum_i D_i^T diag(a) D_i`, exactly symmetric and
+  semidefinite; the derivative annihilates the self-conjugate Nyquist
+  cosines, so a block `L^(1/2) P a P L^(1/2)` on those few modes keeps a
+  constant `a` exactly `a L`;
 - elsewhere (the sphere), the identity form
   `(a L u - u L a + L(a u)) / 2` from the positive Laplacian `L` and grid
   products, as `gradient_dot_product` gives `grad f . grad g`: exactly

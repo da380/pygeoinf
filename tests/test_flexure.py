@@ -511,6 +511,19 @@ class TestFusedFlexure:
         check_operator(A, rng=rng)
 
 
+class TestFlexureOnABoundedBox:
+    def test_constant_coefficients_invert_exactly(self, rng):
+        """A constant takes its value across the padding too, so the
+        operator is the invariant one the exact inverse inverts."""
+        from pygeoinf.symmetric_space import box
+
+        X = box.Lebesgue((32,), bounds=[(0.0, 1.0)])
+        A = X.flexural_operator(2.0, 0.25, 3.0)
+        inverse = X.inverse_flexural_operator(2.0, 0.25, 3.0)
+        w = X.random(rng=rng)
+        assert np.allclose(*values(X, A(inverse(w)), w), rtol=1e-10)
+
+
 class TestFlexureInverseOnASobolevSpace:
     """The *lifted* operator is not positive definite in ``H^s``, and an
     inverse that claimed it was would have CG raise on the sphere and return
