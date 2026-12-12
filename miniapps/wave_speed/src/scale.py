@@ -67,6 +67,21 @@ class Scale:
         inflation: the ensemble's multiplicative inflation of every forecast.
         snapshot_times: the times part B shows the exact posterior of the
             speed at.
+        map_iterations: the most Newton iterations of part C's search for
+            the mode.
+        map_cg_iterations: the most conjugate-gradient iterations of each
+            Newton step's solve, preconditioned by the prior's covariance.
+        map_ftol: the search stops when an iteration lowers the objective by
+            no more than this fraction of it.
+        laplace_rank: the directions the data inform that part C's Laplace
+            Gaussian keeps.
+        chains: part C's chains, each in a process of its own.
+        samples: the steps each chain keeps.
+        burn_in: the steps each chain takes first and discards, its step
+            adapting towards an acceptance of 0.65.
+        hmc_step: the Hamiltonian step each chain starts from.
+        hmc_length: the leapfrog steps of a Hamiltonian trajectory.
+        thin: a chain stores its whole state every this many kept steps.
     """
 
     name: str
@@ -96,6 +111,16 @@ class Scale:
     members: int
     inflation: float
     snapshot_times: tuple[float, ...]
+    map_iterations: int
+    map_cg_iterations: int
+    map_ftol: float
+    laplace_rank: int
+    chains: int
+    samples: int
+    burn_in: int
+    hmc_step: float
+    hmc_length: int
+    thin: int
 
 
 FULL = Scale(
@@ -126,6 +151,16 @@ FULL = Scale(
     members=200,
     inflation=1.0,
     snapshot_times=(0.02, 0.04, 0.1, 0.3, 1.0, 2.0),
+    map_iterations=40,
+    map_cg_iterations=100,
+    map_ftol=1e-4,
+    laplace_rank=300,
+    chains=4,
+    samples=300,
+    burn_in=100,
+    hmc_step=0.25,
+    hmc_length=5,
+    thin=10,
 )
 QUICK = dataclasses.replace(
     FULL,
@@ -134,4 +169,7 @@ QUICK = dataclasses.replace(
     space_length=0.02,
     wave_correlation=0.08,
     members=100,
+    laplace_rank=192,
+    samples=150,
+    burn_in=50,
 )

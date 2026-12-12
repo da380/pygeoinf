@@ -41,6 +41,7 @@ from pygeoinf import (
     CholeskySolver,
     DirectSum,
     EuclideanSpace,
+    ForwardProblem,
     GaussianMeasure,
     LinearForwardProblem,
 )
@@ -48,7 +49,7 @@ from pygeoinf.assimilation import AssimilationProblem, SimulatedTrajectory
 from pygeoinf.probability.base import product
 from pygeoinf.symmetric_space import circle
 
-from .model import FixedSpeedSystem, WaveSpeedSystem, stable_step
+from .model import FixedSpeedSystem, RecordOperator, WaveSpeedSystem, stable_step
 from .scale import Scale
 
 __all__ = [
@@ -62,6 +63,7 @@ __all__ = [
     "setup",
     "OneSpeed",
     "one_speed",
+    "batch_problem",
 ]
 
 #: The state's summands, in order.
@@ -341,3 +343,31 @@ def one_speed(experiment: Experiment, /) -> OneSpeed:
         wave_space=wave_space,
         wave_prior=product(waves, labels=LABELS[:2]),
     )
+
+
+def batch_problem(experiment: Experiment, /) -> ForwardProblem:
+    """The strong-constraint batch problem, its forward map the whole record
+    in one run.
+
+    The library's batch problem of the experiment's assimilation problem
+    gives the data space and the error, the product of the analyses'; the
+    forward map is the app's :class:`~src.model.RecordOperator`, the same
+    map with its derivative's adjoint one backward run lifted to the
+    state's metric once, where the library's lifts each interval's."""
+    scale = experiment.scale
+    composed = experiment.problem.batch_problem(constraint="strong")
+    displacement_space = experiment.state_space.subspace(0)
+    evaluate = displacement_space.point_evaluation_operator(list(scale.receivers))
+    readings = np.column_stack(
+        [evaluate(column) for column in np.eye(displacement_space.dim)]
+    )
+    system = experiment.system
+    forward = RecordOperator(
+        experiment.state_space,
+        composed.data_space,
+        system.leapfrog,
+        round(scale.cadence / system.step),
+        experiment.times.size,
+        readings,
+    )
+    return ForwardProblem(forward, error=composed.error_measure)

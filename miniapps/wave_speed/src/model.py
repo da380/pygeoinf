@@ -17,7 +17,10 @@ symplectic and reversible, with a fixed step:
     v <- v - dt/2 B(a) u;   u <- u + dt v;   v <- v - dt/2 B(a) u
 
 Each step's last half kick is the next step's first, so a run costs one
-application of ``B(a)`` a step. The step is stable while
+application of ``B(a)`` a step. The loop applies it in the direct form
+below, ``-(a u_x)_x`` from the Fourier derivative with the library's term
+on the Nyquist cosine, which is the library's operator to rounding without
+building one: part A checks the two agree. The step is stable while
 ``dt <= 2 / sqrt(lambda_max(B(a)))``, and ``lambda_max(B(a))`` is at most
 ``max(a)`` times the largest Laplacian eigenvalue, the Nyquist wavenumber
 squared; :class:`Leapfrog` takes the largest speed its step is stable for,
@@ -54,6 +57,7 @@ import numpy as np
 from scipy.fft import irfft, rfft
 
 from pygeoinf import DirectSum, EuclideanSpace, LinearOperator, Linearization, Operator
+from pygeoinf.algebra.operators import EvaluationError
 from pygeoinf.assimilation import AutonomousSystem, LinearAutonomousSystem
 from pygeoinf.symmetric_space.circle import Circle
 
@@ -63,6 +67,7 @@ __all__ = [
     "Trajectory",
     "WaveSpeedSystem",
     "FixedSpeedSystem",
+    "RecordOperator",
     "stable_step",
     "exact_constant_speed",
 ]
@@ -72,8 +77,13 @@ __all__ = [
 _ULPS = 8
 
 
-class SpeedTooHigh(ValueError):
-    """A run was asked for at a wave speed its time step is unstable at."""
+class SpeedTooHigh(EvaluationError):
+    """A run was asked for at a wave speed its time step is unstable at.
+
+    An :class:`~pygeoinf.algebra.operators.EvaluationError`: the model
+    cannot be evaluated at that point, which an optimizer's line search or
+    trust region takes as a step too far and a sampler as a rejected
+    proposal; a filter that meets it stops."""
 
 
 def stable_step(
@@ -124,9 +134,11 @@ class Leapfrog:
     tangent and the discrete adjoint of a run.
 
     Vectors are grid arrays, the circle's own. ``B(a)`` is the library's
-    divergence-form operator on the circle's ``L2`` space; the products and
-    transposes here are those of the grid, which for the ``L2`` space's
-    inner product, the grid's quadrature, are its adjoints.
+    divergence-form operator on the circle's ``L2`` space (:meth:`operator`),
+    applied in the steps in direct form (:meth:`force`), the same operator
+    to rounding; the products and transposes here are those of the grid,
+    which for the ``L2`` space's inner product, the grid's quadrature, are
+    its adjoints.
     """
 
     def __init__(self, space: Circle, step: float, max_speed: float, /) -> None:
@@ -234,6 +246,7 @@ class Leapfrog:
         /,
         *,
         gradient: np.ndarray | None = None,
+        weight_gradient: np.ndarray | None = None,
     ) -> np.ndarray:
         """``C(u)^T w``, the transpose of :meth:`coefficient_action` in its
         coefficient: ``u_x w_x`` on the grid, plus the Nyquist term.
@@ -242,9 +255,12 @@ class Leapfrog:
             u: the displacement.
             w: the weight on ``B(b) u``.
             gradient: ``u_x``, if already at hand.
+            weight_gradient: ``w_x``, if already at hand.
         """
         gradient = self.derivative(u) if gradient is None else gradient
-        result = gradient * self.derivative(w)
+        if weight_gradient is None:
+            weight_gradient = self.derivative(w)
+        result = gradient * weight_gradient
         if self._nyquist:
             result += self._nyquist * self._nyquist_part(u) * self._nyquist_part(w)
         return result
@@ -252,6 +268,20 @@ class Leapfrog:
     # ------------------------------------------------------------------ #
     #                          Runs                                      #
     # ------------------------------------------------------------------ #
+
+    def force(
+        self,
+        coefficient: np.ndarray,
+        u: np.ndarray,
+        /,
+        *,
+        gradient: np.ndarray | None = None,
+    ) -> np.ndarray:
+        """``B(a) u`` in direct form, :meth:`coefficient_action` with the
+        coefficient itself: the library's operator, without building it, at
+        a fraction of its cost an application. Part A checks the two agree
+        to rounding."""
+        return self.coefficient_action(coefficient, u, gradient=gradient)
 
     def run(
         self,
@@ -276,24 +306,44 @@ class Leapfrog:
             The displacement and the velocity at the end, and the trajectory
             if it was kept.
         """
-        operator = self.operator(coefficient)
         half = 0.5 * self.step
         u = np.array(u, dtype=float)
         v = np.array(v, dtype=float)
         trajectory = Trajectory(coefficient) if keep else None
-        force = operator(u)
+        gradient = self.derivative(u)
+        force = self.force(coefficient, u, gradient=gradient)
         if keep:
             trajectory.displacements.append(u)
-            trajectory.gradients.append(self.derivative(u))
+            trajectory.gradients.append(gradient)
         for _ in range(steps):
             v = v - half * force
             u = u + self.step * v
-            force = operator(u)
+            gradient = self.derivative(u)
+            force = self.force(coefficient, u, gradient=gradient)
             v = v - half * force
             if keep:
                 trajectory.displacements.append(u)
-                trajectory.gradients.append(self.derivative(u))
+                trajectory.gradients.append(gradient)
         return u, v, trajectory
+
+    def _linear_force(
+        self,
+        coefficient: np.ndarray,
+        du: np.ndarray,
+        da: np.ndarray,
+        u: np.ndarray,
+        gradient: np.ndarray,
+        /,
+    ) -> np.ndarray:
+        """``B(a) du + B(da) u``, the force's change, as one divergence:
+        ``-(a du_x + da u_x)_x`` and the two Nyquist terms."""
+        result = -self.derivative(coefficient * self.derivative(du) + da * gradient)
+        if self._nyquist:
+            parts = float(np.mean(coefficient)) * self._nyquist_part(du) + float(
+                np.mean(da)
+            ) * self._nyquist_part(u)
+            result += self._nyquist * parts * self._alternating
+        return result
 
     def tangent(
         self,
@@ -302,37 +352,55 @@ class Leapfrog:
         dv: np.ndarray,
         da: np.ndarray,
         /,
+        *,
+        record: dict[int, Any] | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
         """The run's derivative along ``(du, dv, da)``, with ``da`` the
-        coefficient's direction: the steps linearized and run forward."""
-        operator = self.operator(trajectory.coefficient)
+        coefficient's direction: the steps linearized and run forward.
+
+        *record*, if given, maps step indices (zero the start) to a function
+        of the displacement's change there, whose value replaces the
+        function in the mapping."""
+        coefficient = trajectory.coefficient
         half = 0.5 * self.step
         us, gradients = trajectory.displacements, trajectory.gradients
         du = np.array(du, dtype=float)
         dv = np.array(dv, dtype=float)
         da = np.asarray(da, dtype=float)
-        force = operator(du) + self.coefficient_action(da, us[0], gradient=gradients[0])
+        force = self._linear_force(coefficient, du, da, us[0], gradients[0])
+        if record is not None and 0 in record:
+            record[0] = record[0](du)
         for k in range(1, len(us)):
             dv = dv - half * force
             du = du + self.step * dv
-            force = operator(du) + self.coefficient_action(
-                da, us[k], gradient=gradients[k]
-            )
+            force = self._linear_force(coefficient, du, da, us[k], gradients[k])
             dv = dv - half * force
+            if record is not None and k in record:
+                record[k] = record[k](du)
         return du, dv
 
     def adjoint(
-        self, trajectory: Trajectory, wu: np.ndarray, wv: np.ndarray, /
+        self,
+        trajectory: Trajectory,
+        wu: np.ndarray,
+        wv: np.ndarray,
+        /,
+        *,
+        injections: dict[int, np.ndarray] | None = None,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """The transpose of :meth:`tangent`: the weights ``(wu, wv)`` on the
         run's end state carried back to its start, and gathered on the
         coefficient.
 
+        *injections*, if given, maps step indices (zero the start) to weights
+        on the displacement there, added as the sweep passes them: the
+        transpose of a tangent that reads the displacement along the way.
+
         Returns:
             The weights on the initial displacement, velocity and
             coefficient.
         """
-        operator = self.operator(trajectory.coefficient)
+        coefficient = trajectory.coefficient
         half = 0.5 * self.step
         us, gradients = trajectory.displacements, trajectory.gradients
         lu = np.array(wu, dtype=float)
@@ -344,19 +412,35 @@ class Leapfrog:
         # B, which is symmetric, and over a by C(u)^T. The velocity's weight
         # is the same at the end kick of one step and the start kick of the
         # step before, so each B and each C(u_k)^T is applied once, a whole
-        # step's weight at once, half at the window's two ends.
+        # step's weight at once, half at the window's two ends; both take
+        # the velocity weight's derivative, made once.
+        injections = {} if injections is None else injections
         last = len(us) - 1
-        pushed = operator(lv)
-        la -= half * self.coefficient_transpose(us[last], lv, gradient=gradients[last])
+        if last == 0:
+            # No steps: the run is the identity, whatever the coefficient.
+            return lu + injections.get(0, 0.0), lv, la
+        weight_gradient = self.derivative(lv)
+        pushed = self.force(coefficient, lv, gradient=weight_gradient)
+        la -= half * self.coefficient_transpose(
+            us[last], lv, gradient=gradients[last], weight_gradient=weight_gradient
+        )
         for k in range(last, 0, -1):
+            if k in injections:
+                lu = lu + injections[k]
             lu = lu - half * pushed
             lv = lv + self.step * lu
-            pushed = operator(lv)
+            weight_gradient = self.derivative(lv)
+            pushed = self.force(coefficient, lv, gradient=weight_gradient)
             lu = lu - half * pushed
             weight = half if k == 1 else self.step
             la -= weight * self.coefficient_transpose(
-                us[k - 1], lv, gradient=gradients[k - 1]
+                us[k - 1],
+                lv,
+                gradient=gradients[k - 1],
+                weight_gradient=weight_gradient,
             )
+        if 0 in injections:
+            lu = lu + injections[0]
         return lu, lv, la
 
     def run_transposed(
@@ -366,15 +450,14 @@ class Leapfrog:
         linear in ``(u, v)``: the weights on the end state carried back to
         the start, the steps transposed and in reverse. No trajectory is
         needed, since the coefficient does not move."""
-        operator = self.operator(coefficient)
         half = 0.5 * self.step
         lu = np.array(wu, dtype=float)
         lv = np.array(wv, dtype=float)
-        pushed = operator(lv)
+        pushed = self.force(coefficient, lv)
         for _ in range(steps):
             lu = lu - half * pushed
             lv = lv + self.step * lu
-            pushed = operator(lv)
+            pushed = self.force(coefficient, lv)
             lu = lu - half * pushed
         return lu, lv
 
@@ -709,3 +792,137 @@ class FixedSpeedSystem(_SteppedSystem, LinearAutonomousSystem):
             f"FixedSpeedSystem({self._state_space.dim}, speed "
             f"{math.exp(self._log_speed):.4g}, step={self.step:g})"
         )
+
+
+class RecordOperator(Operator):
+    """The augmented initial state to the receivers' readings at every
+    analysis: the whole record in one run.
+
+    The forward map of the strong-constraint batch problem, written for the
+    window: one leapfrog run over it, the displacement read at each analysis
+    by a matrix on the grid's values; its derivative one tangent run reading
+    the same way, and the derivative's adjoint one backward run with each
+    analysis's weights injected as it passes, taken in the state space's
+    metric once for the whole record. The library's batch problem composes
+    the same map interval by interval, each interval's adjoint lifted to the
+    metric on its own; the values agree to rounding.
+    """
+
+    def __init__(
+        self,
+        state_space: DirectSum,
+        data_space: Any,
+        leapfrog: Leapfrog,
+        steps: int,
+        count: int,
+        readings: np.ndarray,
+        /,
+    ) -> None:
+        """
+        Args:
+            state_space: the augmented state's direct sum.
+            data_space: the record's, a direct sum of one Euclidean space an
+                analysis, whose inner product is the dot product: the
+                adjoint takes it as its own.
+            leapfrog: the stepper.
+            steps: the steps between analyses.
+            count: the analyses.
+            readings: the matrix taking the displacement's grid values to an
+                analysis's data.
+
+        Raises:
+            ValueError: if the counts, the readings' shape, the data space
+                or the state's grid do not fit together.
+        """
+        readings = np.asarray(readings, dtype=float)
+        if int(steps) < 1 or int(count) < 1:
+            raise ValueError(
+                f"A record has at least one analysis of at least one step; got "
+                f"{count} of {steps}."
+            )
+        if readings.ndim != 2 or readings.shape[1] != leapfrog.space.dim:
+            raise ValueError(
+                f"The readings take the grid's {leapfrog.space.dim} values to "
+                f"an analysis's data; got a matrix of shape {readings.shape}."
+            )
+        summands = getattr(data_space, "subspaces", ())
+        if len(summands) != int(count) or any(
+            not isinstance(summand, EuclideanSpace) or summand.dim != readings.shape[0]
+            for summand in summands
+        ):
+            raise ValueError(
+                f"The data space is one Euclidean space of {readings.shape[0]} "
+                f"for each of the {count} analyses."
+            )
+        if state_space.subspace(0).shape != leapfrog.space.shape:
+            raise ValueError("The state's grid is the stepper's.")
+        super().__init__(state_space, data_space)
+        self._leapfrog = leapfrog
+        self._steps = int(steps)
+        self._count = int(count)
+        self._readings = readings
+        grid = leapfrog.space
+        parameters = state_space.subspace(2)
+        base_parameters = (
+            parameters
+            if isinstance(parameters, EuclideanSpace)
+            else parameters.with_order(0.0)
+        )
+        self._base = DirectSum([grid, grid, base_parameters], labels=state_space.labels)
+        self._extension = _extension(base_parameters, grid)
+        # The grid's quadrature weight: the L2 inner product is it times the
+        # grid's dot product, so the L2 adjoint of a map read on the grid is
+        # its transpose over it.
+        self._cell = grid.lengths[0] / grid.shape[0]
+
+    def _indices(self) -> range:
+        """The step index of each analysis."""
+        return range(self._steps, self._steps * self._count + 1, self._steps)
+
+    def _value(self, x: tuple) -> tuple:
+        u, v, theta = x
+        leapfrog = self._leapfrog
+        coefficient = leapfrog.coefficient_of(self._extension(theta))
+        data = []
+        for _ in range(self._count):
+            u, v, _ = leapfrog.run(u, v, coefficient, self._steps)
+            data.append(self._readings @ u)
+        return tuple(data)
+
+    def _linearize(self, x: tuple) -> Linearization:
+        u, v, theta = x
+        leapfrog, extension = self._leapfrog, self._extension
+        readings, cell = self._readings, self._cell
+        coefficient = leapfrog.coefficient_of(extension(theta))
+        _, _, trajectory = leapfrog.run(
+            u, v, coefficient, self._steps * self._count, keep=True
+        )
+        indices = self._indices()
+        value = tuple(readings @ trajectory.displacements[k] for k in indices)
+
+        def tangent(dx: tuple) -> tuple:
+            du, dv, dtheta = dx
+            da = 2.0 * coefficient * extension(dtheta)
+            record = {k: (lambda change: readings @ change) for k in indices}
+            leapfrog.tangent(trajectory, du, dv, da, record=record)
+            return tuple(record[k] for k in indices)
+
+        def adjoint(y: tuple) -> tuple:
+            injections = {
+                k: readings.T @ np.asarray(weight) for k, weight in zip(indices, y)
+            }
+            zero = np.zeros(leapfrog.space.shape)
+            lu, lv, la = leapfrog.adjoint(trajectory, zero, zero, injections=injections)
+            gathered = extension.adjoint(2.0 * coefficient * la / cell)
+            return (lu / cell, lv / cell, gathered)
+
+        formal = LinearOperator.from_callables(
+            self._base, self.codomain, tangent, adjoint=adjoint
+        )
+        derivative = LinearOperator.from_formal_adjoint(
+            self.domain, self.codomain, formal
+        )
+        return Linearization(x, value, derivative)
+
+    def __repr__(self) -> str:
+        return f"RecordOperator({self._count} analyses of {self._steps} steps)"
