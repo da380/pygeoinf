@@ -267,6 +267,60 @@ class TestInverseOperator:
         check_traits(inverse, rng=rng)
         check_operator(inverse, rng=rng)
 
+    def test_solves_on_threads_at_once_share_one_factorization(self, rng):
+        """The matrix is extracted once however many threads make the first
+        solves: they wait for one factorization."""
+        import threading
+        import time
+
+        X = EuclideanSpace(N)
+        matrix = rng.normal(size=(N, N))
+        matrix = matrix @ matrix.T + N * np.identity(N)
+        extractions = []
+
+        def apply(x):
+            extractions.append(1)
+            time.sleep(0.001)
+            return matrix @ x
+
+        A = LinearOperator.from_callables(
+            X,
+            X,
+            apply,
+            adjoint=apply,
+            traits=Traits.SELF_ADJOINT | Traits.POSITIVE_DEFINITE,
+        )
+        inverse = CholeskySolver()(A)
+        start = threading.Barrier(4)
+        out = [None] * 4
+
+        def solve(k):
+            start.wait()
+            out[k] = inverse(np.ones(N))
+
+        threads = [threading.Thread(target=solve, args=(k,)) for k in range(4)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        assert len(extractions) == N
+        assert all(np.array_equal(out[0], x) for x in out)
+
+    def test_an_inverse_crosses_to_worker_processes(self, spd_problem, rng):
+        """Pickled as joblib ships work, before and after its factorization,
+        and the copy solves as the original does."""
+        from .conftest import joblib_cloudpickle
+
+        pickler = joblib_cloudpickle()
+        A, _, _ = spd_problem
+        inverse = CholeskySolver()(A)
+        y = A.codomain.random(rng=rng)
+        fresh = pickler.loads(pickler.dumps(inverse))
+        expected = inverse(y)
+        factored = pickler.loads(pickler.dumps(inverse))
+        for copy in (fresh, factored):
+            assert np.allclose(copy(y), expected, rtol=0.0, atol=1e-12)
+
     def test_the_inverse_inverts(self, spd_problem, rng):
         A, _, _ = spd_problem
         inverse = CholeskySolver()(A)

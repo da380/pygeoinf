@@ -1391,7 +1391,13 @@ class TestEllipsoidsOfSetsAndPoints:
     @staticmethod
     def ellipsoid(space, rng, *, scale=1.0, center=None):
         root = rng.normal(size=(space.dim, space.dim))
-        matrix = scale * (root @ root.T + space.dim * np.identity(space.dim))
+        # A symmetric matrix times the Gram matrix: the component matrix of
+        # an operator that is self-adjoint in the space's inner product.
+        matrix = (
+            scale
+            * (root @ root.T + space.dim * np.identity(space.dim))
+            @ space.gram_matrix()
+        )
         traits = Traits.SELF_ADJOINT | Traits.POSITIVE_DEFINITE
         covariance = LinearOperator.from_matrix(
             space, space, matrix, form="components", traits=traits
@@ -1461,6 +1467,72 @@ class TestEllipsoidsOfSetsAndPoints:
                 ball
                 + Polytope(space, [HalfSpace(space, space.random(rng=rng))], outer=True)
             ).outer_ellipsoid()
+
+    def test_a_sum_that_is_flat_or_too_thin_is_refused_by_name(self):
+        """Two needles that do not span the space have a sum with no
+        extent in the third direction; a sum whose squared semi-axes span
+        twelve orders has a precision and a covariance that cannot be held
+        together. Each is refused, and says which it is."""
+        space = make_dense_metric_space(3)
+        gram = space.gram_matrix()
+        # Vectors orthonormal in the space's inner product.
+        frame = np.linalg.inv(np.linalg.cholesky(gram).T)
+
+        def covariance(lengths):
+            matrix = (frame * np.asarray(lengths, float)) @ frame.T @ gram
+            return LinearOperator.from_matrix(
+                space,
+                space,
+                matrix,
+                form="components",
+                traits=Traits.SELF_ADJOINT | Traits.POSITIVE_SEMIDEFINITE,
+            )
+
+        needles = [covariance([1.0, 0.0, 0.0]), covariance([0.0, 0.5, 0.0])]
+        for criterion in ("trace", "volume"):
+            with pytest.raises(ValueError, match="The ellipsoid is flat.*no extent"):
+                sum_of_ellipsoids(space, needles, criterion=criterion)
+        with pytest.raises(ValueError, match="too thin to hold.*ratio of 1e\\+12"):
+            sum_of_ellipsoids(space, [covariance([1.0, 0.3, 1e-12])])
+
+    def test_the_bound_is_held_as_inverses_and_widened_for_its_rounding(self):
+        """The precision and the covariance of the sum's ellipsoid invert
+        one another to rounding, and the ellipsoid is the one of the
+        weights, wider by a few units in the last place times the spread
+        of its squared semi-axes: nothing at a spread of ten, a part in a
+        million at a spread of a hundred million."""
+        space = make_dense_metric_space(3)
+        gram = space.gram_matrix()
+        frame = np.linalg.inv(np.linalg.cholesky(gram).T)
+        eps = np.finfo(float).eps
+        for spread in (1e1, 1e8):
+            lengths = np.array([1.0, 0.3, 1.0 / spread])
+            matrix = (frame * lengths) @ frame.T @ gram
+            bound = sum_of_ellipsoids(
+                space,
+                [
+                    LinearOperator.from_matrix(
+                        space,
+                        space,
+                        matrix,
+                        form="components",
+                        traits=Traits.SELF_ADJOINT | Traits.POSITIVE_DEFINITE,
+                    )
+                ],
+            )
+            held = self.components(space, bound)
+            precision = np.column_stack(
+                [
+                    space.to_components(bound.precision(space.basis_vector(j)))
+                    for j in range(3)
+                ]
+            )
+            assert np.allclose(
+                precision @ held, np.identity(3), atol=1e3 * eps * spread
+            )
+            widening = np.trace(held) / np.trace(matrix)
+            assert 1.0 < widening <= 1.0 + 200.0 * eps * spread
+            assert widening >= 1.0 + 100.0 * eps * spread
 
     def test_the_largest_ellipsoid_in_a_box_and_in_a_random_polytope(self, rng):
         space = EuclideanSpace(3)

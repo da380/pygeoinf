@@ -45,6 +45,7 @@ from .convex import (
     Polytope,
     _LevelSupport,
     _project_by_support,
+    _ROUNDING,
     sum_of_ellipsoids,
 )
 from .sets import SublevelSet, Subset
@@ -2265,6 +2266,11 @@ class Primal(Algorithm):
         )
 
 
+class _NoCommonModel(ValueError):
+    """The weighted sum of two quadratic constraints exceeds one at its
+    minimum: no model satisfies both, and the feasible set is empty."""
+
+
 class SProcedure(Algorithm):
     """An outer ellipsoid on two quadratic sets, by weighting the two constraints.
 
@@ -2291,14 +2297,37 @@ class SProcedure(Algorithm):
     what makes this tighter than the Minkowski sum a linear certificate
     gives.
 
-    The certificate is exact arithmetic; the ellipsoid is computed. Before
-    it is returned it is checked against the set's support along its
-    longest and its shortest principal axis, both ways: a point of the set
-    attains each value, found by :class:`Primal` in this instance's
-    formalism with its solver, and the ellipsoid must reach it. One that
-    falls short by no more than a millionth of its half-width there is
-    inflated about its center to cover it, which accounts for the solves'
-    rounding; one that falls short by more is refused.
+    The certificate is exact arithmetic; the ellipsoid is computed, and its
+    size is taken from the model the solve returned and not from the one it
+    stands for. With ``F`` the weighted sum, ``X`` its quadratic part and
+    ``m̂`` the computed estimate, ``F(m) == F(m̂) + 2 (g, m − m̂) +
+    (X (m − m̂), m − m̂)`` for every model, with ``g`` half the gradient
+    of ``F`` at ``m̂``, which would vanish at the exact minimizer. A
+    feasible model has ``F(m) <= 1``, so it lies within
+
+    .. code-block:: text
+
+        |g|_X + sqrt(|g|_X² + 1 − F(m̂)),      |g|_X² == (g, X⁻¹ g),
+
+    of ``m̂`` in the norm of ``X``, whatever the error of the solve.
+    ``F(m̂)`` is evaluated as its two squares, so that nothing cancels
+    when one set is narrow beside the other or the two barely meet, and
+    each quantity is widened by an allowance for the rounding of its own
+    evaluation, a few units in the last place of the terms that enter it,
+    as is the radius for the rounding of the center and of the shape's
+    spectrum. A set whose ``1 − F(m̂)`` is within that allowance of zero
+    is refused: the two sets meet in less than the arithmetic resolves.
+
+    What this does not cover is an error in the shape ``T C_θ T*`` beyond
+    rounding, as from an iterative solver's tolerance or the data-space
+    formalism's cancellation. Against that the ellipsoid is compared with
+    the set's support along its longest and its shortest principal axis,
+    both ways: a point of the set attains each value, found by
+    :class:`Primal` in this instance's formalism with its solver, and the
+    ellipsoid must reach it. One that falls short by no more than a
+    millionth of its half-width there is inflated about its center to
+    cover it; one that falls short by more is refused. This is a check in
+    four directions and not a certificate in the rest.
     """
 
     name = "s_procedure"
@@ -2372,8 +2401,10 @@ class SProcedure(Algorithm):
 
         Raises:
             ValueError: if the set is empty, the criterion is unknown, the
-                ellipsoid is flat, or it falls short of the set's support by
-                more than its solves account for.
+                ellipsoid is flat or too thin for a precision and a
+                covariance to be held together, the two sets meet in less
+                than the arithmetic resolves, or the ellipsoid falls short
+                of the set's support by more than rounding.
         """
         from ..parallel import parallel_map
 
@@ -2400,13 +2431,13 @@ class SProcedure(Algorithm):
         )
         rhs = family.right_hand_side(shifted)
         pulls = [T.adjoint(space.basis_vector(j)) for j in range(space.dim)]
+        P = structure.noise_precision()
+        prior_precision = structure.prior_precision()
         if self._formalism == "data_space":
             images = [C(c) for c in pulls]
             columns_rhs = [A(image) for image in images]
         else:
             columns_rhs = pulls
-            P = structure.noise_precision()
-            data_term = float(data_space.inner_product(P(shifted), shifted))
 
         # The natural scale of γ: where the two terms of the family balance,
         # on the data, which both formalisms share; on a model-space probe
@@ -2456,12 +2487,12 @@ class SProcedure(Algorithm):
                 gamma, rhs, x0=warm["center"] if near else None
             ).solution
             offset = family.model_from(center)
-            if self._formalism == "data_space":
-                residual = theta * float(data_space.inner_product(center, shifted))
-            else:
-                residual = (1.0 - theta) * (
-                    data_term - float(model_space.inner_product(rhs, center))
-                )
+            # The weighted sum at the damped estimate, as its two terms: each
+            # is a square, so nothing cancels however the two sets compare.
+            misfit = data_space.subtract(A(offset), shifted)
+            residual = theta * float(
+                model_space.inner_product(prior_precision(offset), offset)
+            ) + float(data_space.inner_product(P(misfit), misfit)) / (1.0 + gamma)
             previous = warm["columns"] if near else [None] * space.dim
 
             def column_solve(j: int) -> Any:
@@ -2502,32 +2533,48 @@ class SProcedure(Algorithm):
             max_iterations=self._max_iterations,
         )
         theta, residual, offset, shape = pieces(x)
-        budget = 1.0 - residual
-        if budget <= 0.0:
+        if not np.isfinite(residual) or not np.all(np.isfinite(shape)):
             raise ValueError(
-                "No model satisfies both constraints: the weighted sum's "
-                f"minimum is {residual:.4g} against 1."
+                "The S-procedure ellipsoid could not be formed: the weighted "
+                "sum or the shape at the chosen weight is not finite."
             )
         lengths, axes = _metric_spectrum(space, shape)
         if not lengths[0] > _RANK_RTOL * max(float(lengths[-1]), 0.0):
             raise ValueError(self._shortfall_message("is flat or indefinite"))
-        center = T(model_space.add(a, offset))
+        estimate = model_space.add(a, offset)
+        center = T(estimate)
+        budget = self._enclosing_budget(
+            feasible, family, float(np.exp(x)), estimate, center, lengths
+        )
         budget, checked, inflation = self._checked_budget(
             feasible, center, budget, lengths, axes, n_jobs=n_jobs
         )
         traits = Traits.SELF_ADJOINT | Traits.POSITIVE_DEFINITE
         # S == V Λ Vᵀ G and S⁻¹ == V Λ⁻¹ Vᵀ G with Vᵀ G V == I.
-        inverse = (axes / lengths) @ axes.T @ space.gram_matrix()
-        ellipsoid = Ellipsoid(
-            space,
-            LinearOperator.from_matrix(
-                space, space, inverse / budget, form="components", traits=traits
-            ),
-            center=center,
-            covariance=LinearOperator.from_matrix(
-                space, space, budget * shape, form="components", traits=traits
-            ),
-        )
+        # Both from the one spectrum, so that they are inverses to rounding.
+        gram = space.gram_matrix()
+        inverse = (axes / lengths) @ axes.T @ gram
+        shape = (axes * lengths) @ axes.T @ gram
+        try:
+            ellipsoid = Ellipsoid(
+                space,
+                LinearOperator.from_matrix(
+                    space, space, inverse / budget, form="components", traits=traits
+                ),
+                center=center,
+                covariance=LinearOperator.from_matrix(
+                    space, space, budget * shape, form="components", traits=traits
+                ),
+            )
+        except ValueError as error:
+            raise ValueError(
+                self._shortfall_message(
+                    "is too thin to hold: its squared semi-axes span a ratio "
+                    f"of {float(lengths[-1] / lengths[0]):.3g}, and its "
+                    "precision and covariance, each rounded, no longer invert "
+                    "one another to the accuracy an ellipsoid asks"
+                )
+            ) from error
         message = f"checked against the support in {checked} directions"
         if inflation > 1.0:
             message += f", inflated by {inflation - 1.0:.2g} to cover it"
@@ -2553,6 +2600,140 @@ class SProcedure(Algorithm):
             "the family may need a tighter solver."
         )
         return f"The S-procedure ellipsoid {what}. {advice}"
+
+    def _enclosing_budget(
+        self,
+        feasible: "FeasiblePropertySet",
+        family: _QuadraticFamily,
+        gamma: float,
+        estimate: Any,
+        center: Any,
+        lengths: np.ndarray,
+        /,
+    ) -> float:
+        """The squared radius, in the shape's norm, of an ellipsoid about a computed center that holds the set.
+
+        With ``F`` the weighted sum, ``X`` its quadratic part and ``m̂`` any
+        model, ``F(m) == F(m̂) + 2 (g, m − m̂) + (X (m − m̂), m − m̂)`` with
+        ``g`` half the gradient of ``F`` at ``m̂``. A feasible ``m`` has
+        ``F(m) <= 1``, so ``ρ² == (X (m − m̂), m − m̂)`` obeys
+        ``ρ² <= 1 − F(m̂) + 2 |g|_X ρ`` with ``|g|_X² == (g, X⁻¹ g)``, and
+
+        .. code-block:: text
+
+            ρ <= |g|_X + sqrt(|g|_X² + 1 − F(m̂)).
+
+        This holds for the model the solve returned, whatever its error,
+        and both ``F(m̂)`` and ``g`` are evaluated at it: the level as its
+        two squares, the gradient as the sum whose vanishing defines the
+        exact minimizer. Each is then widened by an allowance for the
+        rounding of its own evaluation, :data:`_ROUNDING` units in the last
+        place of the terms that enter it, and the radius by the rounding of
+        the center and of the shape's spectrum.
+
+        Raises:
+            ValueError: if a term is not finite; if the weighted sum is
+                above one at every model, when the two sets share none; or
+                if at the estimate it is within its rounding of one, where
+                the sets meet in less than the arithmetic tells from
+                nothing.
+        """
+        structure = feasible.structure
+        model_space, data_space = structure.model_space, structure.data_space
+        A = structure.forward
+        P, Q = structure.noise_precision(), structure.prior_precision()
+        a, b = structure.prior_center(), structure.noise_center()
+        observed = structure.observed(feasible.data)
+        theta, rest = gamma / (1.0 + gamma), 1.0 / (1.0 + gamma)
+        unit = _ROUNDING * float(np.finfo(float).eps)
+
+        def prior_norm(vector: Any) -> float:
+            return float(
+                np.sqrt(max(model_space.inner_product(Q(vector), vector), 0.0))
+            )
+
+        def noise_norm(vector: Any) -> float:
+            return float(np.sqrt(max(data_space.inner_product(P(vector), vector), 0.0)))
+
+        relative = model_space.subtract(estimate, a)
+        predicted = A(estimate)
+        # A m̂ − (d − b): minus the error the estimate would need, about
+        # the noise set's center.
+        misfit = data_space.add(data_space.subtract(predicted, observed), b)
+        weighted_relative, weighted_misfit = Q(relative), P(misfit)
+        prior_level = float(model_space.inner_product(weighted_relative, relative))
+        noise_level = float(data_space.inner_product(weighted_misfit, misfit))
+        level = theta * prior_level + rest * noise_level
+        gradient = model_space.add(
+            model_space.scale(theta, weighted_relative),
+            model_space.scale(rest, A.adjoint(weighted_misfit)),
+        )
+        if self._formalism == "model_space":
+            # X == M(γ) / (1 + γ).
+            solved = family.solve(gamma, gradient).solution
+            steepness = (1.0 + gamma) * float(
+                model_space.inner_product(gradient, solved)
+            )
+        else:
+            # X >= θ C⁻¹, so (g, X⁻¹ g) <= (g, C g) / θ: no solve, and no
+            # difference to cancel.
+            steepness = (
+                float(
+                    model_space.inner_product(
+                        gradient, structure.prior_covariance()(gradient)
+                    )
+                )
+                / theta
+            )
+        # The rounding of the two differences, each relative to what was
+        # subtracted, in the norm its square is taken in.
+        slip_prior = unit * (prior_norm(estimate) + prior_norm(a))
+        slip_noise = unit * (
+            noise_norm(predicted) + noise_norm(observed) + noise_norm(b)
+        )
+        root_prior = float(np.sqrt(max(prior_level, 0.0)))
+        root_noise = float(np.sqrt(max(noise_level, 0.0)))
+        allowance = (
+            theta * (2.0 * root_prior * slip_prior + slip_prior**2)
+            + rest * (2.0 * root_noise * slip_noise + slip_noise**2)
+            + unit * (1.0 + abs(level))
+        )
+        # The gradient's own rounding: its two terms, each bounded in the
+        # norm of X⁻¹ by the root of its share of the level, and the two
+        # differences' slips carried through them.
+        steep = float(np.sqrt(max(steepness, 0.0))) + (
+            np.sqrt(theta) * (unit * root_prior + slip_prior)
+            + np.sqrt(rest) * (unit * root_noise + slip_noise)
+        )
+        slack = 1.0 - level
+        if not (np.isfinite(level) and np.isfinite(steep) and np.isfinite(allowance)):
+            raise ValueError(
+                "The S-procedure ellipsoid could not be certified: the "
+                "weighted sum at its center, or its gradient there, is not "
+                "finite."
+            )
+        # F(m) >= F(m̂) − |g|_X² for every model, so this is no model at all.
+        if slack + allowance + steep**2 < 0.0:
+            raise _NoCommonModel(
+                "No model satisfies both constraints: the weighted sum's "
+                f"minimum is {level:.9g} against 1."
+            )
+        if slack <= allowance:
+            raise ValueError(
+                "The S-procedure ellipsoid could not be certified: the "
+                f"weighted sum at its center is within {allowance:.2g} of 1, "
+                "which is the rounding of its own evaluation. The two sets "
+                "meet in less than the arithmetic tells from nothing."
+            )
+        radius = steep + float(np.sqrt(steep**2 + slack + allowance))
+        # The center is the image of the estimate, rounded: its slip in the
+        # shape's norm is at most its length over the shortest semi-axis.
+        # The spectrum is that of a computed matrix: an eigenvalue is known
+        # to a unit in the last place of the largest.
+        space = feasible.domain
+        radius += unit * float(space.norm(center)) / float(np.sqrt(lengths[0]))
+        radius *= 1.0 + unit * float(lengths[-1] / lengths[0])
+        return radius**2
 
     def _checked_budget(
         self,
@@ -2781,10 +2962,10 @@ class Dual(Algorithm):
     fallen: a ray ``r`` in the data space along which the cost falls at a
     negative rate, ``(r, d) + h_prior(−A* r) + h_noise(−r) < 0``, which no
     model of the prior with an error in the noise set allows. The rays
-    tried are the first step and, for a run that stops at its budget, the
-    displacement of the run and the last descent direction; a run that
-    stops at its budget without such a ray reports itself not converged,
-    whatever its value.
+    tried are the first step, the displacement of the run and the last
+    descent direction, the last two whether the run converged or stopped
+    at its budget; a run that stops at its budget without such a ray
+    reports itself not converged, whatever its value.
     """
 
     name = "dual"
@@ -2994,21 +3175,22 @@ class Dual(Algorithm):
             structure, data, cost, self._start_for(feasible, direction)
         )
         result = self._minimizer(weight=weight).minimize(cost, start)
-        if not result.converged:
-            # Any ray certifies by the sign of the cost's rate along it; the
-            # run's displacement and its last descent direction are where an
-            # unbounded cost is falling.
-            rays = [
-                data_space.subtract(result.minimizer, start),
-                data_space.negative(cost.gradient(result.minimizer)),
-            ]
-            if any(_empty_along(structure, data, ray) for ray in rays):
-                raise _Unbounded(
-                    f"The dual fell to {result.value:.3g} along a ray on which "
-                    "its cost decreases without bound: no model lies both "
-                    "inside the prior set and within the noise set of the "
-                    "data, so the feasible set is empty."
-                )
+        # Any ray certifies by the sign of the cost's rate along it; the
+        # run's displacement and its last descent direction are where an
+        # unbounded cost is falling. They are tried for a run that reports
+        # convergence too: a bundle can stop at a kink that hides the
+        # descent, and an unbounded cost then looks like a finite minimum.
+        rays = [
+            data_space.subtract(result.minimizer, start),
+            data_space.negative(cost.gradient(result.minimizer)),
+        ]
+        if any(_empty_along(structure, data, ray) for ray in rays):
+            raise _Unbounded(
+                f"The dual fell to {result.value:.3g} along a ray on which "
+                "its cost decreases without bound: no model lies both "
+                "inside the prior set and within the noise set of the "
+                "data, so the feasible set is empty."
+            )
         certificate = result.minimizer
         memo = feasible.cached(("dual", "warm", threading.get_ident()), dict)
         memo["last"] = certificate
@@ -3197,6 +3379,16 @@ class Distance(Algorithm):
     direction, the certificate of exclusion. The level reported is the
     prior's when inside and infinite when outside: this algorithm has no
     fitting model to measure.
+
+    The support values and contact points are themselves the results of
+    solves with a tolerance, and a contact point falls short of attaining
+    its support value by more than the value is in error. The cuts the
+    minimizer is given are therefore not exact, and a gap finer than they
+    are cannot be reached: the default minimizer asks for a relative gap of
+    ``1e-8``, and stops, without reporting convergence, once the value has
+    not moved by that over thirty iterations. The distance is then good to
+    a few parts in ``1e5``, far finer than a decision between inside and
+    outside needs unless the point lies that close to the boundary.
     """
 
     name = "distance"
@@ -3207,8 +3399,9 @@ class Distance(Algorithm):
         Args:
             tolerance: the distance under which a point counts as inside,
                 relative to the larger of its norm and its projection's.
-            method: the minimizer of the projection dual; a proximal bundle
-                method by default.
+            method: the minimizer of the projection dual; by default a
+                proximal bundle method with a relative gap of ``1e-8``
+                that stops after thirty iterations without progress.
         """
         self._tolerance = tolerance
         self._method = method
@@ -3230,9 +3423,12 @@ class Distance(Algorithm):
         oracle = ConvexSet.from_support_function(
             space, feasible.support, maximizer=feasible.support_maximizer
         )
-        nearest, distance, result = _project_by_support(
-            oracle, value, method=self._method
-        )
+        method = self._method
+        if method is None:
+            from ..numerics.convex import ProximalBundleMethod
+
+            method = ProximalBundleMethod(tolerance=1e-8, max_iterations=500, stall=30)
+        nearest, distance, result = _project_by_support(oracle, value, method=method)
         inside = distance <= self._tolerance * max(
             space.norm(value), space.norm(nearest)
         )

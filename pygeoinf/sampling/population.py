@@ -10,8 +10,9 @@ Two geometries on measures, two ways of running a move, each a
   :class:`~pygeoinf.sampling.results.SampledPosterior`.
 * :class:`SMC` moves a population of particles along the tempering path
   ``exp(-beta Phi)`` from the prior, reweighting at each stage (the
-  Fisher-Rao side, and the one route to the evidence), resampling, and
-  mutating with the move's kernel built for the new ``beta``. It returns a
+  Fisher-Rao side, and the one route to the evidence), resampling
+  (:func:`systematic`), and mutating with the move's kernel built for the
+  new ``beta``. It returns a
   :class:`~pygeoinf.sampling.results.WeightedEnsemble`.
 
 A sampler is what a
@@ -50,7 +51,7 @@ from .corrections import Kernel, Step
 from .results import Chain, SampledPosterior, WeightedEnsemble
 from .target import State, Target
 
-__all__ = ["Chains", "SMC", "Sampler", "StepSizeAdaptation"]
+__all__ = ["Chains", "SMC", "Sampler", "StepSizeAdaptation", "systematic"]
 
 _NEAR_THE_MAXIMUM = 0.9
 """The share of its largest step at which an adapted step is warned of: a step
@@ -537,8 +538,13 @@ class SMC(Sampler):
     the number of particles in the preconditioner, singular to the prior;
     so the mutation runs at its own fixed step, which should suit the
     posterior, where the path ends: the earlier stages, being wider, accept
-    more often. The path starts from the prior, so the target's reference
-    must be the prior.
+    more often. Whether it does is read off the result's
+    :attr:`~pygeoinf.sampling.results.WeightedEnsemble.acceptance_rates`,
+    the fraction of each stage's mutation steps that were accepted: a rate
+    near zero at the last stages is a step too long, which leaves the
+    copies that resampling made as copies. The path starts from the prior,
+    so the target's reference must be the prior; the population it starts
+    with is drawn from the prior, or given to the call as ``start=``.
 
     Args:
         mutation: what moves each particle: a
@@ -599,7 +605,7 @@ class SMC(Sampler):
         target: Target,
         /,
         *,
-        start: Any = None,
+        start: Sequence[Any] | None = None,
         record: Operator | None = None,
         record_names: Sequence[str] | None = None,
     ) -> WeightedEnsemble:
@@ -608,23 +614,38 @@ class SMC(Sampler):
         Args:
             target: the target at the end of the path, whose reference must
                 be the prior.
-            start: not offered: the path starts from the prior.
+            start: the population the path starts with, in place of draws
+                of the prior: a sequence of positions in the target's model
+                space, one for each particle. Where a chain's start is
+                anywhere the caller likes, a population's is an assertion:
+                that the positions are draws of the prior the target is
+                relative to, or stand for it as a filter's forecast members
+                stand for the forecast. The weights and the normalizer are
+                right as far as that holds, and nothing here can check it.
+                The positions are copied, and the ones given are left as
+                they were. The prior's own draws if omitted.
             record: not offered: a population keeps no trace; push the
                 ensemble forward instead.
             record_names: not offered, as for *record*.
 
         Returns:
             The weighted ensemble, with the estimate of ``log Z`` as its
-            normalizer.
+            normalizer and each stage's acceptance rate.
 
         Raises:
             ValueError: if the target's reference is not the prior, or
-                follows the state, or a start or a record is given.
+                follows the state, or a record is given; if a start
+                population has another number of positions than the sampler
+                has particles, or a position that is not an array of the
+                shape the model space's vectors have, where they are
+                arrays; if the potential of a particle is not a number, or
+                is minus infinity; or if every particle has a likelihood of
+                zero.
+            TypeError: if the start is a measure, or not a sequence.
         """
-        if start is not None or record is not None or record_names is not None:
+        if record is not None or record_names is not None:
             raise ValueError(
-                "Tempering starts from the prior and keeps no trace; push the "
-                "ensemble forward for a property."
+                "Tempering keeps no trace; push the ensemble forward for a property."
             )
         if target.reference.rank != 0 or target.is_local or target.is_mixture:
             raise ValueError(
@@ -637,7 +658,14 @@ class SMC(Sampler):
         count = self._particles
         temperature = target.temperature
         prior = target.prior
-        positions = prior.samples(count, rng=rng.spawn(1)[0], n_jobs=n_jobs)
+        # The stream of the population's draws is taken whether or not they
+        # are drawn, so that a run from a start population is the run from a
+        # prior whose draws are those positions.
+        stream = rng.spawn(1)[0]
+        if start is None:
+            positions = prior.samples(count, rng=stream, n_jobs=n_jobs)
+        else:
+            positions = _population(start, count, target.model_space)
         potentials = np.array(
             parallel_map(
                 lambda x: target.potential(State(x)), positions, n_jobs=n_jobs
@@ -649,7 +677,26 @@ class SMC(Sampler):
         log_weights = np.zeros(count)
         temperatures = []
         effective = []
+        acceptance = []
         while beta < 1.0:
+            unweighable = np.flatnonzero(np.isnan(potentials) | (potentials == -np.inf))
+            if unweighable.size:
+                first = int(unweighable[0])
+                raise ValueError(
+                    f"At beta = {beta:g}, {unweighable.size} of the {count} "
+                    "particles have a potential that is not a number, or is "
+                    f"minus infinity; the first is particle {first}, with "
+                    f"{potentials[first]:g}. A potential is finite, or plus "
+                    "infinity where the likelihood is zero, and nothing else "
+                    "can be given a weight."
+                )
+            if np.all(potentials == np.inf):
+                raise ValueError(
+                    "Every particle has a likelihood of zero, a potential of "
+                    "plus infinity: no power of the likelihood leaves any of "
+                    "them a weight, and the path has no next step. The "
+                    "population lies where the target puts nothing."
+                )
             scaled = potentials / temperature
             delta = self._next_step(log_weights, scaled, 1.0 - beta)
             updated = log_weights - _times(delta, scaled)
@@ -659,7 +706,7 @@ class SMC(Sampler):
             weights /= weights.sum()
             effective.append(1.0 / float(np.sum(weights**2)))
             temperatures.append(beta)
-            chosen = _systematic(weights, rng)
+            chosen = systematic(weights, rng=rng)
             positions = [positions[i] for i in chosen]
             log_weights = np.zeros(count)
             kernel = mutation.with_target(target.with_temperature(temperature / beta))
@@ -669,8 +716,10 @@ class SMC(Sampler):
                 list(zip(positions, streams)),
                 n_jobs=n_jobs,
             )
-            positions = [position for position, _ in moved]
-            potentials = np.array([value for _, value in moved], dtype=float)
+            positions = [position for position, _, _ in moved]
+            potentials = np.array([value for _, value, _ in moved], dtype=float)
+            accepted = sum(steps for _, _, steps in moved)
+            acceptance.append(accepted / (count * self._mutation_steps))
         return WeightedEnsemble(
             prior,
             target.log_density_against_prior(),
@@ -679,6 +728,7 @@ class SMC(Sampler):
             log_normalizer=Estimate(float(log_z), float("nan"), count),
             temperatures=np.array(temperatures),
             effective_sizes=np.array(effective),
+            acceptance_rates=np.array(acceptance),
         )
 
     def _next_step(
@@ -713,12 +763,65 @@ class SMC(Sampler):
 
 def _mutate(
     kernel: Kernel, position: Any, rng: Generator, steps: int
-) -> tuple[Any, float]:
-    """A particle moved by a kernel, and its potential where it lands."""
+) -> tuple[Any, float, int]:
+    """A particle moved by a kernel, its potential where it lands, and how
+    many of the steps the kernel reported as accepted."""
     state = kernel.initial_state(position, rng=rng)
+    accepted = 0
     for _ in range(steps):
-        state = kernel.step(state, rng=rng).state
-    return state.position, kernel.target.potential(state)
+        step = kernel.step(state, rng=rng)
+        state = step.state
+        accepted += bool(step.info.accepted)
+    return state.position, kernel.target.potential(state), accepted
+
+
+def _population(start: Any, count: int, space: Any, /) -> list[Any]:
+    """Copies of the positions of a start population.
+
+    A position of another space is told where the space's vectors are
+    arrays, by its shape; a space of other vectors takes what it is given.
+
+    Raises:
+        TypeError: for a measure, or anything else that is not a sequence
+            of positions.
+        ValueError: for another number of positions than *count*, or a
+            position that is not an array of the shape the space's vectors
+            have.
+    """
+    if isinstance(start, ProbabilityMeasure):
+        raise TypeError(
+            "A population starts from positions, one for each particle, and "
+            f"a {type(start).__name__} was given: pass its draws, "
+            f"start=measure.samples({count}, rng=...)."
+        )
+    try:
+        positions = list(start)
+    except TypeError:
+        raise TypeError(
+            "A start population is a sequence of positions, one for each "
+            f"particle; got a {type(start).__name__}."
+        ) from None
+    if len(positions) != count:
+        raise ValueError(
+            f"The sampler moves {count} particles and the start population "
+            f"has {len(positions)} positions: give one for each particle."
+        )
+    vector = space.zero()
+    if isinstance(vector, np.ndarray):
+        for index, position in enumerate(positions):
+            if isinstance(position, np.ndarray) and position.shape == vector.shape:
+                continue
+            given = (
+                f"an array of shape {position.shape}"
+                if isinstance(position, np.ndarray)
+                else f"a {type(position).__name__}"
+            )
+            raise ValueError(
+                f"Position {index} of the start population is {given}, and a "
+                f"vector of the target's model space, {space!r}, is an array "
+                f"of shape {vector.shape}."
+            )
+    return [space.copy(position) for position in positions]
 
 
 def _times(delta: float, values: np.ndarray, /) -> np.ndarray:
@@ -735,9 +838,35 @@ def _logsumexp(values: np.ndarray, /) -> float:
     return top + float(np.log(np.sum(np.exp(finite - top))))
 
 
-def _systematic(weights: np.ndarray, rng: Generator, /) -> np.ndarray:
-    """Systematic resampling: the indices of ``len(weights)`` draws."""
+def systematic(weights: np.ndarray, /, *, rng: Generator | None = None) -> np.ndarray:
+    """Systematic resampling: which of ``N`` weighted items stand for them
+    as ``N`` equally weighted ones.
+
+    The unit interval is cut into the items' weights, laid end to end, and
+    read at the ``N`` evenly spaced points ``(u + k) / N``, with ``u`` one
+    uniform draw: item ``i`` is taken once for each point that falls in its
+    stretch. An item of weight ``w`` is therefore taken ``floor(N w)`` or
+    ``ceil(N w)`` times, and ``N w`` times in expectation, so the equally
+    weighted items stand for the same law as the weighted ones. The one
+    uniform draw is all the randomness: the counts of two items are not
+    independent, and the indices come out sorted.
+
+    Args:
+        weights: the items' weights, a one-dimensional array of
+            non-negative numbers that sum to one. They are used as given
+            and not checked.
+        rng: the generator the one uniform draw is taken from.
+
+    Returns:
+        The indices of the items taken, ``N`` integers in ascending order,
+        an item's index appearing as many times as the item is taken.
+    """
     count = weights.size
-    points = (rng.random() + np.arange(count)) / count
+    points = (resolve_rng(rng).random() + np.arange(count)) / count
     indices = np.searchsorted(np.cumsum(weights), points)
     return np.minimum(indices, count - 1)
+
+
+def _systematic(weights: np.ndarray, rng: Generator, /) -> np.ndarray:
+    """:func:`systematic`, with the generator by position."""
+    return systematic(weights, rng=rng)

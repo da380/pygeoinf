@@ -429,6 +429,11 @@ class WeightedEnsemble(AbsolutelyContinuousMeasure):
         log_normalizer: the estimate of ``log Z``.
         temperatures: the inverse temperatures ``beta`` the path stopped at.
         effective_sizes: the effective sample size before each resampling.
+        acceptance_rates: the fraction of the mutation steps accepted at
+            each stage, for an ensemble that a run with moves returned.
+
+    Raises:
+        ValueError: for acceptance rates that are not one for each stage.
     """
 
     def __init__(
@@ -442,12 +447,22 @@ class WeightedEnsemble(AbsolutelyContinuousMeasure):
         log_normalizer: Estimate,
         temperatures: np.ndarray,
         effective_sizes: np.ndarray,
+        acceptance_rates: np.ndarray | None = None,
     ) -> None:
         super().__init__(prior, relative_log_density, log_normalizer=log_normalizer)
         self._particles = tuple(particles)
         self._log_weights = np.asarray(log_weights, dtype=float)
         self._temperatures = np.asarray(temperatures, dtype=float)
         self._effective_sizes = np.asarray(effective_sizes, dtype=float)
+        self._acceptance_rates: np.ndarray | None = None
+        if acceptance_rates is not None:
+            rates = np.array(acceptance_rates, dtype=float)
+            if rates.shape != self._temperatures.shape:
+                raise ValueError(
+                    f"A path of {self._temperatures.size} stages has that many "
+                    f"acceptance rates; got an array of shape {rates.shape}."
+                )
+            self._acceptance_rates = rates
 
     @property
     def particles(self) -> tuple:
@@ -474,6 +489,25 @@ class WeightedEnsemble(AbsolutelyContinuousMeasure):
     def effective_sizes(self) -> np.ndarray:
         """The effective sample size at each stage, before resampling."""
         return self._effective_sizes.copy()
+
+    @property
+    def acceptance_rates(self) -> np.ndarray | None:
+        """The fraction of the mutation steps accepted at each stage, over
+        all the particles and every step each took there; ``None`` for an
+        ensemble that did not come from a run with moves.
+
+        A step counts as its kernel reports it: a proposal accepted or not;
+        a Gibbs sweep, as accepted when any of its blocks moved; and a
+        kernel that corrects nothing, which has no proposal to refuse, as
+        accepted every time, a rate of one. The rates are of whole steps,
+        where :attr:`SampledPosterior.acceptance_rate` is a mean of
+        acceptance probabilities. A rate near zero at the last stages is a
+        mutation step too long for the posterior: the particles are then
+        the few that resampling copied.
+        """
+        if self._acceptance_rates is None:
+            return None
+        return self._acceptance_rates.copy()
 
     def fitted_reference(
         self,

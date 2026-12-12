@@ -16,9 +16,11 @@ from pygeoinf.testing import (
 from pygeoinf.traits import Traits
 
 from .conftest import (
+    DenseMetricSpace,
     WeightedSpace,
     make_dense_metric_space,
     make_weighted_space,
+    spd_matrix,
 )
 
 SPACES = {
@@ -78,6 +80,58 @@ class TestIdentityFailureIsCaught:
             AssertionError, match="structurally identical spaces are equal"
         ):
             check_space(build(), rng=rng, rebuild=build)
+
+
+class TestTheSpaceChecksAreTheSameInAnyUnits:
+    """``check_space`` and ``check_coordinates`` hold every comparison to a
+    tolerance relative to what is compared, with no absolute floor. A space
+    whose vectors are ``1e8`` or ``1e16`` times smaller is then the same
+    check: a correct space passes, and a defect of one part in a million
+    fails, where a floor of ``1e-12`` would wave it through."""
+
+    UNITS = (1.0, 1e-8, 1e-16)
+
+    @staticmethod
+    def probes(space, unit):
+        """A measure whose draws are of size *unit*."""
+        from pygeoinf.probability import GaussianMeasure
+
+        return GaussianMeasure.from_covariance_matrix(
+            space,
+            unit**2 * spd_matrix(np.random.default_rng(1), space.dim),
+            form="galerkin",
+        )
+
+    @pytest.mark.parametrize("unit", UNITS)
+    def test_a_correct_space_passes(self, unit):
+        """Its negation goes through the metric and back, as a transform
+        would, and rounds: ``x + (-x)`` is not exactly zero, and the
+        comparison with zero is held to the size of ``x``, not to its own
+        vanishing size."""
+
+        class RoundingNegation(DenseMetricSpace):
+            def negative(self, x):
+                return -self.solve_gram(self.apply_gram(x))
+
+        space = RoundingNegation(make_dense_metric_space(3).gram_matrix())
+        x = space.random(rng=np.random.default_rng(0))
+        assert space.norm(space.add(x, space.negative(x))) > 0.0
+        measure = self.probes(space, unit)
+        rng = np.random.default_rng(2)
+        check_space(space, rng=rng, measure=measure)
+        check_coordinates(space, rng=rng, measure=measure)
+
+    @pytest.mark.parametrize("unit", UNITS)
+    def test_a_wrong_scaling_fails(self, unit):
+        class WrongScaling(DenseMetricSpace):
+            def scale(self, a, x):
+                return (1.0 + 1e-6) * a * x
+
+        space = WrongScaling(make_dense_metric_space(3).gram_matrix())
+        with pytest.raises(AssertionError, match="Axiom failed"):
+            check_space(
+                space, rng=np.random.default_rng(2), measure=self.probes(space, unit)
+            )
 
 
 class TestMetric:
@@ -190,6 +244,34 @@ class TestWhiteNoise:
                 samples=20000,
                 rtol=0.06,
             )
+
+    def test_the_verdict_is_the_same_in_any_units_of_length(self):
+        """Lengths in other units scale the metric, and the allowance, a
+        fraction of ``sqrt((u, u) (v, v))`` with no absolute part, scales
+        with it: a sound white noise passes, one of half the variance and
+        one about a mean half a standard deviation along the first basis
+        vector fail, and the defect, a ratio, is the same number."""
+
+        class Halved(WeightedSpace):
+            def white_noise(self, *, rng=None):
+                return super().white_noise(rng=rng) / np.sqrt(2.0)
+
+        class Offset(WeightedSpace):
+            def white_noise(self, *, rng=None):
+                first = self.basis_vector(0)
+                return super().white_noise(rng=rng) + 0.5 * first / self.norm(first)
+
+        defects = {}
+        for unit in (1.0, 1e-8, 1e-16):
+            metric = unit**2 * np.array([1.0, 4.0, 9.0])
+            defects[unit] = check_white_noise(
+                WeightedSpace(metric), rng=np.random.default_rng(3)
+            ).worst
+            for wrong in (Halved, Offset):
+                with pytest.raises(AssertionError, match="identity covariance"):
+                    check_white_noise(wrong(metric), rng=np.random.default_rng(3))
+        assert defects[1e-8] == pytest.approx(defects[1.0], rel=1e-6)
+        assert defects[1e-16] == pytest.approx(defects[1.0], rel=1e-6)
 
     def test_random_is_not_advertised_as_white_noise(self, rng):
         """random() draws standard normal components and makes no claim."""

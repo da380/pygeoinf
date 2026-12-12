@@ -74,7 +74,7 @@ failing test rather than a surprise later.
 | 30 | `feasible_set` | the third kind of answer: what the data cannot rule out, under a prior measure hardened into a ball and into an ellipsoid |
 | 31 | `nonlinear_map` | when the forward map is not linear: the MAP estimator, and the Laplace approximation on it, full and low-rank |
 | 42 | `nonlinear_feasible_set` | a set answer when the forward map is not linear: the linearized set, a local search and a search over cells compared, on two parameters drawn whole and on a field whose feasible models come in several parts |
-| 43 | `nonlinear_ray_tomography` | a certified set on a function space: travel times through the exponential of a field, whose curvature no finite set of directions holds; the remainder bounded through the cell's reach at each node, and one cell whose slabs the data narrow |
+| 43 | `nonlinear_ray_tomography` | a certified set on a function space: travel times through the exponential of a field, whose curvature no finite set of directions holds; the remainder bounded through the cell's reach at each node, and one cell whose slabs the data narrow; beside it, over the whole prior, a certificate of global optimality after a local search and a convexified dual |
 
 **Spaces whose structure varies**
 
@@ -95,6 +95,16 @@ failing test rather than a surprise later.
 | 37 | `sampling` | the sampling moves, run by the Monte Carlo estimator, on a posterior with two modes: which chains cross the barrier, how the diagnostics say so, and tempering's evidence |
 | 38 | `sampling_discretization_invariance` | one nonlinear problem on four grids: pCN, MALA and HMC accept at the same rate and settle on the same step on every one, while a random walk stops moving as the grid is refined |
 | 39 | `splitting_schemes` | `HMC` taken apart into its dynamics, splitting scheme and correction, the same chains by hand, and two other words for the same dynamics: all second order, with error constants and stability ranges that decide what a gradient buys |
+
+**Systems that evolve**
+
+| | | |
+|---|---|---|
+| 44 | `damped_wave_assimilation` | a damped wave on a circle, driven by noise and observed at a few points as it evolves: the whole record posed as one inverse problem, its weak-constraint posterior exact, and what taking the model as exact claims instead |
+| 45 | `kalman_filter_and_smoother` | the same record taken one observation at a time: the Kalman filter and smoother against the batch posterior they equal, what each of three ways of holding the covariance costs, and why a low-rank one keeps a background |
+| 46 | `ensemble_filters` | filters that carry an ensemble of states and one that linearizes: the two forms of the ensemble Kalman filter against the exact filter on a field carried around a circle, what a small ensemble gets wrong and what a taper of its covariance restores, and the extended and ensemble filters on the Lorenz-96 system, their error against the observations' and their spread against their error |
+| 47 | `particle_filters` | a filter that weighs its states and assumes no Gaussian: a number seen through its square, whose law has two modes that the particle filter holds, with the spread of its masses and its evidence from seed to seed, against the exact answer on a grid and the single hump of the Kalman-type filters; and the Lorenz-96 system with more and more of its variables observed, over five records, where the effective sample size of the bootstrap filter falls to about two of four hundred, the optimal proposal keeps about a tenth, and an ensemble Kalman filter with a tenth of the members is as good or better once ten or more variables are observed |
+| 48 | `set_membership_filter` | a filter given bounds in place of probabilities: a damped oscillator whose initial state, force and reading errors are each known only to lie within a bound, and at each time an ellipsoid certain to hold its state, over twenty records with the unknowns uniform within their bounds and twenty with the force at its bound; beside it the 95 % ellipse of a Kalman filter given Gaussians of the same variances, in the first family a sixth of the area and holding the state about as often as it says, in the second holding it less than half the time; and the size of the sets under the two criteria an ellipsoid is chosen by |
 
 ## The ones with optional dependencies
 

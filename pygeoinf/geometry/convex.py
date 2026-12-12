@@ -789,27 +789,74 @@ def _component_matrix(space: HilbertSpace, operator: LinearOperator) -> np.ndarr
     )
 
 
+_ROUNDING = 64.0
+"""The allowance for rounding in an outer ellipsoid's size, in units in the
+last place of each term that enters it."""
+
+_FLAT_SUM_RTOL = 1e-13
+"""Below this fraction of the largest, a squared semi-axis of a computed
+covariance is rounding, and the ellipsoid flat."""
+
+
 def _ellipsoid_from_components(
     space: HilbertSpace, covariance: np.ndarray, center: Any
 ) -> Ellipsoid:
-    """The ellipsoid with this covariance, given as a component matrix."""
-    traits = Traits.SELF_ADJOINT | Traits.POSITIVE_DEFINITE
-    try:
-        precision = np.linalg.inv(covariance)
-    except np.linalg.LinAlgError as error:
+    """An ellipsoid that holds the one with this covariance, given as a component matrix.
+
+    The precision and the covariance are both written from the one spectrum
+    of the matrix, in the space's inner product, so that they are inverses
+    to rounding. That spectrum is known to a unit in the last place of its
+    largest value, which is a relative error in a squared semi-axis of the
+    ratio of the largest to it. The ellipsoid returned is the given one
+    widened about its center by :data:`_ROUNDING` such units, so that the
+    ellipsoid held in floating point contains the one the matrix stands
+    for.
+
+    Raises:
+        ValueError: if the covariance is not finite; if it is flat, a
+            squared semi-axis being zero, negative or rounding beside the
+            largest; or if its semi-axes span so many orders that a
+            precision and a covariance, each rounded, do not invert one
+            another to the accuracy an ellipsoid asks.
+    """
+    from scipy.linalg import eigh
+
+    if not np.all(np.isfinite(covariance)):
+        raise ValueError("The ellipsoid's covariance is not finite.")
+    gram = space.gram_matrix()
+    galerkin = gram @ covariance
+    lengths, axes = eigh(0.5 * (galerkin + galerkin.T), gram)
+    largest = float(lengths[-1])
+    if not lengths[0] > _FLAT_SUM_RTOL * max(largest, 0.0):
         raise ValueError(
-            "The ellipsoid is flat: its covariance is singular."
+            "The ellipsoid is flat: to rounding its covariance has no extent "
+            "in some direction of the space, the smallest squared semi-axis "
+            f"being {float(lengths[0]):.3g} against a largest of {largest:.3g}."
+        )
+    spread = largest / float(lengths[0])
+    widening = (1.0 + _ROUNDING * float(np.finfo(float).eps) * spread) ** 2
+    traits = Traits.SELF_ADJOINT | Traits.POSITIVE_DEFINITE
+    # C == V Λ Vᵀ G and C⁻¹ == V Λ⁻¹ Vᵀ G with Vᵀ G V == I.
+    precision = (axes / lengths) @ axes.T @ gram / widening
+    covariance = widening * (axes * lengths) @ axes.T @ gram
+    try:
+        return Ellipsoid(
+            space,
+            LinearOperator.from_matrix(
+                space, space, precision, form="components", traits=traits
+            ),
+            center=center,
+            covariance=LinearOperator.from_matrix(
+                space, space, covariance, form="components", traits=traits
+            ),
+        )
+    except ValueError as error:
+        raise ValueError(
+            "The ellipsoid is too thin to hold: its squared semi-axes span a "
+            f"ratio of {spread:.3g}, and its precision and covariance, each "
+            "rounded, no longer invert one another to the accuracy an "
+            "ellipsoid asks."
         ) from error
-    return Ellipsoid(
-        space,
-        LinearOperator.from_matrix(
-            space, space, precision, form="components", traits=traits
-        ),
-        center=center,
-        covariance=LinearOperator.from_matrix(
-            space, space, covariance, form="components", traits=traits
-        ),
-    )
 
 
 def sum_of_ellipsoids(
@@ -838,20 +885,28 @@ def sum_of_ellipsoids(
     Args:
         space: the space the ellipsoids lie on; small, as the covariances
             are assembled as matrices on it.
-        covariances: the summands' covariances, as operators on the space.
-            A summand that is a point has covariance zero and may be left
-            out; one that is given is dropped.
+        covariances: the summands' covariances, as operators on the space,
+            self-adjoint in its inner product; of one that is not, the
+            self-adjoint part is what is read. A summand that is a point
+            has covariance zero and may be left out; one that is given is
+            dropped.
         center: the sum of the summands' centers. The origin if omitted.
         criterion: what the ellipsoid is smallest in -- the sum of its
             squared semi-axes, or its volume.
 
     Returns:
-        The ellipsoid, carrying its covariance.
+        The ellipsoid, carrying its covariance. It is the one of the weights
+        chosen, widened about its center by an allowance for the rounding
+        of its own spectrum, a few units in the last place times the ratio
+        of its largest squared semi-axis to its smallest, so that the
+        ellipsoid held in floating point contains the sum.
 
     Raises:
         ValueError: if no covariance is nonzero, the criterion is unknown,
-            or the sum is flat; NotImplementedError for the volume
-            criterion with more than two summands.
+            the sum is flat to rounding, or its semi-axes span too many
+            orders for a precision and a covariance to be held together;
+            NotImplementedError for the volume criterion with more than two
+            summands.
     """
     if criterion not in ("trace", "volume"):
         raise ValueError(f"The criterion is 'trace' or 'volume', got {criterion!r}.")
@@ -2455,6 +2510,17 @@ class Zonotope(ConvexSet):
         self._center = domain.zero() if center is None else center
         self._lock = threading.Lock()
         self._factor: np.ndarray | None = None
+
+    def __getstate__(self) -> dict[str, Any]:
+        # A worker process gets the zonotope without its lock, which cannot
+        # cross a process boundary.
+        state = dict(self.__dict__)
+        state.pop("_lock")
+        return state
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        self.__dict__.update(state)
+        self._lock = threading.Lock()
 
     @property
     def generators(self) -> tuple[Any, ...]:

@@ -33,7 +33,13 @@ from scipy.fft import irfftn, rfftn
 
 from ..algebra.operators import LinearOperator
 from ..algebra.spaces import ArrayVectorMixin, resolve_rng
-from .base import PreparedPoints, SymmetricSpace, _gauss_legendre, lift_formal_adjoint
+from .base import (
+    PreparedPoints,
+    SymmetricSpace,
+    _gauss_legendre,
+    _GridProductOperator,
+    lift_formal_adjoint,
+)
 
 __all__ = ["PeriodicBox", "Lebesgue", "Sobolev"]
 
@@ -956,6 +962,72 @@ class PeriodicBox(ArrayVectorMixin, SymmetricSpace[np.ndarray]):
 
         return LinearOperator.from_callables(self, self, value, adjoint=adjoint)
 
+    def diffusion_operator(self, coefficient: np.ndarray | float, /) -> LinearOperator:
+        r"""The divergence-form operator ``u -> -div(a grad u)``, in direct form.
+
+        ``a`` is a coefficient field: a diffusivity, a conductivity, or the
+        square of a wave speed. The operator is linear in ``a``, so its
+        derivative with respect to the coefficient, in a direction ``b``, is
+        the operator of ``b`` applied to ``u``.
+
+        On a box the derivative along each axis is at hand
+        (:meth:`derivative_operator`), so the operator is built as written,
+        the product taken on the grid:
+
+        .. code-block:: text
+
+            -div(a grad u) == sum_i D_i^T (a D_i u)
+
+        Its quadratic form is the grid's quadrature of ``a |grad u|^2``. So it
+        is exactly symmetric for the ``L2`` inner product and exactly
+        positive semidefinite wherever ``a >= 0`` on the grid, however the
+        product aliases. The identity form every symmetric space has is
+        semidefinite only up to that aliasing.
+
+        **The self-conjugate modes.** The derivative annihilates the modes
+        that are their own conjugates: the constant, and on an even grid the
+        Nyquist cosines, whose derivatives are sines the grid does not hold.
+        The direct form alone would send those cosines to zero, where the
+        Laplacian does not. So on the span of the self-conjugate modes it adds
+        ``L^(1/2) P a P L^(1/2)``, with ``P`` the projection onto them and the
+        product on the grid. There are at most ``2^d`` such modes on ``d``
+        axes. The added term is symmetric, and semidefinite where ``a >= 0``.
+        With a constant ``a``, the whole operator is exactly ``a L``, on these
+        modes as on every other.
+
+        **Not mirror symmetric at an axis's Nyquist wavenumber.** On an even
+        grid of two or more axes, a pair of modes at one axis's Nyquist
+        wavenumber and not at another's is differentiated with the sign of
+        its representative, as :meth:`derivative_operator` does. So where
+        ``a`` varies, the operator does not commute with the grid's
+        reflections on those modes, and the block above couples different
+        axes' Nyquist modes. Every claim above still holds. Only modes at the
+        grid's own scale are touched, and a circle has no such pairs.
+
+        Self-adjoint with respect to the ``L2`` inner product. On a Sobolev
+        space it is built where that is true and lifted, as
+        :meth:`multiplication_operator` is, and not claimed self-adjoint.
+        Two transforms per axis an application from components, a synthesis
+        and an analysis.
+
+        Args:
+            coefficient: ``a``, a field of this space, its grid values, or a
+                constant, which takes its value at every point of the grid
+                (on a bounded box, the padding included).
+
+        Returns:
+            The operator.
+
+        Raises:
+            ValueError: for grid values not of the grid's shape.
+        """
+        if self.order != 0.0:
+            base = self.with_order(0.0)
+            return lift_formal_adjoint(base.diffusion_operator(coefficient), self)
+        return _BoxDiffusionOperator(
+            self, self.grid_values(self._as_field(coefficient))
+        )
+
     def with_order(
         self, order: float, /, *, length_scale: float | None = None
     ) -> PeriodicBox:
@@ -1004,6 +1076,48 @@ class PeriodicBox(ArrayVectorMixin, SymmetricSpace[np.ndarray]):
         if order == 0.0:
             return Lebesgue(shape, lengths=self._lengths)
         return Sobolev(shape, order, scale, lengths=self._lengths)
+
+
+class _BoxDiffusionOperator(_GridProductOperator):
+    """``-div(a grad u)`` on a periodic box's ``L2`` space, in direct form:
+    ``sum_i D_i^T (a D_i u)``, plus the block on the self-conjugate modes
+    with a nonzero Laplacian eigenvalue (see
+    :meth:`PeriodicBox.diffusion_operator`). The derivative is antisymmetric
+    in the orthonormal components, so ``D_i^T`` is ``-D_i`` there.
+    """
+
+    def __init__(self, space: PeriodicBox, coefficient: np.ndarray, /) -> None:
+        super().__init__(space)
+        # A copy: a field changed in place later must not change the operator.
+        self._coefficient = np.array(coefficient, dtype=float)
+        self._transform = space._transform
+        # The self-conjugate modes lead the components; those the Laplacian
+        # does not annihilate are the Nyquist ones.
+        count = space._packing.fixed_indices.size
+        modes = np.flatnonzero(self._eigenvalues[:count] > 0.0)
+        root = np.sqrt(self._eigenvalues[modes])
+        products = np.empty((modes.size, modes.size))
+        for column, mode in enumerate(modes):
+            unit = np.zeros(space.dim)
+            unit[mode] = 1.0
+            image = self._analyze(self._coefficient * self._synthesize(unit))
+            products[:, column] = image[modes]
+        self._modes = modes
+        self._block = root[:, None] * products * root[None, :]
+
+    def _action(self, components: np.ndarray) -> np.ndarray:
+        derivative, a = self._transform.derivative, self._coefficient
+        result = np.zeros_like(components, dtype=float)
+        for axis in range(self._space.spatial_dimension):
+            flux = a * self._synthesize(derivative(components, axis))
+            result -= derivative(self._analyze(flux), axis)
+        if self._modes.size:
+            modes = self._modes
+            result[..., modes] += components[..., modes] @ self._block.T
+        return result
+
+    def __repr__(self) -> str:
+        return f"DiffusionOperator({self._space!r})"
 
 
 class Lebesgue(PeriodicBox):

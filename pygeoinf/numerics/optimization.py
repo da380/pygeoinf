@@ -40,6 +40,7 @@ from ..algebra.operators import (
     Operator,
 )
 from ..traits import Traits
+from .functional_calculus import iter_lanczos_tridiagonalize
 from .line_search import (
     ArmijoLineSearch,
     LineSearch,
@@ -48,6 +49,8 @@ from .line_search import (
 
 __all__ = [
     "truncated_cg",
+    "lanczos_trust_region",
+    "TrustRegionSolution",
     "OptimizationResult",
     "Optimizer",
     "SteepestDescent",
@@ -1309,6 +1312,248 @@ def _to_boundary(space: Any, step: Any, direction: Any, radius: float) -> Any:
     discriminant = max(b * b - 4.0 * a * c, 0.0)
     t = (-b + np.sqrt(discriminant)) / (2.0 * a)
     return space.axpy(t, direction, space.copy(step))
+
+
+@dataclass(frozen=True)
+class TrustRegionSolution:
+    """The minimizer of a quadratic over the part of a ball that a Krylov space holds.
+
+    Everything here is a statement about the Krylov space the solve ran
+    on: that of the operator and the right-hand side or, for a right-hand
+    side of zero, of the operator and a probe vector. It is the minimizer
+    over the whole ball only where the whole ball's minimizer lies in that
+    space, which :func:`lanczos_trust_region` says when it does not.
+    """
+
+    step: Any
+    """The minimizer over the ball within the Krylov space, a vector of norm
+    at most the radius."""
+    multiplier: float
+    """The ball's multiplier ``μ >= 0``: the step solves ``(H + μ) p == rhs``
+    on the Krylov space, with ``μ == 0`` for a step inside the ball."""
+    lowest_curvature: float
+    """The smallest eigenvalue of ``H`` on the Krylov space, a Ritz value: an
+    upper bound on the operator's smallest eigenvalue, so a negative one
+    shows the operator indefinite. A positive one shows nothing of the
+    operator outside the space."""
+    highest_curvature: float
+    """The largest eigenvalue of ``H`` on the Krylov space."""
+    iterations: int
+    """The applications of ``H``, one per Lanczos step."""
+    converged: bool
+    """Whether the step is the minimizer over the ball within the Krylov
+    space: the residual of ``(H + μ) p == rhs`` fell to the tolerance, or
+    the space closed, where the step is exact. It says nothing of
+    directions outside that space."""
+
+    def __repr__(self) -> str:
+        return (
+            f"TrustRegionSolution(multiplier={self.multiplier:.4g}, "
+            f"iterations={self.iterations}, converged={self.converged})"
+        )
+
+
+def _tridiagonal_trust_region(
+    values: np.ndarray, first: np.ndarray, size: float, radius: float
+) -> tuple[np.ndarray, float]:
+    """The minimizer of ``y' T y / 2 − size y_1`` over ``|y| <= radius``, in the eigenbasis of ``T``.
+
+    ``values`` are the eigenvalues of ``T`` and ``first`` the first
+    components of its eigenvectors. The minimizer's coefficients on the
+    eigenvectors are ``size first_i / (θ_i + μ)``, with ``μ`` zero where
+    ``T`` is positive definite and that vector lies in the ball, and
+    otherwise the root of the secular equation that puts it on the
+    boundary. Returns the coefficients and ``μ``.
+    """
+    from scipy.optimize import brentq
+
+    weights = size * first
+    lowest = float(values[0])
+    scale = max(float(np.max(np.abs(values))), size / radius)
+    if lowest > 0.0:
+        inside = weights / values
+        if float(np.linalg.norm(inside)) <= radius:
+            return inside, 0.0
+
+    def defect(shift: float) -> float:
+        # In the reciprocal of the length, which is nearly linear in the
+        # shift and has no pole at the lowest eigenvalue.
+        length = float(np.linalg.norm(weights / (values + shift)))
+        return 1.0 / length - 1.0 / radius
+
+    floor = max(0.0, -lowest)
+    low = floor + 1e-13 * scale
+    high = floor + size / radius + 1e-13 * scale
+    if defect(low) >= 0.0:
+        # The step at the least admissible shift is already inside the
+        # ball: the right-hand side has no part along the lowest
+        # eigenvector, to rounding, and the rest of the way out to the
+        # boundary is along that eigenvector, which costs nothing.
+        regular = values + floor > 2e-13 * scale
+        coefficients = np.where(
+            regular, weights / np.where(regular, values + floor, 1.0), 0.0
+        )
+        short = radius**2 - float(coefficients @ coefficients)
+        coefficients[0] += np.sqrt(max(short, 0.0))
+        return coefficients, floor
+    if defect(high) <= 0.0:
+        return weights / (values + high), high
+    shift = float(brentq(defect, low, high, xtol=1e-15 * scale, rtol=1e-14))
+    return weights / (values + shift), shift
+
+
+def lanczos_trust_region(
+    hessian: LinearOperator,
+    rhs: Any,
+    radius: float,
+    /,
+    *,
+    rtol: float = 1e-8,
+    max_iterations: int | None = None,
+) -> TrustRegionSolution:
+    """Minimize ``(p, H p) / 2 − (rhs, p)`` over the ball ``||p|| <= radius``, within a Krylov space.
+
+    The trust-region subproblem, solved on the Krylov space of ``H`` and
+    ``rhs``: Lanczos reduces ``H`` there to a tridiagonal matrix, whose
+    problem over the same ball is solved exactly, by its eigenvalues and one
+    scalar equation for the ball's multiplier. Where the minimizer lies on
+    the boundary this finds it, with its multiplier, which Steihaug's
+    truncated conjugate gradients do not: they stop where their path leaves
+    the ball. ``H`` need not be definite; the minimizer over a ball exists
+    regardless, and the smallest Ritz value returned says what was met.
+
+    **What is found** is the minimizer over the part of the ball inside
+    the Krylov space, and ``converged`` says that and no more. It is the
+    minimizer over the whole ball whenever that one lies in the space,
+    which it does unless ``H`` has an eigenvalue ``θ < 0``, below every
+    Ritz value, whose eigenvectors are all orthogonal to ``rhs``: the hard
+    case. A Krylov space built from ``rhs`` holds no part of such a
+    vector, so neither the step nor ``lowest_curvature`` shows it, and the
+    quadratic can be taken lower by adding a multiple of it. For
+    ``H == diag(−1, 1)``, ``rhs == (0, 1)`` and radius 2 the step returned
+    is ``(0, 1)``, with the value −1/2, where the least over the ball is
+    −9/4. Nothing computed here tells the two apart; a caller for whom it
+    matters must look for negative curvature in other directions itself.
+
+    **A right-hand side of zero** spans no Krylov space, and the zero step
+    is stationary whatever ``H`` is. The quadratic is then ``(p, H p) / 2``,
+    whose least over the ball is below zero exactly where ``H`` has a
+    negative eigenvalue, so the space is searched from a probe vector
+    instead, one random vector of the space drawn from a fixed seed: the
+    step is zero where no Ritz value on the probe's Krylov space is
+    negative, and otherwise the lowest Ritz vector scaled to the radius,
+    with the multiplier the negated Ritz value. This is the minimizer over
+    the ball within the probe's Krylov space, with the same limit: an
+    eigenvector orthogonal to the probe is not seen, which for a random
+    probe is an accident and not the rule. A space that draws no random
+    vector gives the zero step, not converged.
+
+    Only applications of ``H`` are needed, one per step, and the basis is
+    held: a step costs the storage of one vector.
+
+    Args:
+        hessian: ``H``, a self-adjoint operator.
+        rhs: the right-hand side, the negated gradient of the quadratic at
+            the ball's center.
+        radius: the ball's radius, in the space's norm.
+        rtol: stop when the residual of ``(H + μ) p == rhs`` is estimated
+            below this fraction of ``||rhs||``. The residual's norm is the
+            next off-diagonal entry times the last coefficient of the step
+            on the basis, and the largest Ritz value so far stands in for
+            the entry, which it bounds once the space holds the top of the
+            spectrum. For a right-hand side of zero, the last coefficient
+            of the lowest Ritz vector is held to this.
+        max_iterations: the cap on Lanczos steps. The dimension, if omitted.
+
+    Returns:
+        The step, its multiplier, the extreme Ritz values and the count,
+        all on the Krylov space the solve ran on.
+
+    Raises:
+        ValueError: if the radius is not positive, or the operator does not
+            claim self-adjointness.
+    """
+    if not radius > 0.0:
+        raise ValueError("The radius must be positive.")
+    space = hessian.domain
+    size = float(space.norm(rhs))
+    limit = max_iterations if max_iterations is not None else space.dim
+    limit = max(1, min(int(limit), space.dim))
+    if size == 0.0:
+        return _probed_trust_region(hessian, float(radius), rtol, limit)
+    basis: list[Any] = []
+    coefficients, multiplier = np.zeros(0), 0.0
+    lowest = highest = 0.0
+    converged = False
+    steps = 0
+    for basis, matrix in iter_lanczos_tridiagonalize(hessian, rhs, limit):
+        steps = len(basis)
+        if steps == 1:
+            values, vectors = matrix[:1, 0], np.ones((1, 1))
+        else:
+            values, vectors = np.linalg.eigh(matrix)
+        lowest, highest = float(values[0]), float(values[-1])
+        along, multiplier = _tridiagonal_trust_region(
+            values, vectors[0], size, float(radius)
+        )
+        coefficients = vectors @ along
+        reach = max(abs(lowest), abs(highest))
+        if steps > 1 and reach * abs(coefficients[-1]) <= rtol * size:
+            converged = True
+            break
+    # A space that closed before the cap holds its own minimizer exactly.
+    converged = converged or steps < limit or steps == space.dim
+    step = space.zero()
+    for coefficient, vector in zip(coefficients, basis):
+        step = space.axpy(float(coefficient), vector, step)
+    return TrustRegionSolution(
+        step, float(multiplier), lowest, highest, int(steps), bool(converged)
+    )
+
+
+_PROBE_SEED = 0
+"""The seed of the probe vector a trust-region solve with no right-hand side searches from."""
+
+
+def _probed_trust_region(
+    hessian: LinearOperator, radius: float, rtol: float, limit: int
+) -> TrustRegionSolution:
+    """The minimizer of ``(p, H p) / 2`` over a ball, within the Krylov space of a probe vector.
+
+    Zero where no Ritz value is negative; otherwise the lowest Ritz vector
+    at the ball's radius, either sign of which serves.
+    """
+    space = hessian.domain
+    try:
+        probe = space.random(rng=np.random.default_rng(_PROBE_SEED))
+    except NotImplementedError:
+        return TrustRegionSolution(space.zero(), 0.0, 0.0, 0.0, 0, False)
+    if float(space.norm(probe)) == 0.0:
+        return TrustRegionSolution(space.zero(), 0.0, 0.0, 0.0, 0, False)
+    basis: list[Any] = []
+    lowest = highest = 0.0
+    ritz = np.zeros(0)
+    converged = False
+    steps = 0
+    for basis, matrix in iter_lanczos_tridiagonalize(hessian, probe, limit):
+        steps = len(basis)
+        if steps == 1:
+            values, vectors = matrix[:1, 0], np.ones((1, 1))
+        else:
+            values, vectors = np.linalg.eigh(matrix)
+        lowest, highest = float(values[0]), float(values[-1])
+        ritz = vectors[:, 0]
+        if steps > 1 and abs(ritz[-1]) <= rtol:
+            converged = True
+            break
+    converged = converged or steps < limit or steps == space.dim
+    step = space.zero()
+    if lowest < 0.0:
+        for coefficient, vector in zip(ritz, basis):
+            step = space.axpy(radius * float(coefficient), vector, step)
+    return TrustRegionSolution(
+        step, max(0.0, -lowest), lowest, highest, int(steps), bool(converged)
+    )
 
 
 def gauss_newton_hessian(

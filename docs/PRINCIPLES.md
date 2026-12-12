@@ -125,10 +125,11 @@ Euclidean space, a field on a sphere or a ball, or a finite element space.
 | `algebra` | `HilbertSpace`, `CoordinateSpace`, `HilbertModule`, `MassWeightedSpace`, `DirectSum`, `TensorProduct`; `Operator`, `LinearOperator`, `Functional`, the expression nodes, `DiagonalLinearOperator`, the block operators, `TensorProductLinearOperator`, `Linearization` |
 | `traits` | the trait flags and their propagation rules |
 | `numerics` | linear solvers and preconditioners, the normal operators and the Tikhonov family, randomized linear algebra, the operator calculus and log-determinants, optimization and line searches, convex methods, quadratic programming, root finding, weighted chi-square distributions, Markov chain diagnostics, Gaussian mixture fitting |
-| `geometry` | convex sets, level and sublevel sets, subspaces and projectors, support functions, the feasible property set and its algorithms; the feasible property set of a nonlinear problem, its cells, remainder bounds and searches |
+| `geometry` | convex sets, level and sublevel sets, subspaces and projectors, support functions, the feasible property set and its algorithms; the feasible property set of a nonlinear problem, its cells, remainder and curvature bounds, searches, certificate of global optimality and convexified dual |
 | `probability` | `ProbabilityMeasure`, `GaussianMeasure`, `GaussianMixture`, `AbsolutelyContinuousMeasure`, and the references a sampler is built on, `GaussianReference` and `MixtureReference`; products, push-forwards, conditioning, credible sets |
 | `sampling` | function-space Markov chain Monte Carlo: the target and its exact flows, the dynamics and splitting schemes they compose into, Metropolis corrections, the moves (`PCN`, `MALA`, `HMC`, `GeneralizedHMC`, `Gibbs`), the runs that apply them (`Chains`, tempered `SMC`), and the sampled posterior with its diagnostics |
 | `inference` | forward problems and their likelihood potential; point, measure and set estimators, linear and nonlinear, among them `MonteCarloEstimator`, the posterior sampled by a run of `sampling`; the reference constructors for a posterior |
+| `assimilation` | a state evolving in time and observed at a sequence of times: dynamical, driven and stochastic systems; the assimilation problem, with its forecast, simulation and batch form; the sequential estimators (Kalman filter and smoother, extended and ensemble Kalman filters, particle filter, set-membership filter); exact model systems on symmetric spaces, and Lorenz-96 |
 | `symmetric_space` | spaces in the eigenbasis of the Laplacian: the sphere; the periodic box (circle, torus); the bounded box (line, plane); scattered evaluation, gradients at points, the ray travel-time operator |
 | `spectral_element`, `interval`, `ball`, `disk`, `slab`, `strip` | spaces in the eigenbasis of `1 − div(L² grad)` on a padded spectral-element mesh, for a varying length scale: an interval (and radial profiles), a ball or shell, a disk or annulus, and a flat layer, Fourier across and spectral elements in depth, over one lateral axis (a strip) or two (a slab), each with a `Layered` form; `spectral_element` is the shared core over `planetmodel` |
 | `plotting` | figures of fields, points, paths, sets and distributions on every geometry |
@@ -179,7 +180,10 @@ Spaces are reached by geometry (`symmetric_space.sphere.Sobolev`,
 - **Solver defaults** are `rtol=1e-8`, `strict=True`, and conjugate
   gradients unless a solver is passed. Normal equations are solved in the
   data space; `solver=ModelSpace(...)` solves them in the model space, for a
-  finite-dimensional problem or a surrogate.
+  finite-dimensional problem or a surrogate. A set-membership filter
+  solves a weighted family on the state space at tens of weights for each
+  analysis, and its default is a `SpectralFamilySolver`, which
+  diagonalizes the family once.
 
 ## 5. Writing a backend
 

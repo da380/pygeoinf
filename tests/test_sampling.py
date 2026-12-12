@@ -12,6 +12,7 @@ representer for a derivative, would show.
 
 import ast
 import pathlib
+import signal
 import warnings
 
 import numpy as np
@@ -20,7 +21,12 @@ from scipy.special import logsumexp
 from scipy.stats import multivariate_normal
 
 import pygeoinf as gi
-from pygeoinf.algebra.operators import EvaluationError, LinearOperator, Operator
+from pygeoinf.algebra.operators import (
+    EvaluationError,
+    Functional,
+    LinearOperator,
+    Operator,
+)
 from pygeoinf.algebra.spaces import EuclideanSpace
 from pygeoinf.geometry import Ball
 from pygeoinf.inference import (
@@ -43,6 +49,7 @@ from pygeoinf.sampling import (
     Gibbs,
     GradientDrift,
     Hamiltonian,
+    Kernel,
     LabelJump,
     LikelihoodKick,
     MetropolisHastings,
@@ -60,6 +67,7 @@ from pygeoinf.sampling import (
     Target,
     Underdamped,
     WeightedEnsemble,
+    systematic,
 )
 from pygeoinf.inference.laplace import MaximumAPosteriori
 from pygeoinf.sampling.flows import (
@@ -948,13 +956,13 @@ class TestTempering:
         with pytest.raises(ValueError, match="prior"):
             SMC(self.mutation(target), particles=10, rng=rng)(target)
 
-    def test_a_start_or_a_record_is_refused(self, setting, rng):
+    def test_a_record_is_refused(self, setting, rng):
         target = setting.target()
         smc = SMC(self.mutation(target), particles=10, rng=rng)
-        with pytest.raises(ValueError, match="prior"):
-            smc(target, start=setting.prior)
         with pytest.raises(ValueError, match="forward"):
             smc(target, record=setting.record)
+        with pytest.raises(ValueError, match="forward"):
+            smc(target, record_names=["probe"])
 
     @pytest.mark.parametrize(
         "keywords",
@@ -963,6 +971,443 @@ class TestTempering:
     def test_bad_settings_are_refused(self, setting, keywords):
         with pytest.raises(ValueError):
             SMC(self.mutation(setting.target()), **keywords)
+
+    def test_a_population_of_no_likelihood_is_refused(self):
+        """Where every particle has a potential of plus infinity no step in
+        the power of the likelihood leaves any weight. The run is stopped by
+        an alarm, where the platform has one, so that a search for the step
+        that does not end fails here."""
+        space = EuclideanSpace(2)
+        prior = gi.GaussianMeasure.from_standard_deviation(space, 1.0)
+        nothing = Target(Functional.from_callables(space, lambda x: np.inf), prior)
+        smc = SMC(PCN(step=0.3), particles=8, rng=np.random.default_rng(0))
+
+        def overrun(signum, frame):
+            raise AssertionError("the sampler did not stop")
+
+        guarded = hasattr(signal, "SIGALRM")
+        if guarded:
+            before = signal.signal(signal.SIGALRM, overrun)
+            signal.setitimer(signal.ITIMER_REAL, 30.0)
+        try:
+            with pytest.raises(ValueError, match="likelihood of zero"):
+                smc(nothing)
+        finally:
+            if guarded:
+                signal.setitimer(signal.ITIMER_REAL, 0.0)
+                signal.signal(signal.SIGALRM, before)
+
+
+def short_smc(seed, /, *, step=0.3, **knobs):
+    """A small tempering run's sampler: 24 particles, two steps a stage."""
+    return SMC(
+        PCN(step=step),
+        particles=24,
+        mutation_steps=2,
+        rng=np.random.default_rng(seed),
+        **knobs,
+    )
+
+
+def assert_one_run(first, second):
+    """Two ensembles that are one run: every number of it the same, to the
+    last bit."""
+    assert first.log_normalizer.value == second.log_normalizer.value
+    assert np.array_equal(first.temperatures, second.temperatures)
+    assert np.array_equal(first.effective_sizes, second.effective_sizes)
+    assert np.array_equal(first.acceptance_rates, second.acceptance_rates)
+    assert np.array_equal(first.weights, second.weights)
+    assert len(first.particles) == len(second.particles)
+    for x, y in zip(first.particles, second.particles):
+        assert np.array_equal(x, y)
+
+
+class TestAStartPopulation:
+    """A population given to SMC in place of draws of the prior."""
+
+    def positions(self, setting, seed=8, scale=1.0):
+        return [
+            scale * x
+            for x in setting.prior.samples(24, rng=np.random.default_rng(seed))
+        ]
+
+    def test_it_is_the_run_from_a_prior_with_those_draws(self, setting, monkeypatch):
+        """A run without a start on a prior whose ``samples`` hands out the
+        positions, against a run on the prior itself with the positions
+        given as the start: one run. The positions are not draws of the
+        prior, so neither is the run the prior draws for itself."""
+        positions = self.positions(setting, scale=0.5)
+        potential = setting.problem.potential(setting.data)
+        handing = gi.GaussianMeasure.from_standard_deviation(setting.space, 1.0)
+        monkeypatch.setattr(
+            handing, "samples", lambda n, **_: [x.copy() for x in positions[:n]]
+        )
+        disguised = short_smc(0)(Target(potential, handing))
+        given = short_smc(0)(setting.target(), start=positions)
+        assert_one_run(given, disguised)
+        plain = short_smc(0)(setting.target())
+        assert given.log_normalizer.value != plain.log_normalizer.value
+
+    def test_no_start_is_the_draws_of_the_first_stream(self, setting):
+        """Without a start the population is the prior's draws from the
+        first stream spawned off the sampler's generator; given those, the
+        run is the same."""
+        stream = np.random.default_rng(4).spawn(1)[0]
+        draws = setting.prior.samples(24, rng=stream)
+        assert_one_run(
+            short_smc(4)(setting.target()), short_smc(4)(setting.target(), start=draws)
+        )
+
+    def test_a_run_from_the_prior_is_the_recorded_one(self, setting):
+        """The numbers of one seeded run from the prior, as recorded. The
+        stages before the last leave half the particles' effective size by
+        construction."""
+        ensemble = SMC(
+            PCN(step=0.3),
+            particles=16,
+            mutation_steps=2,
+            rng=np.random.default_rng(0),
+        )(setting.target())
+        assert ensemble.log_normalizer.value == pytest.approx(
+            -7.265207790356875, rel=1e-9
+        )
+        assert ensemble.temperatures == pytest.approx(
+            [0.029016856358468, 0.1389492006594888, 0.45430474436419194, 1.0],
+            rel=1e-9,
+        )
+        assert ensemble.effective_sizes == pytest.approx(
+            [8.0, 8.0, 8.0, 12.191912975465382], rel=1e-9
+        )
+        assert setting.space.to_components(ensemble.particles[0]) == pytest.approx(
+            [
+                -0.5239192340941592,
+                0.17535128246925097,
+                -1.1679094469819091,
+                0.3429405687658561,
+            ],
+            rel=1e-9,
+        )
+        assert setting.space.to_components(ensemble.particles[-1]) == pytest.approx(
+            [
+                0.3097016295561248,
+                0.21956819984587028,
+                -0.8309735080399024,
+                -1.8627015305908712,
+            ],
+            rel=1e-9,
+        )
+
+    def test_the_positions_given_are_left_alone(self, setting):
+        """They are copied. Where the likelihood is zero everywhere but at
+        the positions given, and the same at each, no move is accepted and
+        every particle ends where it started: at a copy of its position,
+        which the run has not changed."""
+        positions = self.positions(setting)
+        before = [x.copy() for x in positions]
+
+        def only_there(x):
+            return 1.0 if any(np.array_equal(x, m) for m in before) else np.inf
+
+        target = Target(
+            Functional.from_callables(setting.space, only_there), setting.prior
+        )
+        ensemble = short_smc(1)(target, start=positions)
+        assert np.array_equal(ensemble.acceptance_rates, [0.0])
+        for particle, x, kept in zip(ensemble.particles, positions, before):
+            assert np.array_equal(x, kept)
+            assert np.array_equal(particle, x)
+            assert particle is not x
+
+    def test_a_sequence_of_any_kind_is_taken(self, setting):
+        """A tuple, or the rows of an array, as a list."""
+        positions = self.positions(setting)
+        listed = short_smc(2)(setting.target(), start=positions)
+        assert_one_run(short_smc(2)(setting.target(), start=tuple(positions)), listed)
+        assert_one_run(
+            short_smc(2)(setting.target(), start=np.array(positions)), listed
+        )
+
+    def test_it_reaches_the_estimator(self, setting):
+        positions = self.positions(setting)
+        estimator = MonteCarloEstimator(
+            setting.problem, setting.prior, sampler=short_smc(3)
+        )
+        assert_one_run(
+            estimator(setting.data, start=positions),
+            short_smc(3)(setting.target(), start=positions),
+        )
+
+    def test_another_number_of_positions_is_refused(self, setting):
+        positions = self.positions(setting)
+        with pytest.raises(ValueError, match="24 particles.*has 23 positions"):
+            short_smc(0)(setting.target(), start=positions[:-1])
+        with pytest.raises(ValueError, match="24 particles.*has 4 positions"):
+            short_smc(0)(setting.target(), start=positions[0])
+
+    def test_a_position_of_another_space_is_refused(self, setting):
+        positions = self.positions(setting)
+        positions[5] = np.zeros(3)
+        with pytest.raises(ValueError, match=r"Position 5 .* shape \(3,\)"):
+            short_smc(0)(setting.target(), start=positions)
+        positions[5] = [0.0, 0.0, 0.0, 0.0]
+        with pytest.raises(ValueError, match="Position 5 .* is a list"):
+            short_smc(0)(setting.target(), start=positions)
+
+    def test_a_measure_is_refused(self, setting):
+        """A chain's start may be a measure it draws from; a population is
+        positions, and the refusal says how to make them."""
+        with pytest.raises(TypeError, match=r"samples\(24"):
+            short_smc(0)(setting.target(), start=setting.prior)
+
+    def test_what_is_not_a_sequence_is_refused(self, setting):
+        with pytest.raises(TypeError, match="sequence of positions"):
+            short_smc(0)(setting.target(), start=1.0)
+
+    @pytest.mark.parametrize("value", [np.nan, -np.inf])
+    def test_a_potential_that_cannot_be_weighed_is_refused(self, setting, value):
+        """Plus infinity is a state of no likelihood and is given no weight;
+        a potential that is not a number, or is minus infinity, has no
+        weight to be given. Two positions of a start are marked with one,
+        and then every draw of the prior in a half space."""
+        space = setting.space
+        positions = self.positions(setting)
+        marked = (positions[7], positions[11])
+
+        def at_the_marked(x):
+            return value if any(np.array_equal(x, m) for m in marked) else 1.0
+
+        target = Target(Functional.from_callables(space, at_the_marked), setting.prior)
+        with pytest.raises(ValueError, match="2 of the 24 particles.*particle 7,"):
+            short_smc(0)(target, start=positions)
+
+        def in_a_half_space(x):
+            return value if x[0] > 0.0 else 1.0
+
+        target = Target(
+            Functional.from_callables(space, in_a_half_space), setting.prior
+        )
+        with pytest.raises(ValueError, match="At beta = 0, .* of the 24 particles"):
+            short_smc(0)(target)
+
+    def test_a_population_of_no_likelihood_is_refused(self, setting):
+        nothing = Target(
+            Functional.from_callables(setting.space, lambda x: np.inf), setting.prior
+        )
+        with pytest.raises(ValueError, match="likelihood of zero"):
+            short_smc(0)(nothing, start=self.positions(setting))
+
+    def test_draws_of_the_prior_give_the_same_evidence(self, setting):
+        """A start population that is a set of independent draws of the
+        prior is the population the sampler would have drawn: over seeds,
+        the mean of ``log Z`` agrees with that of runs from the prior,
+        within three of the two means' standard errors. Draws of the
+        posterior are the control: what a start asserts is not true of
+        them, and their evidence is another."""
+        target = setting.target()
+        logs = {"prior": [], "draws": [], "posterior": []}
+        for seed in range(40):
+            draws = setting.prior.samples(48, rng=np.random.default_rng(1000 + seed))
+            other = setting.posterior.samples(
+                48, rng=np.random.default_rng(1000 + seed)
+            )
+
+            def run(start):
+                sampler = SMC(
+                    PCN(step=0.3),
+                    particles=48,
+                    mutation_steps=2,
+                    rng=np.random.default_rng(seed),
+                )
+                return sampler(target, start=start).log_normalizer.value
+
+            logs["prior"].append(run(None))
+            logs["draws"].append(run(draws))
+            logs["posterior"].append(run(other))
+        mean = {name: np.mean(values) for name, values in logs.items()}
+        error = {
+            name: np.std(values, ddof=1) / np.sqrt(len(values))
+            for name, values in logs.items()
+        }
+        assert abs(mean["draws"] - mean["prior"]) < 3.0 * np.hypot(
+            error["draws"], error["prior"]
+        )
+        assert abs(mean["posterior"] - mean["prior"]) > 3.0 * np.hypot(
+            error["posterior"], error["prior"]
+        )
+
+
+class Tallying(Kernel):
+    """A kernel that notes whether each of its steps was accepted, in a list
+    of its own for every target it is moved onto."""
+
+    def __init__(self, kernel, tallies):
+        self._kernel = kernel
+        self._tallies = tallies
+        self._tally = []
+        tallies.append(self._tally)
+
+    @property
+    def dynamics(self):
+        return self._kernel.dynamics
+
+    @property
+    def step_size(self):
+        return self._kernel.step_size
+
+    def step(self, state, /, *, rng=None):
+        step = self._kernel.step(state, rng=rng)
+        self._tally.append(step.info.accepted)
+        return step
+
+    def with_step(self, step, /):
+        return Tallying(self._kernel.with_step(step), self._tallies)
+
+    def with_target(self, target, /):
+        return Tallying(self._kernel.with_target(target), self._tallies)
+
+
+class TestTheAcceptanceOfTheMutations:
+    """The fraction of each stage's mutation steps that were accepted."""
+
+    def test_there_is_a_rate_for_each_stage(self, setting):
+        ensemble = short_smc(0)(setting.target())
+        rates = ensemble.acceptance_rates
+        assert rates.shape == ensemble.temperatures.shape
+        assert np.all((rates >= 0.0) & (rates <= 1.0))
+        assert 0.0 < rates.min() and rates.max() < 1.0
+
+    def test_it_is_the_count_of_the_steps_accepted(self, setting):
+        """A kernel that tallies its own steps, a list for each stage's
+        target: every particle takes every step, and the rate is the share
+        of them accepted."""
+        target = setting.target()
+        tallies = []
+        kernel = Tallying(PCN(step=0.3).kernel(target), tallies)
+        ensemble = SMC(
+            kernel, particles=24, mutation_steps=3, rng=np.random.default_rng(0)
+        )(target)
+        stages = [tally for tally in tallies if tally]
+        assert len(stages) == ensemble.temperatures.size > 1
+        assert all(len(tally) == 24 * 3 for tally in stages)
+        assert np.array_equal(
+            ensemble.acceptance_rates,
+            [sum(tally) / len(tally) for tally in stages],
+        )
+
+    def test_a_move_that_always_accepts_has_a_rate_of_one(self, setting):
+        """With no potential a pCN proposal is a move the prior is
+        reversible under, and is never refused."""
+        ensemble = short_smc(0)(Target.from_reference(setting.prior))
+        assert np.array_equal(ensemble.acceptance_rates, [1.0])
+
+    def test_it_falls_as_the_step_grows(self, setting):
+        """What the rates are for: a step too long for the posterior shows
+        as a rate near zero where the path ends."""
+        last, mean = [], []
+        for step in (0.01, 0.1, 1.0):
+            rates = SMC(
+                PCN(step=step),
+                particles=100,
+                mutation_steps=3,
+                rng=np.random.default_rng(0),
+            )(setting.target()).acceptance_rates
+            last.append(rates[-1])
+            mean.append(rates.mean())
+        assert last[0] > last[1] > last[2]
+        assert mean[0] > mean[1] > mean[2]
+        assert last[2] < 0.1 * last[0]
+
+    def test_a_gibbs_sweep_counts_when_a_block_moved(self, gibbs_setting):
+        ensemble = SMC(
+            two_block_gibbs(),
+            particles=24,
+            mutation_steps=2,
+            rng=np.random.default_rng(0),
+        )(gibbs_setting.target())
+        rates = ensemble.acceptance_rates
+        assert rates.shape == ensemble.temperatures.shape
+        assert np.all((rates > 0.0) & (rates <= 1.0))
+
+    def test_the_workers_do_not_change_the_run(self, setting):
+        """Each particle at each stage has a stream of its own, so the run,
+        its acceptance rates among the rest, is the same on one worker and
+        on two, from the prior and from a start."""
+        target = setting.target()
+        start = setting.prior.samples(24, rng=np.random.default_rng(8))
+        assert_one_run(short_smc(5, n_jobs=1)(target), short_smc(5, n_jobs=2)(target))
+        assert_one_run(
+            short_smc(5, n_jobs=1)(target, start=start),
+            short_smc(5, n_jobs=2)(target, start=start),
+        )
+
+    def test_an_ensemble_made_without_moves_has_none(self, setting):
+        ensemble = short_smc(0)(setting.target())
+
+        def remade(**rates):
+            return WeightedEnsemble(
+                setting.prior,
+                setting.target().log_density_against_prior(),
+                ensemble.particles,
+                np.log(ensemble.weights),
+                log_normalizer=ensemble.log_normalizer,
+                temperatures=ensemble.temperatures,
+                effective_sizes=ensemble.effective_sizes,
+                **rates,
+            )
+
+        assert remade().acceptance_rates is None
+        kept = remade(acceptance_rates=ensemble.acceptance_rates)
+        assert np.array_equal(kept.acceptance_rates, ensemble.acceptance_rates)
+        with pytest.raises(ValueError, match="acceptance rates"):
+            remade(acceptance_rates=ensemble.acceptance_rates[:-1])
+
+
+class TestSystematicResampling:
+    """Six items whose expected counts, ``N w``, all lie between whole
+    numbers."""
+
+    weights = np.array([0.03, 0.07, 0.11, 0.14, 0.2, 0.45])
+
+    def counts(self, seed):
+        chosen = systematic(self.weights, rng=np.random.default_rng(seed))
+        assert chosen.shape == (6,)
+        assert np.all(np.diff(chosen) >= 0)
+        return np.bincount(chosen, minlength=6)
+
+    def test_each_count_is_the_whole_number_below_or_above(self):
+        expected = 6 * self.weights
+        for seed in range(200):
+            counts = self.counts(seed)
+            assert counts.sum() == 6
+            assert np.all(
+                (counts == np.floor(expected)) | (counts == np.ceil(expected))
+            )
+
+    def test_the_expected_count_is_the_weight(self):
+        """Over seeds, each item's mean count against ``N w``, within four
+        standard errors: a count is the whole number below, or one more
+        with the probability of the fraction left over."""
+        seeds = 2000
+        expected = 6 * self.weights
+        mean = np.mean([self.counts(seed) for seed in range(seeds)], axis=0)
+        fraction = expected - np.floor(expected)
+        error = np.sqrt(fraction * (1.0 - fraction) / seeds)
+        assert np.all(np.abs(mean - expected) < 4.0 * error)
+
+    def test_one_uniform_draw_is_all_it_takes(self):
+        """The indices are those of the points ``(u + k) / N`` among the
+        running sums of the weights, and the generator is left one draw
+        on."""
+        used, fresh = np.random.default_rng(3), np.random.default_rng(3)
+        chosen = systematic(self.weights, rng=used)
+        points = (fresh.random() + np.arange(6)) / 6
+        running = np.cumsum(self.weights)
+        assert chosen.tolist() == [int(np.sum(running < p)) for p in points]
+        assert used.random() == fresh.random()
+
+    def test_equal_weights_take_each_item_once(self):
+        chosen = systematic(np.full(8, 0.125), rng=np.random.default_rng(0))
+        assert chosen.tolist() == list(range(8))
 
 
 class TestTheMoves:
