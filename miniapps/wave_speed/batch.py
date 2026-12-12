@@ -39,16 +39,11 @@ from typing import Any
 import matplotlib.pyplot as plt
 import numpy as np
 
-from pygeoinf import (
-    EuclideanSpace,
-    LaplaceApproximation,
-    LinearOperator,
-    MonteCarloEstimator,
-)
-from pygeoinf.numerics.optimization import NewtonCG
+from pygeoinf import EuclideanSpace, LinearOperator, MonteCarloEstimator
 from pygeoinf.sampling import HMC, Chains
 from src.common import parse, part_rng, save
 from src.experiment import Experiment, batch_problem, setup
+from src.reference import find_mode, pointwise_sd, save_reference, truth_of
 from src.scale import FULL, QUICK, Scale
 
 TITLE = "Wave speed, part C"
@@ -64,69 +59,6 @@ def _record(experiment: Experiment, /) -> LinearOperator:
         return np.concatenate([np.asarray(x[2]), np.asarray(x[0])])
 
     return LinearOperator.from_callables(space, EuclideanSpace(2 * n), value)
-
-
-def _pointwise_sd(experiment: Experiment, measure: Any, /) -> np.ndarray:
-    """The standard deviation of the log speed and of the initial
-    displacement at each grid point under a Gaussian, from its covariance."""
-    space = experiment.state_space
-    grid = experiment.grid
-    deviations = []
-    for label in ("log_speed", "displacement"):
-        summand = space.subspace(label)
-        read = summand.point_evaluation_operator(list(grid)) @ space.projection(label)
-        deviations.append(
-            np.sqrt((read @ measure.covariance @ read.adjoint).diagonals()[0])
-        )
-    return np.concatenate(deviations)
-
-
-def find_mode(experiment: Experiment, problem: Any, data: Any, rng: Any, /) -> dict:
-    """The MAP and the low-rank Laplace Gaussian at it."""
-    scale = experiment.scale
-    prior = experiment.prior
-    optimizer = NewtonCG(
-        max_iterations=scale.map_iterations,
-        max_cg_iterations=scale.map_cg_iterations,
-        ftol=scale.map_ftol,
-        preconditioner=prior.covariance,
-    )
-    laplace = LaplaceApproximation.from_problem(
-        problem,
-        prior,
-        optimizer=optimizer,
-        gauss_newton=True,
-        rank=scale.laplace_rank,
-        rng=rng,
-        n_jobs=scale.n_jobs,
-    )
-    started = time.perf_counter()
-    result = laplace.solve(data)
-    seconds = time.perf_counter() - started
-    search = result.optimization
-    mode = result.model
-    residual = problem.data_space.subtract(problem.forward_operator(mode), data)
-    count = problem.data_space.dim
-    chi2 = problem.data_space.squared_norm(residual) / experiment.noise_std**2 / count
-    eigenvalues = result.measure.eigenvalues
-    print(
-        f"  the MAP: {search.iterations} Newton iterations, "
-        f"{search.evaluations} evaluations, {search.message}; chi^2 per datum "
-        f"{chi2:.3f}"
-    )
-    print(
-        f"  the Laplace Gaussian: {eigenvalues.size} directions, curvature "
-        f"through the prior from {eigenvalues[0]:.3g} to {eigenvalues[-1]:.3g}; "
-        f"{seconds:.1f} s with the search"
-    )
-    return {
-        "laplace": laplace,
-        "mode": mode,
-        "measure": result.measure,
-        "chi2": chi2,
-        "seconds": seconds,
-        "eigenvalues": eigenvalues,
-    }
 
 
 def sample(
@@ -200,7 +132,7 @@ def fields_figure(
     two standard deviations; and the initial displacement's error, whose
     bands the whole field would hide."""
     n, grid = experiment.scale.points, experiment.grid
-    prior_sd = _pointwise_sd(experiment, experiment.prior)
+    prior_sd = pointwise_sd(experiment, experiment.prior)
     mode = np.concatenate([np.asarray(found["mode"][2]), np.asarray(found["mode"][0])])
     true = np.concatenate([truth.initial_state[2], truth.initial_state[0]])
     mean, sd = sampled["mean"], sampled["sd"]
@@ -291,7 +223,7 @@ def run(scale: Scale, /, *, outdir: pathlib.Path) -> dict:
     started = time.perf_counter()
     rng = part_rng(scale.seed, "c")
     experiment = setup(scale)
-    truth = experiment.simulate(rng)
+    truth = truth_of(experiment)
     problem = batch_problem(experiment)
     data = truth.data
     n = scale.points
@@ -301,7 +233,8 @@ def run(scale: Scale, /, *, outdir: pathlib.Path) -> dict:
     )
     print("the mode and the Laplace Gaussian:")
     found = find_mode(experiment, problem, data, rng)
-    laplace_sd = _pointwise_sd(experiment, found["measure"])
+    laplace_sd = pointwise_sd(experiment, found["measure"])
+    save_reference(experiment, data, found, laplace_sd, outdir)
     true = np.concatenate([truth.initial_state[2], truth.initial_state[0]])
     mode = np.concatenate([np.asarray(found["mode"][2]), np.asarray(found["mode"][0])])
     error = mode - true

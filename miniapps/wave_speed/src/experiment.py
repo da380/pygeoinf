@@ -64,6 +64,8 @@ __all__ = [
     "OneSpeed",
     "one_speed",
     "batch_problem",
+    "readings_matrix",
+    "record_operator",
 ]
 
 #: The state's summands, in order.
@@ -354,20 +356,34 @@ def batch_problem(experiment: Experiment, /) -> ForwardProblem:
     forward map is the app's :class:`~src.model.RecordOperator`, the same
     map with its derivative's adjoint one backward run lifted to the
     state's metric once, where the library's lifts each interval's."""
-    scale = experiment.scale
     composed = experiment.problem.batch_problem(constraint="strong")
+    forward = record_operator(experiment, composed.data_space, experiment.times.size)
+    return ForwardProblem(forward, error=composed.error_measure)
+
+
+def readings_matrix(experiment: Experiment, /) -> np.ndarray:
+    """The receivers' reading as a matrix on the displacement's grid
+    values: one row a receiver."""
     displacement_space = experiment.state_space.subspace(0)
-    evaluate = displacement_space.point_evaluation_operator(list(scale.receivers))
-    readings = np.column_stack(
+    evaluate = displacement_space.point_evaluation_operator(
+        list(experiment.scale.receivers)
+    )
+    return np.column_stack(
         [evaluate(column) for column in np.eye(displacement_space.dim)]
     )
+
+
+def record_operator(
+    experiment: Experiment, data_space: Any, count: int, /
+) -> RecordOperator:
+    """The readings of *count* analyses from the state at the start of the
+    first: the record of a stretch of the window, one run from its start."""
     system = experiment.system
-    forward = RecordOperator(
+    return RecordOperator(
         experiment.state_space,
-        composed.data_space,
+        data_space,
         system.leapfrog,
-        round(scale.cadence / system.step),
-        experiment.times.size,
-        readings,
+        round(experiment.scale.cadence / system.step),
+        count,
+        readings_matrix(experiment),
     )
-    return ForwardProblem(forward, error=composed.error_measure)

@@ -64,6 +64,8 @@ class Scale:
         zoom_resolution: the spacing part B resolves each posterior to, as a
             fraction of its standard deviation.
         members: the ensemble's size.
+        large_members: the size of part D's large ensemble, several times
+            the state's dimension.
         inflation: the ensemble's multiplicative inflation of every forecast.
         snapshot_times: the times part B shows the exact posterior of the
             speed at.
@@ -82,6 +84,15 @@ class Scale:
         hmc_step: the Hamiltonian step each chain starts from.
         hmc_length: the leapfrog steps of a Hamiltonian trajectory.
         thin: a chain stores its whole state every this many kept steps.
+        speed_inflation: part D's remedy for the collapse of the log speed's
+            spread: the factor its anomalies alone are multiplied by after
+            every analysis.
+        walk_std: part D's other remedy: the standard deviation the log
+            speed's random walk adds in a unit of time, at every point.
+        cadences: part E's times between analyses, each assimilating the
+            readings up to the next.
+        mda_steps: the analyses of part E's iterated smoother, each of the
+            whole record with its errors' variances multiplied by as many.
     """
 
     name: str
@@ -109,6 +120,7 @@ class Scale:
     zoom_points: int
     zoom_resolution: float
     members: int
+    large_members: int
     inflation: float
     snapshot_times: tuple[float, ...]
     map_iterations: int
@@ -121,6 +133,10 @@ class Scale:
     hmc_step: float
     hmc_length: int
     thin: int
+    speed_inflation: float
+    walk_std: float
+    cadences: tuple[float, ...]
+    mda_steps: int
 
 
 FULL = Scale(
@@ -149,6 +165,7 @@ FULL = Scale(
     zoom_points=21,
     zoom_resolution=0.5,
     members=200,
+    large_members=1600,
     inflation=1.0,
     snapshot_times=(0.02, 0.04, 0.1, 0.3, 1.0, 2.0),
     map_iterations=40,
@@ -161,6 +178,10 @@ FULL = Scale(
     hmc_step=0.25,
     hmc_length=5,
     thin=10,
+    speed_inflation=1.02,
+    walk_std=0.005,
+    cadences=(0.02, 0.1, 0.5),
+    mda_steps=4,
 )
 QUICK = dataclasses.replace(
     FULL,
@@ -169,6 +190,7 @@ QUICK = dataclasses.replace(
     space_length=0.02,
     wave_correlation=0.08,
     members=100,
+    large_members=800,
     laplace_rank=192,
     samples=150,
     burn_in=50,
