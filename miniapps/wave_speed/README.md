@@ -197,6 +197,13 @@ little here.
   for the record is the same map at half the cost of a gradient.
 - **The ensemble's size, the inflation of the speed (1.02 an analysis) and
   the random walk (0.005 a unit of time)** are set once and not tuned.
+- **No localization.** A wave carries the speed's influence along its path
+  around the circle, so the speed at one point is truly correlated with the
+  field far from it; a taper by distance would cut those correlations. The
+  large ensemble stands in for it, to show what the sampling error costs.
+- **The largest speed stays 2.** A higher cap would need a shorter step and
+  slow every part; a run stopped by a member past it is a result, the
+  ensemble's update having moved that member somewhere the model cannot go.
 
 ## Files
 
