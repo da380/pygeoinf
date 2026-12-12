@@ -10,6 +10,11 @@ backend over an inexact adjoint wants: pass an ``rtol`` the implementation can
 meet, read the defect back, and record it falling under refinement. The
 default tolerances suit an exact implementation in double precision.
 
+Every tolerance is relative to the size of what is compared, and every
+``atol=`` defaults to zero, so the same check in other units passes or fails
+alike. A comparison whose target is zero, ``x + (-x)`` against the zero
+vector for one, takes the size of its inputs as its scale.
+
 Probe vectors come from the space's ``random`` method unless a ``measure=`` on
 the space is passed, in which case they are draws from it. ``random`` is the
 neutral default on a space with no further structure, and an unrealistic one
@@ -187,17 +192,21 @@ def _assert_close(
     axiom: str,
     *,
     rtol: float = 1e-10,
-    atol: float = 1e-12,
+    atol: float = 0.0,
+    scale: float | None = None,
     record: dict[str, float] | None = None,
 ) -> None:
     """Assert two vectors agree, measured in the space's own norm.
 
-    The residual is judged relative to the larger of the two norms, with
-    ``atol`` as an absolute floor, so a vector of any size is held to the
-    same relative agreement.
+    The residual is judged relative to ``scale``, by default the larger of
+    the two norms, so a vector of any size is held to the same relative
+    agreement; ``atol`` is an absolute allowance on top, zero unless asked
+    for. A comparison whose target is the zero vector has no size of its
+    own and passes the size of its inputs as ``scale``.
     """
     residual = space.norm(space.subtract(a, b))
-    scale = max(space.norm(a), space.norm(b))
+    if scale is None:
+        scale = max(space.norm(a), space.norm(b))
     _record(record, axiom, residual / scale if scale > 0.0 else residual)
     if residual > atol + rtol * scale:
         _fail(axiom, f"residual {residual:g} against scale {scale:g}")
@@ -210,13 +219,16 @@ def _assert_arrays_close(
     *,
     rtol: float,
     atol: float,
+    scale: float | None = None,
     record: dict[str, float] | None = None,
 ) -> None:
-    """Assert two component arrays agree, relative to the larger of their
-    Euclidean norms, with ``atol`` as an absolute floor."""
+    """Assert two component arrays agree, relative to ``scale``, by default
+    the larger of their Euclidean norms, with ``atol`` an absolute allowance
+    on top."""
     a, b = np.asarray(a, dtype=float), np.asarray(b, dtype=float)
     residual = float(np.linalg.norm(a - b))
-    scale = max(float(np.linalg.norm(a)), float(np.linalg.norm(b)))
+    if scale is None:
+        scale = max(float(np.linalg.norm(a)), float(np.linalg.norm(b)))
     _record(record, axiom, residual / scale if scale > 0.0 else residual)
     if residual > atol + rtol * scale:
         _fail(axiom, f"residual {residual:g} against scale {scale:g}")
@@ -235,8 +247,8 @@ def _assert_scalar(
 ) -> None:
     """Assert two scalars agree, relative to ``scale``.
 
-    The default scale is the larger magnitude of the two, with ``atol`` as
-    an absolute floor; a check whose expected value is zero passes the
+    The default scale is the larger magnitude of the two, with ``atol`` an
+    absolute allowance on top; a check whose expected value is zero passes the
     scale it means instead. A pairing of two vectors passes the
     Cauchy-Schwarz bound on it as ``bound``: the rounding error in
     computing it is a small multiple of machine precision times that
@@ -260,7 +272,7 @@ def check_space(
     trials: int = 5,
     rebuild: Callable[[], HilbertSpace] | None = None,
     rtol: float = 1e-10,
-    atol: float = 1e-12,
+    atol: float = 0.0,
 ) -> CheckReport:
     """Check the vector space and inner product axioms.
 
@@ -274,8 +286,11 @@ def check_space(
             constructed space that should compare equal to ``space``. Supply it
             to catch identity-based equality, which silently produces spurious
             "domain mismatch" errors later.
-        rtol: the agreement required of each identity.
-        atol: an absolute allowance on vector comparisons.
+        rtol: the agreement required of each identity, relative to the size
+            of what is compared.
+        atol: an absolute allowance added to every comparison. Zero by
+            default, and nothing else in the check is absolute: the same
+            space in other units passes or fails alike.
 
     Returns:
         The report, carrying the worst defect of each axiom.
@@ -283,8 +298,10 @@ def check_space(
     rng = resolve_rng(rng)
     defects: dict[str, float] = {}
 
-    def close(a: object, b: object, axiom: str) -> None:
-        _assert_close(space, a, b, axiom, rtol=rtol, atol=atol, record=defects)
+    def close(a: object, b: object, axiom: str, scale: float | None = None) -> None:
+        _assert_close(
+            space, a, b, axiom, rtol=rtol, atol=atol, scale=scale, record=defects
+        )
 
     def scalar(
         value: float,
@@ -344,10 +361,12 @@ def check_space(
             "addition associates",
         )
         close(space.add(x, space.zero()), x, "zero is the additive identity")
+        # Both sides are zero: the scale is the vector negated.
         close(
             space.add(x, space.negative(x)),
             space.zero(),
             "negation inverts addition",
+            scale=space.norm(x),
         )
         close(space.scale(1.0, x), x, "scaling by one is the identity")
         close(
@@ -446,7 +465,7 @@ def check_coordinates(
     measure: ProbabilityMeasure | None = None,
     trials: int = 5,
     rtol: float = 1e-10,
-    atol: float = 1e-12,
+    atol: float = 0.0,
 ) -> CheckReport:
     """Check the coordinate map, the Gram matrix, and the pairing axiom.
 
@@ -460,7 +479,9 @@ def check_coordinates(
         rtol: the agreement required of each identity. The ``solve_gram``
             round trip is allowed ``1e-8`` even under a tighter ``rtol``,
             because a Gram solve may be iterative.
-        atol: an absolute allowance on vector comparisons.
+        atol: an absolute allowance added to every comparison. Zero by
+            default, and nothing else in the check is absolute: the same
+            space in other units passes or fails alike.
 
     Returns:
         The report, carrying the worst defect of each axiom.
@@ -1763,13 +1784,22 @@ def check_affine(
     domain, codomain = operator.domain, operator.codomain
     linear = operator.linear_part
 
+    # The translation may be zero, and then has no size of its own: the
+    # scale takes in the linear part's at a probe.
+    at_zero = operator(domain.zero())
+    translation = operator.translation
     _assert_close(
         codomain,
-        operator(domain.zero()),
-        operator.translation,
+        at_zero,
+        translation,
         "applying the operator to zero recovers the translation",
         rtol=rtol,
         atol=atol,
+        scale=max(
+            codomain.norm(at_zero),
+            codomain.norm(translation),
+            codomain.norm(linear(_draw(domain, rng, measure))),
+        ),
         record=defects,
     )
     for _ in range(trials):
@@ -2189,6 +2219,26 @@ def check_stationary_measure(
 
     declared = stationary.has_expectation and stationary.has_covariance
     if declared and forecast.has_expectation and forecast.has_covariance:
+        images = [stationary.covariance(probe) for probe in probes]
+        for probe, image in zip(probes, images):
+            _assert_close(
+                space,
+                forecast.covariance(probe),
+                image,
+                "the covariance is unchanged by the forecast",
+                rtol=rtol,
+                atol=atol,
+                record=defects,
+            )
+        # An expectation is often zero, and then has no size of its own: the
+        # scale takes in the measure's standard deviation along the probes.
+        spread = max(
+            (
+                np.sqrt(max(space.inner_product(probe, image), 0.0)) / space.norm(probe)
+                for probe, image in zip(probes, images)
+            ),
+            default=0.0,
+        )
         _assert_close(
             space,
             forecast.expectation,
@@ -2196,18 +2246,13 @@ def check_stationary_measure(
             "the expectation is unchanged by the forecast",
             rtol=rtol,
             atol=atol,
+            scale=max(
+                space.norm(forecast.expectation),
+                space.norm(stationary.expectation),
+                float(spread),
+            ),
             record=defects,
         )
-        for probe in probes:
-            _assert_close(
-                space,
-                forecast.covariance(probe),
-                stationary.covariance(probe),
-                "the covariance is unchanged by the forecast",
-                rtol=rtol,
-                atol=atol,
-                record=defects,
-            )
         return CheckReport("check_stationary_measure", defects)
 
     def projections(
