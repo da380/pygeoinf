@@ -37,12 +37,18 @@ from typing import Any
 import numpy as np
 from scipy.optimize import brentq
 
-from pygeoinf import DirectSum, EuclideanSpace, GaussianMeasure, LinearForwardProblem
+from pygeoinf import (
+    CholeskySolver,
+    DirectSum,
+    EuclideanSpace,
+    GaussianMeasure,
+    LinearForwardProblem,
+)
 from pygeoinf.assimilation import AssimilationProblem, SimulatedTrajectory
 from pygeoinf.probability.base import product
 from pygeoinf.symmetric_space import circle
 
-from .model import WaveSpeedSystem, stable_step
+from .model import FixedSpeedSystem, WaveSpeedSystem, stable_step
 from .scale import Scale
 
 __all__ = [
@@ -52,7 +58,10 @@ __all__ = [
     "correlation_length",
     "matched_spectrum",
     "priors",
+    "observations",
     "setup",
+    "OneSpeed",
+    "one_speed",
 ]
 
 #: The state's summands, in order.
@@ -73,7 +82,8 @@ class Experiment:
         speed_prior: its log speed's marginal.
         displacement_prior: its initial displacement's.
         velocity_prior: its initial velocity's.
-        receivers: the displacement at the receivers, from the state.
+        receivers: the displacement at the receivers, from the state,
+            assembled.
         noise_std: the data's error standard deviation.
         times: the analyses' times.
         problem: the assimilation problem.
@@ -201,6 +211,30 @@ def priors(
     return speed, displacement, velocity
 
 
+def observations(
+    state_space: DirectSum, scale: Scale, noise_std: float, /
+) -> tuple[Any, list]:
+    """The receivers' reading of the displacement summand of *state_space*,
+    and the record: a reading at every analysis time, each with a Cholesky
+    factorization of its six-by-six data-space system as its solver.
+
+    The reading is assembled into a matrix, six rows: applied at every
+    analysis to every column of a dense covariance, it is a matrix product
+    and not six point evaluations through the Fourier series."""
+    displacement_space = state_space.subspace(0)
+    receivers = (
+        displacement_space.point_evaluation_operator(list(scale.receivers))
+        @ state_space.projection("displacement")
+    ).assembled()
+    error = GaussianMeasure.from_standard_deviation(
+        EuclideanSpace(len(scale.receivers)), noise_std
+    )
+    reading = LinearForwardProblem(receivers, error=error)
+    count = round(scale.window / scale.cadence)
+    times = scale.cadence * np.arange(1, count + 1)
+    return receivers, [(t, reading, CholeskySolver()) for t in times]
+
+
 def setup(scale: Scale, /) -> Experiment:
     """The experiment at a scale."""
     state_space = spaces(scale)
@@ -209,19 +243,11 @@ def setup(scale: Scale, /) -> Experiment:
     prior = product([displacement, velocity, speed], labels=LABELS)
     step = stable_step(displacement_space, scale.max_speed, scale.cfl, scale.cadence)
     system = WaveSpeedSystem(state_space, step=step, max_speed=scale.max_speed)
-    receivers = displacement_space.point_evaluation_operator(
-        list(scale.receivers)
-    ) @ state_space.projection("displacement")
     noise_std = scale.noise_fraction * float(
         np.sqrt(displacement_space.pointwise_variance_at(displacement, [0.0])[0])
     )
-    error = GaussianMeasure.from_standard_deviation(
-        EuclideanSpace(len(scale.receivers)), noise_std
-    )
-    reading = LinearForwardProblem(receivers, error=error)
-    count = round(scale.window / scale.cadence)
-    times = scale.cadence * np.arange(1, count + 1)
-    problem = AssimilationProblem(system, [(t, reading) for t in times])
+    receivers, record = observations(state_space, scale, noise_std)
+    problem = AssimilationProblem(system, record)
     return Experiment(
         scale=scale,
         state_space=state_space,
@@ -232,6 +258,86 @@ def setup(scale: Scale, /) -> Experiment:
         velocity_prior=velocity,
         receivers=receivers,
         noise_std=noise_std,
-        times=times,
+        times=np.array([entry[0] for entry in record]),
         problem=problem,
+    )
+
+
+@dataclasses.dataclass(frozen=True)
+class OneSpeed:
+    """The experiment with the wave speed constant around the circle.
+
+    The augmented state is ``(u, v, s)``, ``s`` the log speed, one number,
+    with a Gaussian prior of the field's pointwise standard deviation. Given
+    ``s`` the problem is linear and Gaussian in ``(u, v)``:
+    :meth:`fixed` is that problem, whose Kalman filter's evidence is
+    ``p(data | s)`` exactly.
+
+    Attributes:
+        experiment: the field's experiment, whose priors on the initial
+            displacement and velocity are kept.
+        state_space: the direct sum of the displacement's, the velocity's
+            and the log speed's spaces, the last one-dimensional.
+        system: the augmented wave equation at one speed.
+        speed_prior: the log speed's prior.
+        prior: the joint prior on the initial state.
+        problem: the assimilation problem.
+        wave_space: the direct sum of the displacement's and the velocity's
+            spaces, the state of :meth:`fixed`.
+        wave_prior: the prior on the initial ``(u, v)``.
+    """
+
+    experiment: Experiment
+    state_space: DirectSum
+    system: WaveSpeedSystem
+    speed_prior: GaussianMeasure
+    prior: GaussianMeasure
+    problem: AssimilationProblem
+    wave_space: DirectSum
+    wave_prior: GaussianMeasure
+
+    def fixed(self, log_speed: float, /) -> AssimilationProblem:
+        """The problem in ``(u, v)`` at a known log speed: the same steps
+        and the same record."""
+        experiment = self.experiment
+        scale = experiment.scale
+        system = FixedSpeedSystem(
+            self.wave_space,
+            log_speed=log_speed,
+            step=experiment.system.step,
+            max_speed=scale.max_speed,
+        )
+        _, record = observations(self.wave_space, scale, experiment.noise_std)
+        return AssimilationProblem(system, record)
+
+    def simulate(self, rng: np.random.Generator, /) -> SimulatedTrajectory:
+        """A draw of the truth from the joint prior, and its data."""
+        return self.problem.simulate(self.prior, rng=rng)
+
+
+def one_speed(experiment: Experiment, /) -> OneSpeed:
+    """The experiment with one wave speed around the circle."""
+    scale = experiment.scale
+    displacement_space, velocity_space, _ = experiment.state_space.subspaces
+    state_space = DirectSum(
+        [displacement_space, velocity_space, EuclideanSpace(1)], labels=LABELS
+    )
+    wave_space = DirectSum([displacement_space, velocity_space], labels=LABELS[:2])
+    speed_prior = GaussianMeasure.from_standard_deviation(
+        EuclideanSpace(1), scale.speed_std
+    )
+    waves = [experiment.displacement_prior, experiment.velocity_prior]
+    system = WaveSpeedSystem(
+        state_space, step=experiment.system.step, max_speed=scale.max_speed
+    )
+    _, record = observations(state_space, scale, experiment.noise_std)
+    return OneSpeed(
+        experiment=experiment,
+        state_space=state_space,
+        system=system,
+        speed_prior=speed_prior,
+        prior=product([*waves, speed_prior], labels=LABELS),
+        problem=AssimilationProblem(system, record),
+        wave_space=wave_space,
+        wave_prior=product(waves, labels=LABELS[:2]),
     )

@@ -36,11 +36,10 @@ from typing import Any
 import matplotlib.pyplot as plt
 import numpy as np
 
-from pygeoinf import DirectSum, EuclideanSpace, GaussianMeasure, testing
-from pygeoinf.probability.base import product
+from pygeoinf import testing
 from src.common import parse, part_rng, save
-from src.experiment import Experiment, setup
-from src.model import WaveSpeedSystem, exact_constant_speed
+from src.experiment import Experiment, one_speed, setup
+from src.model import exact_constant_speed
 from src.scale import FULL, QUICK, Scale
 
 TITLE = "Wave speed, part A"
@@ -393,21 +392,10 @@ def library_checks(
     print(f"  composition rule {composition.worst:.1e} (the same steps either way)")
 
     # The same model with one speed around the circle, as part B runs it.
-    displacement_space, velocity_space, _ = experiment.state_space.subspaces
-    one = DirectSum(
-        [displacement_space, velocity_space, EuclideanSpace(1)],
-        labels=experiment.state_space.labels,
-    )
-    one_system = WaveSpeedSystem(one, step=system.step, max_speed=scale.max_speed)
+    one = one_speed(experiment)
     one_point = (point[0], point[1], np.array([0.05]))
-    flow = one_system.propagator(scale.window)
-    one_prior = product(
-        [
-            experiment.displacement_prior,
-            experiment.velocity_prior,
-            GaussianMeasure.from_standard_deviation(EuclideanSpace(1), scale.speed_std),
-        ]
-    )
+    flow = one.system.propagator(scale.window)
+    one_prior = one.prior
     derivative = testing.check_derivative(flow, one_point, measure=one_prior, rng=rng)
     adjoint = testing.check_operator(
         flow.at(one_point).derivative, measure=one_prior, rng=rng

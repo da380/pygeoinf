@@ -54,7 +54,7 @@ import numpy as np
 from scipy.fft import irfft, rfft
 
 from pygeoinf import DirectSum, EuclideanSpace, LinearOperator, Linearization, Operator
-from pygeoinf.assimilation import AutonomousSystem
+from pygeoinf.assimilation import AutonomousSystem, LinearAutonomousSystem
 from pygeoinf.symmetric_space.circle import Circle
 
 __all__ = [
@@ -62,6 +62,7 @@ __all__ = [
     "Leapfrog",
     "Trajectory",
     "WaveSpeedSystem",
+    "FixedSpeedSystem",
     "stable_step",
     "exact_constant_speed",
 ]
@@ -358,6 +359,25 @@ class Leapfrog:
             )
         return lu, lv, la
 
+    def run_transposed(
+        self, wu: np.ndarray, wv: np.ndarray, coefficient: np.ndarray, steps: int, /
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """The transpose of :meth:`run` at a fixed coefficient, which is
+        linear in ``(u, v)``: the weights on the end state carried back to
+        the start, the steps transposed and in reverse. No trajectory is
+        needed, since the coefficient does not move."""
+        operator = self.operator(coefficient)
+        half = 0.5 * self.step
+        lu = np.array(wu, dtype=float)
+        lv = np.array(wv, dtype=float)
+        pushed = operator(lv)
+        for _ in range(steps):
+            lu = lu - half * pushed
+            lv = lv + self.step * lu
+            pushed = operator(lv)
+            lu = lu - half * pushed
+        return lu, lv
+
     def energy(self, u: np.ndarray, v: np.ndarray, coefficient: np.ndarray, /) -> float:
         """``(|v|^2 + <u, B(a) u>) / 2`` in the ``L2`` inner product, which
         leapfrog keeps bounded with no drift."""
@@ -476,7 +496,79 @@ class _AugmentedFlow(Operator):
         return f"AugmentedFlow({self._steps} steps of {self._leapfrog.step:g})"
 
 
-class WaveSpeedSystem(AutonomousSystem):
+class _SteppedSystem(AutonomousSystem):
+    """A system whose propagator is a whole number of leapfrog steps.
+
+    An elapsed time is read as the whole number of steps nearest it when it
+    is that number to rounding, and refused otherwise; from two times the
+    rounding allowed is that of the times themselves, so that times formed
+    by adding intervals are read as the steps they are however long the
+    record. Subclasses build the propagator over a number of steps,
+    :meth:`_steps_propagator`.
+    """
+
+    def __init__(self, state_space: DirectSum, leapfrog: Leapfrog, /) -> None:
+        super().__init__(state_space)
+        self._leapfrog = leapfrog
+
+    @property
+    def leapfrog(self) -> Leapfrog:
+        """The stepper, with a run's tangent and adjoint."""
+        return self._leapfrog
+
+    @property
+    def step(self) -> float:
+        """The time step."""
+        return self._leapfrog.step
+
+    def propagator(self, *times: float) -> Operator:
+        """``Phi(duration)``, or ``Phi(t, s) == Phi(t - s)`` from two times:
+        a whole number of leapfrog steps.
+
+        Raises:
+            ValueError: if the elapsed time is not a whole number of steps,
+                or runs backward.
+        """
+        if len(times) != 2:
+            return super().propagator(*times)
+        later, earlier = float(times[0]), float(times[1])
+        steps = self._whole_steps(later - earlier, max(abs(later), abs(earlier)))
+        return super().propagator(steps * self.step)
+
+    def _propagator(self, duration: float, /) -> Operator:
+        steps = self._whole_steps(duration, 0.0)
+        if steps == 0:
+            return LinearOperator.identity(self._state_space)
+        return self._steps_propagator(steps)
+
+    def _steps_propagator(self, steps: int, /) -> Operator:
+        """The propagator over a positive number of steps."""
+        raise NotImplementedError
+
+    def _whole_steps(self, duration: float, largest: float, /) -> int:
+        """The number of steps an elapsed time is, *largest* the larger in
+        magnitude of the two times it is the difference of (zero when it was
+        given alone)."""
+        duration, step = float(duration), self.step
+        if not (math.isfinite(duration) and math.isfinite(largest)):
+            raise ValueError(f"The elapsed time is {duration:g}; it must be finite.")
+        count = duration / step
+        steps = round(count)
+        slack = _ULPS * np.finfo(float).eps * max(1.0, abs(count), largest / step)
+        if abs(count - steps) > slack:
+            raise ValueError(
+                f"The elapsed time is {duration!r}, {count!r} steps of "
+                f"{step:g}: the propagator exists for whole numbers of steps "
+                "only."
+            )
+        if steps < 0:
+            raise ValueError(
+                f"The elapsed time is {duration:g}: the propagator runs forward."
+            )
+        return steps
+
+
+class WaveSpeedSystem(_SteppedSystem):
     """The wave equation with its log wave speed in the state.
 
     The state is ``(u, v, theta)`` on a direct sum of three spaces: the
@@ -485,9 +577,7 @@ class WaveSpeedSystem(AutonomousSystem):
     for a speed constant around the circle. ``theta`` does not change in
     time. The propagator over an elapsed time is that many leapfrog steps,
     which compose exactly, and carries its derivative, the tangent-linear
-    model, with its adjoint in the state space's metric. An elapsed time is
-    read as the whole number of steps nearest it when it is that number to
-    rounding, and refused otherwise.
+    model, with its adjoint in the state space's metric.
     """
 
     def __init__(
@@ -527,64 +617,95 @@ class WaveSpeedSystem(AutonomousSystem):
                     "The velocity is a circle on the displacement's grid, and "
                     "the log speed one too, or a single number."
                 )
-        super().__init__(state_space)
-        self._leapfrog = Leapfrog(displacement, step, max_speed)
+        super().__init__(state_space, Leapfrog(displacement, step, max_speed))
 
-    @property
-    def leapfrog(self) -> Leapfrog:
-        """The stepper, with the run's tangent and adjoint."""
-        return self._leapfrog
-
-    @property
-    def step(self) -> float:
-        """The time step."""
-        return self._leapfrog.step
-
-    def propagator(self, *times: float) -> Operator:
-        """``Phi(duration)``, or ``Phi(t, s) == Phi(t - s)`` from two times:
-        a whole number of leapfrog steps.
-
-        From two times the rounding allowed is that of the times themselves,
-        so that times formed by adding intervals are read as the steps they
-        are however long the record.
-
-        Raises:
-            ValueError: if the elapsed time is not a whole number of steps,
-                or runs backward.
-        """
-        if len(times) != 2:
-            return super().propagator(*times)
-        later, earlier = float(times[0]), float(times[1])
-        steps = self._whole_steps(later - earlier, max(abs(later), abs(earlier)))
-        return super().propagator(steps * self.step)
-
-    def _propagator(self, duration: float, /) -> Operator:
-        steps = self._whole_steps(duration, 0.0)
-        if steps == 0:
-            return LinearOperator.identity(self._state_space)
+    def _steps_propagator(self, steps: int, /) -> Operator:
         return _AugmentedFlow(self._state_space, self._leapfrog, steps)
-
-    def _whole_steps(self, duration: float, largest: float, /) -> int:
-        """The number of steps an elapsed time is, *largest* the larger in
-        magnitude of the two times it is the difference of (zero when it was
-        given alone)."""
-        duration, step = float(duration), self.step
-        if not (math.isfinite(duration) and math.isfinite(largest)):
-            raise ValueError(f"The elapsed time is {duration:g}; it must be finite.")
-        count = duration / step
-        steps = round(count)
-        slack = _ULPS * np.finfo(float).eps * max(1.0, abs(count), largest / step)
-        if abs(count - steps) > slack:
-            raise ValueError(
-                f"The elapsed time is {duration!r}, {count!r} steps of "
-                f"{step:g}: the propagator exists for whole numbers of steps "
-                "only."
-            )
-        if steps < 0:
-            raise ValueError(
-                f"The elapsed time is {duration:g}: the propagator runs forward."
-            )
-        return steps
 
     def __repr__(self) -> str:
         return f"WaveSpeedSystem({self._state_space.dim}, step={self.step:g})"
+
+
+class FixedSpeedSystem(_SteppedSystem, LinearAutonomousSystem):
+    """The wave equation at one known, constant wave speed: linear.
+
+    The state is ``(u, v)`` on the direct sum of the displacement's and the
+    velocity's spaces, circles on one grid, and the propagator over an
+    elapsed time is that many leapfrog steps at the speed, the steps the
+    augmented system takes at the same speed. The propagator is assembled
+    into a matrix when it is first asked for, by one run from each basis
+    vector, and kept for its elapsed time, so that a filter that propagates
+    a dense covariance over equal intervals multiplies matrices; its adjoint
+    is the transposed steps, taken in the state space's metric.
+    """
+
+    def __init__(
+        self,
+        state_space: DirectSum,
+        /,
+        *,
+        log_speed: float,
+        step: float,
+        max_speed: float,
+    ) -> None:
+        """
+        Args:
+            state_space: the direct sum of the displacement's and the
+                velocity's spaces.
+            log_speed: ``log c``, the same everywhere.
+            step: the time step.
+            max_speed: the largest wave speed the step is stable at.
+
+        Raises:
+            ValueError: if the summands do not fit, the step is not stable at
+                the largest speed, or the log speed is not finite.
+            SpeedTooHigh: if the speed exceeds the largest.
+        """
+        if not isinstance(state_space, DirectSum) or len(state_space.subspaces) != 2:
+            raise ValueError(
+                "The state space is the direct sum of the displacement's and "
+                "the velocity's spaces."
+            )
+        displacement, velocity = state_space.subspaces
+        if not (
+            isinstance(displacement, Circle)
+            and isinstance(velocity, Circle)
+            and velocity.shape == displacement.shape
+            and np.isclose(velocity.lengths[0], displacement.lengths[0])
+        ):
+            raise ValueError(
+                "The displacement and the velocity share one circle's grid."
+            )
+        leapfrog = Leapfrog(displacement, step, max_speed)
+        super().__init__(state_space, leapfrog)
+        self._log_speed = float(log_speed)
+        self._coefficient = leapfrog.coefficient_of(
+            np.full(displacement.shape, self._log_speed)
+        )
+
+    @property
+    def log_speed(self) -> float:
+        """``log c``."""
+        return self._log_speed
+
+    def _steps_propagator(self, steps: int, /) -> LinearOperator:
+        leapfrog, coefficient = self._leapfrog, self._coefficient
+        grid = leapfrog.space
+
+        def value(x: tuple) -> tuple:
+            u, v, _ = leapfrog.run(x[0], x[1], coefficient, steps)
+            return (u, v)
+
+        def adjoint(y: tuple) -> tuple:
+            return leapfrog.run_transposed(y[0], y[1], coefficient, steps)
+
+        base = DirectSum([grid, grid], labels=self._state_space.labels)
+        formal = LinearOperator.from_callables(base, base, value, adjoint=adjoint)
+        space = self._state_space
+        return LinearOperator.from_formal_adjoint(space, space, formal).assembled()
+
+    def __repr__(self) -> str:
+        return (
+            f"FixedSpeedSystem({self._state_space.dim}, speed "
+            f"{math.exp(self._log_speed):.4g}, step={self.step:g})"
+        )

@@ -1,9 +1,11 @@
 """The scale: every setting of a run, with a quick and a full preset.
 
 Every field is an option of the scripts' command line, of its own name. The
-window and the cadence are the same at both presets; the full one has four
-times the grid points and initial wavelets as short as a few hundredths of
-the circle, the quick one longer wavelets that 64 points resolve.
+window and the cadence are the same at both presets; the full one has twice
+the grid points and initial wavelets as short as a few hundredths of the
+circle, the quick one longer wavelets that 64 points resolve. Both are small
+enough that every method, the ones with dense covariances included, runs in
+minutes.
 """
 
 from __future__ import annotations
@@ -54,6 +56,17 @@ class Scale:
         taylor_steps: the steps of part A's Taylor tests, falling.
         timing_repeats: how many times part A times each kind of run.
         draws: the draws part A measures each prior's correlation from.
+        n_jobs: the workers, processes, of part B's grid of speeds.
+        grid_points: the points of part B's grid of speeds over the prior,
+            four standard deviations each side.
+        zoom_points: the points of each finer grid part B lays around the
+            best speed so far, one spacing of the grid before each side.
+        zoom_resolution: the spacing part B resolves each posterior to, as a
+            fraction of its standard deviation.
+        members: the ensemble's size.
+        inflation: the ensemble's multiplicative inflation of every forecast.
+        snapshot_times: the times part B shows the exact posterior of the
+            speed at.
     """
 
     name: str
@@ -76,12 +89,19 @@ class Scale:
     taylor_steps: tuple[float, ...]
     timing_repeats: int
     draws: int
+    n_jobs: int
+    grid_points: int
+    zoom_points: int
+    zoom_resolution: float
+    members: int
+    inflation: float
+    snapshot_times: tuple[float, ...]
 
 
 FULL = Scale(
     name="full",
     seed=2026,
-    points=256,
+    points=128,
     space_length=0.01,
     speed_space_order=1.0,
     speed_std=0.15,
@@ -91,7 +111,7 @@ FULL = Scale(
     wave_smoothness=2.0,
     max_speed=2.0,
     cfl=0.8,
-    cadence=0.01,
+    cadence=0.02,
     window=2.0,
     receivers=(0.06, 0.19, 0.37, 0.46, 0.71, 0.84),
     noise_fraction=0.05,
@@ -99,6 +119,13 @@ FULL = Scale(
     taylor_steps=(1e-1, 3e-2, 1e-2, 3e-3, 1e-3, 3e-4, 1e-4),
     timing_repeats=3,
     draws=2000,
+    n_jobs=8,
+    grid_points=25,
+    zoom_points=21,
+    zoom_resolution=0.5,
+    members=200,
+    inflation=1.0,
+    snapshot_times=(0.02, 0.04, 0.1, 0.3, 1.0, 2.0),
 )
 QUICK = dataclasses.replace(
     FULL,
@@ -106,4 +133,5 @@ QUICK = dataclasses.replace(
     points=64,
     space_length=0.02,
     wave_correlation=0.08,
+    members=100,
 )

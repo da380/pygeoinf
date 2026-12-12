@@ -115,8 +115,8 @@ against a reference, not a real application.
 - Six fixed receivers at irregular positions reading `u` (point evaluation
   on the `u` summand); noise isotropic on the data space, about 5% of `u`'s
   prior standard deviation at a point.
-- An analysis every 0.01 (a hundred a circuit), all six read at each. A
-  window of two circuits, 200 analyses.
+- An analysis every 0.02 (fifty a circuit), all six read at each. A
+  window of two circuits, 100 analyses.
 - **One `AssimilationProblem`** on the direct sum `(u, v, theta)`, its
   system autonomous, the propagator `(u, v, theta) -> (Phi_theta(u, v),
   theta)` an `Operator` with its derivative. It gives the sequential
@@ -191,8 +191,8 @@ quick scale).
   remedy, inflation on `theta` alone, a small random walk. One run with a
   taper by distance, to show the bias a local taper puts on `theta` here
   (section 8), stated as one line of the results.
-- **E, cadence** (`cadence.py`). The EnKF at analysis intervals 0.01, 0.05
-  and 0.25; the ensemble smoother, all the data as one observation whose map
+- **E, cadence** (`cadence.py`). The EnKF at analysis intervals 0.02, 0.1
+  and 0.5; the ensemble smoother, all the data as one observation whose map
   runs the window; an iterated smoother (multiple data assimilation, the
   same data analysed several times with errors inflated so that the
   inflations' reciprocals sum to one), tried in the app first as repeated
@@ -216,7 +216,7 @@ quick scale).
 
 HMC on the joint unknown `(u_0, v_0, theta)` with the Laplace approximation
 at the MAP as its reference: the posterior is far narrower than the prior
-(1200 data at 5% noise), so a prior reference would barely move, while the
+(600 data at 5% noise), so a prior reference would barely move, while the
 Laplace reference already has the posterior's local shape; the Metropolis
 correction keeps it exact whatever the step. Adjoint gradients. Chains as
 processes (pure NumPy pickles). A mixture reference over several MAPs, or
@@ -227,16 +227,17 @@ modes, used only if part B shows the field case has them.
 
 | | quick | full |
 |---|---|---|
-| grid points | 64 | 256 |
-| augmented state | 192 | 768 |
+| grid points | 64 | 128 |
+| augmented state | 192 | 384 |
 | ensemble members | 100 | 200 |
 | chains, samples each | 4, 500 | 4, 1000 |
 | initial state's length | longer, resolved on 64 points | a few hundredths |
 
-The window (two circuits) and the cadence (0.01) are the same at both. At
-256 points a step is about 0.001 and a run over the window about 40 ms; a
-gradient about two runs. Estimates to be measured at stage 2, before
-anything is run at full.
+The window (two circuits) and the cadence (0.02) are the same at both. The
+app is small on purpose: every method runs at both scales, the ones that
+hold a dense covariance included, each part in minutes. The cost that sets
+the scale is part B's reference, a Kalman filter with a dense covariance
+over the record for each of some hundred and seventy speeds.
 
 ## 11. Layout
 
