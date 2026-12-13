@@ -28,6 +28,14 @@ three kinds, each the same thing whatever the discretization:
   assumed at all; linearized about a model when the forward operator is
   nonlinear.
 
+A state that evolves in time and is observed as it goes is posed in
+`pygeoinf.assimilation`, either as one inverse problem over the whole record
+or one observation at a time: by the Kalman filter and smoother, exact for
+a linear problem with Gaussian measures; by the extended, ensemble and
+particle filters for a nonlinear one; and, given bounds in place of
+probabilities, by a set-membership filter whose ellipsoids are certain to
+hold the state.
+
 The same code runs on a function on a circle, a sphere, a disk or a ball,
 in a flat layer, on a layered planet, on a finite element space, or on a vector type a C++
 code owns, because nothing in it reaches past the space's own arithmetic.
