@@ -1131,6 +1131,7 @@ class SampledRemainder(RemainderBound):
         across: Callable[[], Any] | None = None,
         within: Subset | None = None,
         shape: str = "box",
+        n_jobs: int | None = None,
     ) -> None:
         """
         Args:
@@ -1155,6 +1156,12 @@ class SampledRemainder(RemainderBound):
             within: a set with a projection, the constraint set, that each
                 sampled model is brought into, so that the models sampled
                 are models the cell and the set both allow.
+            n_jobs: worker processes for the evaluations of the forward
+                operator at a cell's sampled models, and for the Lanczos
+                estimates at the models of a curvature bound, one for each
+                model. Serial by default. Inside a worker, as in a search
+                over cells that has workers of its own, the loops are
+                serial.
 
         Raises:
             ValueError: if the safety factor is below one, or the shape is
@@ -1171,6 +1178,7 @@ class SampledRemainder(RemainderBound):
         self._seed = int(resolve_rng(rng).integers(2**63 - 1))
         self._within = within
         self._shape = shape
+        self._n_jobs = n_jobs
         self._across = (
             None if across is None else [across() for _ in range(self._samples)]
         )
@@ -1265,7 +1273,7 @@ class SampledRemainder(RemainderBound):
         linearization = self._forward.at(cell.center)
         _finite(data_space, linearization.value)
         evaluations = 1
-        coefficients, sizes, where = [], [], []
+        models, places = [], []
         for index, multiples in enumerate(self._slab_points(count)):
             model = cell.point(multiples * cell.half_widths)
             if self._across is not None:
@@ -1285,14 +1293,23 @@ class SampledRemainder(RemainderBound):
                     model = space.axpy(room / size, step, model)
             if self._within is not None:
                 model = self._within.project(model)
-            evaluations += 1
+            models.append(model)
+            places.append(multiples)
+        forward = self._forward
+
+        def departure_at(model: Any) -> Any:
             try:
-                departure = _finite(
-                    data_space, _remainder(self._forward, linearization, model)
-                )
+                return _finite(data_space, _remainder(forward, linearization, model))
             except EvaluationError:
                 # Where the operator cannot evaluate there is no model to
                 # fit the data, and nothing for the remainder to bound.
+                return None
+
+        departures = parallel_map(departure_at, models, n_jobs=self._n_jobs)
+        evaluations += len(models)
+        coefficients, sizes, where = [], [], []
+        for departure, multiples in zip(departures, places):
+            if departure is None:
                 continue
             coefficients.append(data_space.to_components(departure))
             sizes.append(float(data_space.norm(departure)))
@@ -1395,6 +1412,7 @@ class SampledRemainder(RemainderBound):
             points,
             starts,
             safety=self._safety,
+            n_jobs=self._n_jobs,
         )
 
 
@@ -1690,6 +1708,7 @@ class _SampledCurvature(CurvatureBound):
         /,
         *,
         safety: float,
+        n_jobs: int | None = None,
     ) -> None:
         super().__init__(ball, forward.codomain, certified=False)
         self._forward = forward
@@ -1703,6 +1722,7 @@ class _SampledCurvature(CurvatureBound):
         self._points = tuple(points)
         self._starts = tuple(starts)
         self._safety = float(safety)
+        self._n_jobs = n_jobs
         # The Hessian-vector products spent so far.
         self.applications = 0
         # The direction last asked about, with the model the estimate was
@@ -1714,13 +1734,15 @@ class _SampledCurvature(CurvatureBound):
         """The models the curvature is estimated at."""
         return self._points
 
-    def _at(self, point: Any, start: Any, unit: Any) -> tuple[float, Any]:
-        """The Lanczos estimate of the largest eigenvalue of ``−∇²(λ, F)`` at one model, and its Ritz vector."""
+    def _at(self, point: Any, start: Any, unit: Any) -> tuple[float, Any, int]:
+        """The Lanczos estimate of the largest eigenvalue of ``−∇²(λ, F)`` at one model, its Ritz vector, and the Hessian-vector products it took."""
         space, forward, lift = self._space, self._forward, self._lift
         negated = self._data_space.negative(unit)
+        count = 0
 
         def apply(vector: Any) -> Any:
-            self.applications += 1
+            nonlocal count
+            count += 1
             curved = forward.second_derivative(point, vector).adjoint(negated)
             return curved if lift is None else lift(curved)
 
@@ -1728,25 +1750,33 @@ class _SampledCurvature(CurvatureBound):
         if float(space.norm(start)) == 0.0:
             start = space.subtract(point, self._ball.center)
             if float(space.norm(start)) == 0.0:
-                return float("-inf"), None
+                return float("-inf"), None, 0
         steps = min(_CURVATURE_STEPS, space.dim)
         basis, matrix = lanczos_tridiagonalize(operator, start, steps)
         values, vectors = np.linalg.eigh(matrix)
         ritz = space.zero()
         for coefficient, vector in zip(vectors[:, -1], basis):
             ritz = space.axpy(float(coefficient), vector, ritz)
-        return float(values[-1]), ritz
+        return float(values[-1]), ritz, count
 
     def _unit_value(self, unit: Any) -> float:
-        largest, worst = float("-inf"), None
-        for point, start in zip(self._points, self._starts):
+        def estimate(pair: tuple[Any, Any]) -> tuple[float, Any, int] | None:
             try:
-                found, ritz = self._at(point, start, unit)
+                return self._at(*pair, unit)
             except EvaluationError:
                 # No model where the operator cannot be evaluated.
+                return None
+
+        pairs = list(zip(self._points, self._starts))
+        estimates = parallel_map(estimate, pairs, n_jobs=self._n_jobs)
+        largest, worst = float("-inf"), None
+        for (point, _), found in zip(pairs, estimates):
+            if found is None:
                 continue
-            if np.isfinite(found) and found > largest:
-                largest, worst = found, (unit, point, ritz)
+            value, ritz, count = found
+            self.applications += count
+            if np.isfinite(value) and value > largest:
+                largest, worst = value, (unit, point, ritz)
         if worst is None:
             raise ValueError(
                 "The curvature could be estimated at none of the sampled models."
@@ -1809,6 +1839,41 @@ def _checked(forward: Operator) -> Operator:
         if forward.has_second_derivative
         else None,
         linearize=linearize,
+    )
+
+
+def _finite_gradient(misfit: Functional, /) -> Functional:
+    """The misfit of the data, raising an evaluation error where its gradient is not finite.
+
+    The gradient is the forward operator's derivative, adjoint, applied to
+    the gradient of the noise set's level at the residual, and it can
+    overflow where the misfit does not: the derivative is larger than the
+    value, or its product with a large residual is. A gradient too large
+    for its norm to be represented is taken as one that is not finite, as
+    a value is by the forward operator's own check. A search then backs off
+    from the model, as from one where the value is not finite, instead of
+    carrying infinities into its arithmetic and into the solves with the
+    model space's metric.
+    """
+    space = misfit.domain
+
+    def linearize(model: Any) -> QuadraticModel:
+        local = misfit.at(model)
+        with np.errstate(over="ignore", invalid="ignore"):
+            size = space.norm(local.gradient)
+        if not np.isfinite(size):
+            raise EvaluationError(
+                "The forward operator's derivative gives the misfit of the "
+                "data a gradient that is not finite, or too large for its "
+                "norm to be represented, at this model."
+            )
+        return local
+
+    return Functional.from_callables(
+        space,
+        misfit,
+        linearize=linearize,
+        hessian=misfit.hessian if misfit.has_hessian else None,
     )
 
 
@@ -3499,6 +3564,15 @@ class BranchAndPrune:
 # --------------------------------------------------------------------- #
 
 
+def _not_begun(refusal: EvaluationError | None, /) -> str:
+    """What a search that could not begin says: the forward operator's
+    refusal at the last place it was to begin, in the refusal's words."""
+    message = (
+        "the forward operator could not be evaluated where the search was to begin"
+    )
+    return message if refusal is None else f"{message}: {refusal}"
+
+
 class LocalSearch:
     """Feasible models by constrained local optimization, holding tuning only.
 
@@ -3668,7 +3742,9 @@ class LocalSearch:
         # Where the forward operator cannot be evaluated a search cannot
         # begin; the next place is tried, a cell's center last.
         origins = [stepped, start] + ([] if cell is None else [cell.center])
-        result = self._begun(self._method(inequalities=constraints), objective, origins)
+        result, refusal = self._begun(
+            self._method(inequalities=constraints), objective, origins
+        )
 
         def along(model: Any) -> float:
             return float(space.inner_product(pulled, model))
@@ -3693,8 +3769,7 @@ class LocalSearch:
                 algorithm=self.name,
                 evaluations=0,
                 extremal_model=best,
-                message="the forward operator could not be evaluated where the "
-                "search was to begin",
+                message=_not_begun(refusal),
             )
         at_result = best is result.minimizer
         message = result.message
@@ -3722,16 +3797,17 @@ class LocalSearch:
     @staticmethod
     def _begun(
         method: AugmentedLagrangian, objective: Functional, origins: Sequence[Any]
-    ) -> Any:
-        """The method's result from the first origin the forward operator evaluates at, or None."""
+    ) -> tuple[Any, EvaluationError | None]:
+        """The method's result from the first origin the forward operator evaluates at, or None with the last refusal met."""
+        refusal = None
         for origin in origins:
             if origin is None:
                 continue
             try:
-                return method.minimize(objective, origin)
-            except EvaluationError:
-                continue
-        return None
+                return method.minimize(objective, origin), None
+            except EvaluationError as error:
+                refusal = error
+        return None, refusal
 
     def feasibility(
         self, feasible: "NonlinearFeasiblePropertySet", start: Any, /
@@ -3814,7 +3890,9 @@ class LocalSearch:
             objective = objective @ through
             constraints = tuple(constraint @ through for constraint in constraints)
         origins = [start] + ([] if cell is None else [cell.center])
-        result = self._begun(self._method(inequalities=constraints), objective, origins)
+        result, refusal = self._begun(
+            self._method(inequalities=constraints), objective, origins
+        )
         best, level = None, float("inf")
         for candidate in (start, None if result is None else result.minimizer):
             if candidate is None:
@@ -3833,8 +3911,7 @@ class LocalSearch:
                 algorithm=self.name,
                 evaluations=0,
                 fitting_model=best,
-                message="the forward operator could not be evaluated where the "
-                "search was to begin",
+                message=_not_begun(refusal),
             )
         message = result.message
         if best is None:
@@ -5758,7 +5835,7 @@ class NonlinearFeasiblePropertySet(Subset):
             flip = AffineOperator(
                 LinearOperator.identity(data_space) * (-1.0), self._data
             )
-            misfit = self._noise_level @ (flip @ self._evaluated)
+            misfit = _finite_gradient(self._noise_level @ (flip @ self._evaluated))
             return (
                 _rescaled(
                     self._prior_level,
@@ -6626,8 +6703,21 @@ class NonlinearFeasiblePropertySet(Subset):
 
         Raises:
             TypeError: if the noise set is not a ball.
+            ValueError: if the remainder set claimed over the cell is not
+                finite, as a claimed range that overflows gives: the claim
+                says nothing of the cell, and the noise set grown by it is
+                no set to solve with. The cell's own reach then bounds it,
+                as :meth:`cell_support_result` reports.
         """
-        noise = _grown(self._noise_ball(), remainder.remainder_set(cell))
+        claimed = remainder.remainder_set(cell)
+        if not _bounds_something(claimed):
+            raise ValueError(
+                "The remainder set claimed over the cell is not finite, so "
+                "the claim says nothing of the cell and there is no outer "
+                "set to build on it. A smaller cell, or a claim that is "
+                "finite over this one, gives one."
+            )
+        noise = _grown(self._noise_ball(), claimed)
         return self._cell_set(cell, self._held(self._evaluated.at(cell.center)), noise)
 
     def inner_set(
@@ -6707,7 +6797,12 @@ class NonlinearFeasiblePropertySet(Subset):
 
         The outer value is found by :class:`~pygeoinf.geometry.feasible.Dual`,
         whose every certificate bounds and whose certificate of emptiness is
-        the only thing that shows a cell empty.
+        the only thing that shows a cell empty. Where the remainder set
+        claimed over the cell is not finite, as a claimed range that
+        overflows gives, or is too large for a bound to be worked out with,
+        the claim says nothing of the cell, and the outer value is the
+        cell's own reach along the direction, as in a search over cells:
+        a bound that rests on no claim, and is not converged.
 
         Returns:
             The result; ``value`` is minus infinity when the outer set is
@@ -6742,25 +6837,32 @@ class NonlinearFeasiblePropertySet(Subset):
         while True:
             claimed, cost = remainder._remainder_set_and_cost(cell)
             evaluations += int(cost)
-            try:
-                outer = self._cell_set(
-                    cell, linearization, _grown(ball, claimed)
-                ).support_result(direction, via=Dual())
-            except _Unbounded:
-                return CellSupportResult(
-                    value=float("-inf"),
-                    inner=float("-inf"),
-                    converged=True,
-                    algorithm="cell",
-                    evaluations=evaluations,
-                    certified=self._certifies(remainder),
-                    message="no model of the cell fits the data, given the remainder claim",
-                    remainder=remainder,
-                )
-            evaluations += int(outer.evaluations)
-            check(outer.extremal_model)
+            outer = None
+            if _bounds_something(claimed):
+                try:
+                    outer = self._cell_set(
+                        cell, linearization, _grown(ball, claimed)
+                    ).support_result(direction, via=Dual())
+                except _Unbounded:
+                    return CellSupportResult(
+                        value=float("-inf"),
+                        inner=float("-inf"),
+                        converged=True,
+                        algorithm="cell",
+                        evaluations=evaluations,
+                        certified=self._certifies(remainder),
+                        message="no model of the cell fits the data, given the remainder claim",
+                        remainder=remainder,
+                    )
+                except _OVERFLOWED:
+                    outer = None
+                if outer is not None and np.isnan(outer.value):
+                    outer = None
+            if outer is not None:
+                evaluations += int(outer.evaluations)
+                check(outer.extremal_model)
             if searched is None:
-                start = outer.extremal_model
+                start = None if outer is None else outer.extremal_model
                 if start is None or not cell.contains(start):
                     start = cell.center
                 searched = (via or LocalSearch()).support(
@@ -6768,6 +6870,11 @@ class NonlinearFeasiblePropertySet(Subset):
                 )
                 evaluations += int(searched.evaluations)
                 check(searched.extremal_model)
+            if outer is None:
+                # The claim says nothing of the cell, and the value rests
+                # on none: no model contradicts it.
+                against = []
+                break
             against = [
                 model
                 for model, predicted in checked
@@ -6788,6 +6895,25 @@ class NonlinearFeasiblePropertySet(Subset):
             along = float(space.inner_product(pulled, model))
             if fits and along > attained:
                 best, attained = model, along
+        if outer is None:
+            reach = float(space.inner_product(pulled, cell.center)) + cell.half_width(
+                pulled
+            )
+            return CellSupportResult(
+                value=max(reach, attained),
+                inner=attained,
+                converged=False,
+                algorithm="cell",
+                evaluations=evaluations,
+                extremal_model=best,
+                message="the remainder set claimed over the cell is not finite, "
+                "or is too large for a bound to be worked out with: the claim "
+                "says nothing of the cell, and the outer value is the cell's "
+                "own reach along the direction",
+                certified=True,
+                repairs=repairs,
+                remainder=remainder,
+            )
         message = outer.message
         if repairs:
             message += (

@@ -372,8 +372,9 @@ class EnsembleMeasure(ProbabilityMeasure):
                 given, not copied.
             log_weights: the logarithm of each member's weight, up to one
                 constant added to them all: the weights are normalized
-                here. Minus infinity is a member of no weight. Equal
-                weights when omitted.
+                here, and weights that are already, to the rounding of
+                their sum, are kept to the last digit. Minus infinity is a
+                member of no weight. Equal weights when omitted.
 
         Raises:
             ValueError: for fewer than two members, there being no
@@ -407,7 +408,12 @@ class EnsembleMeasure(ProbabilityMeasure):
                     "Every member has a log weight of minus infinity, so no "
                     "weight at all: the weights cannot be normalized."
                 )
-            self._log_weights = given - total
+            # Weights that sum to one to the rounding of their sum are kept
+            # as they are, so that normalizing is idempotent and a measure
+            # built from another's weights carries them to the last digit.
+            if abs(total) > len(given) * np.finfo(float).eps:
+                given = given - total
+            self._log_weights = given
 
     @property
     def members(self) -> tuple:

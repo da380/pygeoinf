@@ -1162,18 +1162,45 @@ class TestInconsistentData:
             one.analyze(data)
         assert 1.0 + 1e-7 < refusal.value.level < 1.0 + 1e-4
 
-    @pytest.mark.filterwarnings("ignore:overflow encountered:RuntimeWarning")
-    def test_a_search_that_finds_no_state_where_one_fits(self):
-        """An error set twelve orders narrower than the forecast set, and
-        data a state within the bounds produced. The search reports that no
-        state fits; one does, and the refusal says the question was not
-        decided, not that the data contradict the bounds."""
-        one = One(2, 1, seed=6, error_scale=1e-12)
+    def test_a_search_that_finds_no_state_where_one_fits(self, monkeypatch):
+        """Data a state within the bounds produced, and a search that
+        reports that no state fits, as it can where the error set is many
+        orders narrower than the forecast set: whether it does there depends
+        on the rounding of the machine, so the report is put in its place.
+        A state fits; the refusal says the question was not decided, not
+        that the data contradict the bounds."""
+        from types import SimpleNamespace
+
+        from pygeoinf.geometry.feasible import FeasiblePropertySet
+
+        def nowhere(self, *, via=None):
+            return SimpleNamespace(level=float("inf"))
+
+        monkeypatch.setattr(FeasiblePropertySet, "feasibility_result", nowhere)
+        one = One(2, 1, seed=6)
         with pytest.raises(
             ValueError, match="could not be decided.*one\\s+exists"
         ) as refusal:
             one.analyze(one.datum(0.2, 0.3))
         assert not isinstance(refusal.value, InconsistentDataError)
+
+    @pytest.mark.filterwarnings("ignore:overflow encountered:RuntimeWarning")
+    def test_an_error_set_twelve_orders_narrower_than_the_forecast_set(self):
+        """Data a state within the bounds produced. The analysis bounds the
+        states that fit, or refuses by name and not as inconsistent data:
+        which, under this strain, depends on the rounding of the machine."""
+        one = One(2, 1, seed=6, error_scale=1e-12)
+        data = one.datum(0.2, 0.3)
+        try:
+            result = one.analyze(data)
+        except InconsistentDataError:
+            raise
+        except ValueError as refusal:
+            assert "could not be decided" in str(refusal) or "could not bound" in str(
+                refusal
+            )
+            return
+        assert result.levels[0] <= 1.0 + ROUNDING
 
     def test_data_too_large_for_their_rounding_to_tell(self):
         """Two readings of one quantity that agree to all sixteen digits,

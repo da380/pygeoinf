@@ -25,6 +25,8 @@ import pytest
 from pygeoinf.algebra.operators import EvaluationError
 from pygeoinf.testing import check_derivative, check_operator, check_propagator
 
+from .conftest import app_on_the_path
+
 MINIAPP = pathlib.Path(__file__).resolve().parents[1] / "miniapps" / "wave_speed"
 # The app's modules, in the package ``src``, and its part scripts, which
 # import each other and the package by their plain names. Other mini-apps
@@ -243,11 +245,8 @@ def results(app, tmp_path_factory):
     chains run in worker processes, which import the app's modules by name
     to unpickle their work."""
     outdir = tmp_path_factory.mktemp("wave_speed")
-    sys.path.insert(0, str(MINIAPP))
-    try:
+    with app_on_the_path(MINIAPP):
         found = app["run_all"].run_all(_small(app), outdir=outdir)
-    finally:
-        sys.path.remove(str(MINIAPP))
     found["outdir"] = outdir
     return found
 

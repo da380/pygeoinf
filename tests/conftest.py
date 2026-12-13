@@ -15,10 +15,12 @@ contend for the same cores and inflate each other's timings.
 
 from __future__ import annotations
 
+import contextlib
 import os
+import pathlib
 import sys
 from fractions import Fraction
-from typing import Hashable
+from typing import Hashable, Iterator
 
 import numpy as np
 import pytest
@@ -31,6 +33,35 @@ from pygeoinf.algebra.spaces import (
 )
 
 SEED = 20260826
+
+
+def _restart_workers() -> None:
+    """Stop joblib's worker processes, which it otherwise keeps between
+    calls, so that the next call that needs them starts new ones."""
+    from joblib.externals.loky import get_reusable_executor
+
+    get_reusable_executor().shutdown(wait=True)
+
+
+@contextlib.contextmanager
+def app_on_the_path(directory: pathlib.Path) -> Iterator[None]:
+    """A mini-app's directory on the path for the duration, with joblib's
+    worker processes started afresh within it.
+
+    A worker unpickles an app's work by importing the app's modules by
+    their plain names, from the path the worker was started with. joblib
+    keeps its workers between calls, so workers an earlier test started
+    cannot import them, and workers started here hold the app's modules
+    under names (``src``, ``model``) that other apps use too: they are
+    stopped on entry and on exit.
+    """
+    _restart_workers()
+    sys.path.insert(0, str(directory))
+    try:
+        yield
+    finally:
+        sys.path.remove(str(directory))
+        _restart_workers()
 
 
 def spd_matrix(rng, n: int, *, shift: float | None = None) -> np.ndarray:
@@ -173,7 +204,10 @@ class DenseMetricSpace(ArrayVectorMixin, CoordinateSpace[np.ndarray]):
     def solve_gram(self, c: np.ndarray) -> np.ndarray:
         from scipy.linalg import cho_solve
 
-        return cho_solve(self._factor, c)
+        # Components that are not finite pass through, as they do through
+        # the metric of every space of the library, for the library's own
+        # checks to meet.
+        return cho_solve(self._factor, c, check_finite=False)
 
     def apply_gram_to_columns(self, columns: np.ndarray, /) -> np.ndarray:
         return self._gram @ columns
@@ -181,7 +215,7 @@ class DenseMetricSpace(ArrayVectorMixin, CoordinateSpace[np.ndarray]):
     def solve_gram_to_columns(self, columns: np.ndarray, /) -> np.ndarray:
         from scipy.linalg import cho_solve
 
-        return cho_solve(self._factor, columns)
+        return cho_solve(self._factor, columns, check_finite=False)
 
     def gram_matrix(self) -> np.ndarray:
         return self._gram.copy()

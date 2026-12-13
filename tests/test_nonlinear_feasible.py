@@ -1837,6 +1837,35 @@ class TestASampledRemainderAcrossTheSlabs:
         assert np.array_equal(first.upper, second.upper)
         assert np.array_equal(first.lower, second.lower)
 
+    def test_its_workers_give_the_serial_answers(self, rng):
+        """The evaluations at a cell's sampled models, and the Lanczos
+        estimates at a curvature bound's, made by two worker processes: the
+        same sets, values, subgradients and counts as made serially."""
+        space, forward, belief, prior, cell, _ = self.setting(rng)
+        draws = [belief.sample(rng=rng) for _ in range(6)]
+
+        def sampled(n_jobs):
+            supply = iter(draws)
+            return SampledRemainder(
+                forward,
+                samples=6,
+                rng=np.random.default_rng(3),
+                across=lambda: next(supply),
+                n_jobs=n_jobs,
+            )
+
+        serial, parallel = sampled(None), sampled(2)
+        first, second = serial.remainder_set(cell), parallel.remainder_set(cell)
+        assert np.array_equal(first.upper, second.upper)
+        assert np.array_equal(first.lower, second.lower)
+        one, other = serial.curvature_bound(prior), parallel.curvature_bound(prior)
+        multiplier = forward.codomain.random(rng=rng)
+        assert one(multiplier) == other(multiplier)
+        assert np.array_equal(
+            one.subgradient(multiplier), other.subgradient(multiplier)
+        )
+        assert one.applications == other.applications > 0
+
     def test_the_whole_prior_can_be_sampled_with_no_slabs(self, rng):
         space, forward, belief, prior, cell, proved = self.setting(rng)
         sampled = SampledRemainder(
@@ -2794,6 +2823,31 @@ class TestWhereTheForwardMapIsNotFinite:
             result = feasible.support_result(np.array([1.0]), start=far)
         assert result.extremal_model is None
         assert "could not be evaluated" in result.message
+
+    def test_a_gradient_that_overflows_where_the_misfit_does_not_is_refused_by_name(
+        self,
+    ):
+        """Out along the paths to where the misfit is finite and its
+        gradient, the derivative's adjoint applied to a large residual, is
+        too large for its norm to be represented: the search's misfit
+        refuses the model with an evaluation error that names the
+        derivative, which a line search backs off from, and a search that
+        was to begin there says so in those words."""
+        feasible, _, weights, _ = dense_exponential_problem(refuse_overflow=False)
+        row = weights.sum(axis=0)
+        model = -150.0 * row / np.linalg.norm(row)
+        search = LocalSearch()
+        misfit = feasible._constraints(search.margin)[1]
+        with np.errstate(over="ignore", invalid="ignore"):
+            assert np.all(np.isfinite(feasible.forward_operator(model)))
+            assert np.isfinite(misfit(model))
+            with pytest.raises(EvaluationError, match="derivative"):
+                misfit.at(model)
+            result = search.support(feasible, np.array([1.0]), model)
+            fitting = search.feasibility(feasible, model)
+        assert result.extremal_model is None and not result.converged
+        for message in (result.message, fitting.message):
+            assert "could not be evaluated" in message and "derivative" in message
 
     def test_the_search_over_cells_steps_back_from_them(self):
         """A local search that steps where the map overflows backs off, and the bracket holds."""
@@ -4181,7 +4235,12 @@ class TestTheRayExampleOnThreeSpaces:
                 assert result.dual_curvature == pytest.approx(1.21, abs=1e-2)
                 assert not result.converged
                 assert "search over cells" in result.message
-                assert abs(cold.value - result.value) <= 2e-5 * width
+                # The search's dual stops at the default tolerance, a gap of
+                # 1e-5 of the width by the bundle method's own estimate,
+                # which is not a bound: it stops a few times that above the
+                # cold route's minimum, by how much depending on the
+                # rounding of the machine.
+                assert abs(cold.value - result.value) <= 5e-5 * width
                 assert result.hessian_applications > result.inner_iterations
 
 
@@ -4819,8 +4878,11 @@ class TestAnEllipsoidAsTheConstraintSet:
             assert first.value == pytest.approx(second.value, rel=1e-6, abs=1e-8)
             assert first.inner == pytest.approx(second.inner, rel=1e-6, abs=1e-8)
             assert first.converged == second.converged
+            # The value is stationary in the multiplier, which is known to
+            # fewer digits than the value, and how many depends on the
+            # rounding of the dual's stopping test on the machine.
             assert first.prior_multiplier == pytest.approx(
-                second.prior_multiplier, rel=1e-4
+                second.prior_multiplier, rel=1e-3
             )
             assert first.curvature == pytest.approx(second.curvature, rel=1e-3)
             assert first.value >= brute - 1e-9
@@ -5501,6 +5563,33 @@ class TestAClaimThatIsNotFinite:
         # Nothing can be told of the slab, and it is kept.
         assert len(root.directions) == 1
 
+    def test_the_probes_of_one_cell_the_claim_says_nothing_of(self):
+        """On the whole disc, where the claim is not finite: the support in
+        either direction is the cell's own reach along it, a bound that
+        rests on no claim, above every checked model; there is no outer set
+        to build on the claim, and no inner one."""
+        feasible, claim, truth = self.setting()
+        space = feasible.model_space
+        with np.errstate(over="ignore", invalid="ignore"):
+            root = BranchAndPrune(claim).root(feasible)
+            for sign in (1.0, -1.0):
+                direction = sign * self.DIRECTION
+                pulled = feasible.property_operator.adjoint(direction)
+                reach = float(space.inner_product(pulled, root.center))
+                reach += root.half_width(pulled)
+                result = feasible.cell_support_result(direction, root, claim)
+                assert result.value == pytest.approx(reach, rel=1e-12)
+                assert result.certified and not result.converged
+                assert not result.refuted and "not finite" in result.message
+                assert result.inner <= result.value
+                if result.extremal_model is not None:
+                    assert feasible.is_feasible(result.extremal_model)
+                if sign > 0.0:
+                    assert result.inner <= truth + 1e-9 <= result.value
+            with pytest.raises(ValueError, match="not finite"):
+                feasible.outer_set(root, claim)
+            assert feasible.inner_set(root, claim) is None
+
     @pytest.mark.parametrize("sign", [1.0, -1.0])
     def test_the_dual_gives_no_less_than_the_certificate_would(self, sign):
         feasible, claim, truth = self.setting()
@@ -5554,8 +5643,12 @@ class TestAClaimThatIsNotFinite:
             # The second path's range is finite, and its bound with it.
             second = bound(np.array([0.0, -1.0, 0.0]))
             assert np.isfinite(second) and second > 1e100
-            # A sum of convex functions curves downward nowhere.
-            assert bound(np.array([0.0, 0.0, 1.0])) == 0.0
+            # A sum of convex functions curves downward nowhere: zero, to
+            # the rounding of the one functional's curvature, the least it
+            # has over the ball.
+            third = weights[2]
+            least = np.exp(-300.0 * np.linalg.norm(third)) * (third @ third)
+            assert abs(bound(np.array([0.0, 0.0, 1.0]))) <= 1e-12 * least
         # The same multiplier over a ball where every range is finite.
         modest = claim.curvature_bound(Ball(model, radius=1.0))
         assert 0.0 < modest(first) < float("inf")

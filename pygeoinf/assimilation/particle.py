@@ -37,10 +37,10 @@ and covariance operator ``R`` on a data space of dimension ``n``,
     log p_e(r) = -1/2 (r - m, R^-1 (r - m))_D - 1/2 log det R - n/2 log(2 pi)
 
 with the inner product that of the data space and the determinant that of
-the operator. The first term is the misfit of the member, which the
-observation's forward problem gives through the precision of its error
-(:meth:`~pygeoinf.inference.problem.ForwardProblem.chi_squared_from_residual`),
-and it is all the weights need: the other two are the same for every
+the operator. The first term is the misfit of the member, the
+:meth:`~pygeoinf.inference.problem.ForwardProblem.chi_squared_from_residual`
+of the observation's forward problem, taken through the precision of its
+error, and it is all the weights need: the other two are the same for every
 member and leave the normalized weights as they are. Nothing of the error's
 covariance is assembled or factorized for them. An error that carries its
 covariance and no precision is weighed by a solve with that covariance for
@@ -387,7 +387,6 @@ class _Likelihood:
                 "its error; a particle filter needs a measure, with a "
                 "density. A set-valued error calls for a set-valued answer."
             )
-        self._problem = forward_problem
         self._observe = forward_problem.forward_operator
         self._space = forward_problem.data_space
         self._error = error
@@ -448,17 +447,20 @@ class _Likelihood:
         return _density_constant(covariance, options)
 
     def _misfit(self, residual: Any, /) -> float:
-        """The misfit of the data less a prediction of them: the forward
-        problem's own, through the error's precision, or a solve with the
-        error's covariance where it carries no precision. The solve is made
-        on the residual less the error's expectation, scaled to order one,
-        so that a member far from the data overflows to an infinity in one
-        multiplication and not inside the solver."""
-        if self._solved is None:
-            return float(self._problem.chi_squared_from_residual(residual))
+        """The misfit of the data less a prediction of them: through the
+        error's precision, or a solve with the error's covariance where it
+        carries no precision. Either is made on the residual less the
+        error's expectation, scaled to order one, so that a member far from
+        the data overflows to an infinity in one multiplication and not
+        inside the operator, where infinities of both signs would meet as a
+        NaN."""
         space = self._space
         size, unit = _unit(space, space.subtract(residual, self._error.expectation))
-        return size * (size * float(space.inner_product(unit, self._solved(unit))))
+        if self._solved is None:
+            weighted = self._error.precision(unit)
+        else:
+            weighted = self._solved(unit)
+        return size * (size * float(space.inner_product(unit, weighted)))
 
     def log_values(
         self, data: Any, predicted: Sequence[Any], /, *, n_jobs: int | None = None

@@ -404,6 +404,26 @@ class TestAWeightedEnsemble:
         assert difference(draws.mean(axis=0), mean) < 0.05
         assert difference(np.cov(draws.T), covariance) < 0.1
 
+    def test_weights_already_normalized_are_kept_to_the_last_digit(self):
+        """Fifty log weights normalized once, whose log sum is then within
+        a few units of rounding of zero, and on most machines not zero:
+        normalizing them again would move their last digits, as it did the
+        weights a particle filter carries to an output time. A measure
+        built from them keeps them as they are, on any machine."""
+        space = EuclideanSpace(1)
+        given = 3.0 * np.random.default_rng(0).standard_normal(50)
+        normalized = EnsembleMeasure(
+            space, [np.array([x]) for x in range(50)], log_weights=given
+        ).log_weights
+        again = EnsembleMeasure(
+            space, [np.array([x]) for x in range(50)], log_weights=normalized
+        )
+        assert np.array_equal(again.log_weights, normalized)
+        shifted = EnsembleMeasure(
+            space, [np.array([x]) for x in range(50)], log_weights=normalized + 2.0
+        )
+        assert difference(shifted.log_weights, normalized) < ROUNDING
+
     def test_pushed_through_an_operator_it_keeps_its_weights(self, dense, weighted):
         measure, rows, weights = weighted
         linear = measure.push_forward(dense.operator)
@@ -918,6 +938,44 @@ class TestResampling:
         with pytest.raises(ValueError, match="likelihood of zero") as refusal:
             ParticleFilter(problem, lost, evidence=True)([np.array([0.0])])
         assert "cannot be normalized" in str(refusal.value)
+
+    def test_a_misfit_that_overflows_inside_the_precision_is_an_infinity(self):
+        """A precision with off-diagonal terms of the same sign as its
+        diagonal, applied term by term, and residuals of opposite signs near
+        the largest number: applied to them as they stand, each component of
+        the product is plus infinity added to minus infinity, a NaN. Which
+        such a sum gives under a library's matrix product depends on the
+        machine. The misfit is taken on the residual scaled to order one, so
+        it overflows to plus infinity, a likelihood of zero, on any."""
+        space = EuclideanSpace(2)
+        matrix = np.array([[3.0, 2.0], [2.0, 3.0]])
+
+        def apply(x):
+            return np.array([3.0 * x[0] + 2.0 * x[1], 2.0 * x[0] + 3.0 * x[1]])
+
+        inverse = np.linalg.inv(matrix)
+        error = gi.GaussianMeasure(
+            space,
+            covariance=LinearOperator.self_adjoint(
+                space, lambda x: inverse @ x, traits=Traits.POSITIVE_DEFINITE
+            ),
+            precision=LinearOperator.self_adjoint(
+                space, apply, traits=Traits.POSITIVE_DEFINITE
+            ),
+        )
+        problem = AssimilationProblem(
+            LinearAutonomousSystem(
+                space, propagator=lambda duration: LinearOperator.identity(space)
+            ),
+            [(0.0, LinearForwardProblem(LinearOperator.identity(space), error=error))],
+        )
+        member = np.array([1e308, -1e308])
+        with np.errstate(over="ignore", invalid="ignore"):
+            # The control: the product as it stands is not a number.
+            assert np.all(np.isnan(apply(member)))
+            lost = EnsembleMeasure(space, [member, -member])
+            with pytest.raises(ValueError, match="likelihood of zero"):
+                ParticleFilter(problem, lost)([np.zeros(2)])
 
     @pytest.mark.parametrize(
         "function, state", [(np.sqrt, -1.0), (np.log, 0.0), (np.reciprocal, 0.0)]
