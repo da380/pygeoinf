@@ -10,6 +10,11 @@ backend over an inexact adjoint wants: pass an ``rtol`` the implementation can
 meet, read the defect back, and record it falling under refinement. The
 default tolerances suit an exact implementation in double precision.
 
+Every tolerance is relative to the size of what is compared, and every
+``atol=`` defaults to zero, so the same check in other units passes or fails
+alike. A comparison whose target is zero, ``x + (-x)`` against the zero
+vector for one, takes the size of its inputs as its scale.
+
 Probe vectors come from the space's ``random`` method unless a ``measure=`` on
 the space is passed, in which case they are draws from it. ``random`` is the
 neutral default on a space with no further structure, and an unrealistic one
@@ -23,7 +28,7 @@ adjoint identity also probes the codomain, which takes a
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Callable
+from typing import TYPE_CHECKING, Callable, Sequence
 
 import numpy as np
 from numpy.random import Generator
@@ -38,6 +43,10 @@ from .algebra.spaces import CoordinateSpace, HilbertSpace, resolve_rng
 from .geometry.convex import ConvexSet
 from .probability.base import ProbabilityMeasure
 from .traits import Traits
+
+if TYPE_CHECKING:  # pragma: no cover
+    from .assimilation.problem import AssimilationProblem
+    from .assimilation.systems import DynamicalSystem
 
 __all__ = [
     "CheckReport",
@@ -56,6 +65,8 @@ __all__ = [
     "check_convexity",
     "check_affine",
     "check_scheme",
+    "check_propagator",
+    "check_stationary_measure",
 ]
 
 
@@ -127,6 +138,53 @@ def _fail(axiom: str, detail: str) -> None:
     raise AssertionError(f"Axiom failed: {axiom}. {detail}")
 
 
+def _projection_rounding(
+    space: HilbertSpace, draws: Sequence[object], probes: Sequence[object]
+) -> tuple[np.ndarray, np.ndarray]:
+    """What rounding does to the inner products of some draws with some
+    probes, as two numbers for each probe.
+
+    The first is the error of one inner product: :data:`_ROUNDING` times
+    the probe's norm and the draws' root-mean-square norm. The second is
+    the largest spread the inner product can have over the draws, by
+    Cauchy-Schwarz: the probe's norm times the draws' root-mean-square
+    distance from their mean. Both scale with the draws, and neither is
+    zero along a direction the draws do not vary in unless they do not
+    vary at all.
+    """
+    center = draws[0]
+    for x in draws[1:]:
+        center = space.add(center, x)
+    center = space.scale(1.0 / len(draws), center)
+    size = np.sqrt(np.mean([space.squared_norm(x) for x in draws]))
+    width = np.sqrt(
+        np.mean([space.squared_norm(space.subtract(x, center)) for x in draws])
+    )
+    norms = np.array([space.norm(u) for u in probes])
+    return _ROUNDING * float(size) * norms, float(width) * norms
+
+
+def _covariance_rounding(
+    errors: np.ndarray, spreads: np.ndarray, i: int, j: int
+) -> float:
+    """The rounding to allow between a sample covariance entry and the
+    declared one, from the two numbers of :func:`_projection_rounding`.
+
+    The sample entry is a mean product of two centered inner products, each
+    in error by its own rounding, and is off by no more than each error
+    times the other's spread, and their product. The declared entry is an
+    operator applied and paired, in error by :data:`_ROUNDING` times the
+    operator's norm, which the draws' total variance bounds, and the two
+    probes' norms.
+    """
+    return float(
+        errors[i] * spreads[j]
+        + errors[j] * spreads[i]
+        + errors[i] * errors[j]
+        + _ROUNDING * spreads[i] * spreads[j]
+    )
+
+
 def _assert_close(
     space: HilbertSpace,
     a: object,
@@ -134,17 +192,21 @@ def _assert_close(
     axiom: str,
     *,
     rtol: float = 1e-10,
-    atol: float = 1e-12,
+    atol: float = 0.0,
+    scale: float | None = None,
     record: dict[str, float] | None = None,
 ) -> None:
     """Assert two vectors agree, measured in the space's own norm.
 
-    The residual is judged relative to the larger of the two norms, with
-    ``atol`` as an absolute floor, so a vector of any size is held to the
-    same relative agreement.
+    The residual is judged relative to ``scale``, by default the larger of
+    the two norms, so a vector of any size is held to the same relative
+    agreement; ``atol`` is an absolute allowance on top, zero unless asked
+    for. A comparison whose target is the zero vector has no size of its
+    own and passes the size of its inputs as ``scale``.
     """
     residual = space.norm(space.subtract(a, b))
-    scale = max(space.norm(a), space.norm(b))
+    if scale is None:
+        scale = max(space.norm(a), space.norm(b))
     _record(record, axiom, residual / scale if scale > 0.0 else residual)
     if residual > atol + rtol * scale:
         _fail(axiom, f"residual {residual:g} against scale {scale:g}")
@@ -157,13 +219,16 @@ def _assert_arrays_close(
     *,
     rtol: float,
     atol: float,
+    scale: float | None = None,
     record: dict[str, float] | None = None,
 ) -> None:
-    """Assert two component arrays agree, relative to the larger of their
-    Euclidean norms, with ``atol`` as an absolute floor."""
+    """Assert two component arrays agree, relative to ``scale``, by default
+    the larger of their Euclidean norms, with ``atol`` an absolute allowance
+    on top."""
     a, b = np.asarray(a, dtype=float), np.asarray(b, dtype=float)
     residual = float(np.linalg.norm(a - b))
-    scale = max(float(np.linalg.norm(a)), float(np.linalg.norm(b)))
+    if scale is None:
+        scale = max(float(np.linalg.norm(a)), float(np.linalg.norm(b)))
     _record(record, axiom, residual / scale if scale > 0.0 else residual)
     if residual > atol + rtol * scale:
         _fail(axiom, f"residual {residual:g} against scale {scale:g}")
@@ -182,8 +247,8 @@ def _assert_scalar(
 ) -> None:
     """Assert two scalars agree, relative to ``scale``.
 
-    The default scale is the larger magnitude of the two, with ``atol`` as
-    an absolute floor; a check whose expected value is zero passes the
+    The default scale is the larger magnitude of the two, with ``atol`` an
+    absolute allowance on top; a check whose expected value is zero passes the
     scale it means instead. A pairing of two vectors passes the
     Cauchy-Schwarz bound on it as ``bound``: the rounding error in
     computing it is a small multiple of machine precision times that
@@ -207,7 +272,7 @@ def check_space(
     trials: int = 5,
     rebuild: Callable[[], HilbertSpace] | None = None,
     rtol: float = 1e-10,
-    atol: float = 1e-12,
+    atol: float = 0.0,
 ) -> CheckReport:
     """Check the vector space and inner product axioms.
 
@@ -221,8 +286,11 @@ def check_space(
             constructed space that should compare equal to ``space``. Supply it
             to catch identity-based equality, which silently produces spurious
             "domain mismatch" errors later.
-        rtol: the agreement required of each identity.
-        atol: an absolute allowance on vector comparisons.
+        rtol: the agreement required of each identity, relative to the size
+            of what is compared.
+        atol: an absolute allowance added to every comparison. Zero by
+            default, and nothing else in the check is absolute: the same
+            space in other units passes or fails alike.
 
     Returns:
         The report, carrying the worst defect of each axiom.
@@ -230,8 +298,10 @@ def check_space(
     rng = resolve_rng(rng)
     defects: dict[str, float] = {}
 
-    def close(a: object, b: object, axiom: str) -> None:
-        _assert_close(space, a, b, axiom, rtol=rtol, atol=atol, record=defects)
+    def close(a: object, b: object, axiom: str, scale: float | None = None) -> None:
+        _assert_close(
+            space, a, b, axiom, rtol=rtol, atol=atol, scale=scale, record=defects
+        )
 
     def scalar(
         value: float,
@@ -291,10 +361,12 @@ def check_space(
             "addition associates",
         )
         close(space.add(x, space.zero()), x, "zero is the additive identity")
+        # Both sides are zero: the scale is the vector negated.
         close(
             space.add(x, space.negative(x)),
             space.zero(),
             "negation inverts addition",
+            scale=space.norm(x),
         )
         close(space.scale(1.0, x), x, "scaling by one is the identity")
         close(
@@ -393,7 +465,7 @@ def check_coordinates(
     measure: ProbabilityMeasure | None = None,
     trials: int = 5,
     rtol: float = 1e-10,
-    atol: float = 1e-12,
+    atol: float = 0.0,
 ) -> CheckReport:
     """Check the coordinate map, the Gram matrix, and the pairing axiom.
 
@@ -407,7 +479,9 @@ def check_coordinates(
         rtol: the agreement required of each identity. The ``solve_gram``
             round trip is allowed ``1e-8`` even under a tighter ``rtol``,
             because a Gram solve may be iterative.
-        atol: an absolute allowance on vector comparisons.
+        atol: an absolute allowance added to every comparison. Zero by
+            default, and nothing else in the check is absolute: the same
+            space in other units passes or fails alike.
 
     Returns:
         The report, carrying the worst defect of each axiom.
@@ -610,7 +684,11 @@ def check_white_noise(
     ``(x, v)`` are jointly normal with those variances, so the sampling error
     of their mean product is at most ``sqrt(2 (u, u) (v, v) / samples)``. It
     grows with the metric, and judging each entry against that scale is what
-    lets one ``rtol`` serve a metric of any size.
+    lets one ``rtol`` serve a metric of any size. The allowance on an entry
+    is *rtol* times that scale and nothing more: no part of it is absolute,
+    so the same space in other units of length passes or fails alike. Only
+    the zero vector has a scale of zero, and its pairing with any draw is
+    held to exactly zero.
 
     A space that draws standard normal *components* fails this check whenever
     its basis is not orthonormal: their covariance is ``G``, not the identity.
@@ -659,14 +737,10 @@ def check_white_noise(
     for i, u in enumerate(directions):
         for j, v in enumerate(directions):
             expected = space.inner_product(u, v)
-            scale = np.sqrt(max(sizes[i], 0.0) * max(sizes[j], 0.0))
-            _record(
-                defects,
-                "white noise has identity covariance",
-                abs(empirical[i, j] - expected) / max(scale, 1e-12),
-            )
-            allowance = rtol * max(scale, 1e-12)
-            if abs(empirical[i, j] - expected) > allowance:
+            scale = float(np.sqrt(max(sizes[i], 0.0) * max(sizes[j], 0.0)))
+            residual = abs(empirical[i, j] - expected)
+            allowance = rtol * scale
+            if residual > allowance:
                 _fail(
                     "white noise has identity covariance",
                     f"E[(x,u_{i})(x,u_{j})] == {empirical[i, j]:g} but "
@@ -674,6 +748,11 @@ def check_white_noise(
                     f"factor of the Gram matrix here means components were "
                     f"drawn as N(0, I) instead of N(0, G^-1)",
                 )
+            _record(
+                defects,
+                "white noise has identity covariance",
+                residual / scale if scale > 0.0 else residual,
+            )
     return CheckReport("check_white_noise", defects)
 
 
@@ -1355,12 +1434,29 @@ def check_measure(
     Li u == P u``). A wrong precision changes no draw, so only this catches
     it.
 
-    The tolerances are statistical, not fixed fractions. The sample covariance
-    estimator has standard error of order ``sqrt(C_ii C_jj / n)``, so an
-    off-diagonal entry is judged against ``sqrt(C_ii C_jj)`` rather than
-    against 1 — otherwise an entry that is exactly zero in expectation gets
-    compared against an absolute floor that has nothing to do with the scale of
-    the problem.
+    The allowances are statistical, and each is relative to the measure's
+    own scale, so the same measure in other units of the space passes or
+    fails alike:
+
+    * the sample mean along a probe ``u`` is allowed six of its standard
+      errors, ``6 s / sqrt(n)`` with ``s`` the sample's spread along ``u``;
+    * the sample covariance estimator has a standard error of order
+      ``sqrt(C_ii C_jj / n)``, so an entry is allowed *rtol* times
+      ``sqrt(C_ii C_jj)``, and not a fraction of the entry itself, which
+      may be zero in expectation;
+    * each is allowed, on top, the rounding of the inner products it is
+      made of. A draw's inner product with a probe is in error by a small
+      multiple of machine precision times the probe's norm and the draws'
+      root-mean-square norm. A mean is allowed that much, and a covariance
+      entry what two such errors come to in a product of centered inner
+      products, with as much for the rounding of the declared covariance,
+      at the size of the draws' variance.
+
+    Along a direction the measure gives no variance the last is the whole
+    allowance: the sample mean must equal the declared one there to
+    rounding at the size of the draws, and the sample covariance vanish to
+    rounding at the size of their variance. A variance below some ``1e-12``
+    of the draws' total is, for the same reason, not told from none.
 
     Args:
         measure: the measure to check.
@@ -1370,13 +1466,15 @@ def check_measure(
             the declared ones, a statistical bound that scales with the
             sample count, and of the operator identities, which are exact
             algebra and are held to the same bound.
-        atol: an absolute allowance added to every comparison.
+        atol: an absolute allowance added to every comparison. Zero by
+            default, and nothing else in the check is absolute.
         directions: how many probe directions to compare moments along.
 
     Returns:
         The report: the mean's worst deviation in standard errors, the
-        covariance's worst deviation as the fraction ``rtol`` bounds, and the
-        worst relative defect of each operator identity checked.
+        covariance's worst deviation as the fraction ``rtol`` bounds, each
+        counted from beyond the rounding allowed it, and the worst relative
+        defect of each operator identity checked.
 
     Raises:
         AssertionError: if a declared moment disagrees with the samples, or
@@ -1432,6 +1530,10 @@ def check_measure(
     draws = measure.samples(samples, rng=rng)
     projections = np.array([[space.inner_product(x, u) for u in probes] for x in draws])
     spread = np.std(projections, axis=0)
+    # The rounding of an inner product scales with the norms of the two
+    # vectors in it, whatever its own size: all that is left to allow for
+    # along a direction the measure gives no variance.
+    errors, spreads = _projection_rounding(space, draws, probes)
 
     if measure.has_expectation:
         for i, u in enumerate(probes):
@@ -1439,19 +1541,22 @@ def check_measure(
             expected = space.inner_product(measure.expectation, u)
             # Six standard errors of the mean: a false alarm is far worse than
             # a missed one in a check that runs on every test invocation.
-            standard_error = spread[i] / np.sqrt(samples) + 1e-300
-            _record(
-                defects,
-                "the sample mean matches the declared expectation",
-                abs(observed - expected) / standard_error,
-            )
-            allowance = atol + 6.0 * spread[i] / np.sqrt(samples) + 1e-12
-            if abs(observed - expected) > allowance:
+            standard_error = float(spread[i]) / np.sqrt(samples)
+            residual = abs(observed - expected)
+            rounding = float(errors[i])
+            allowance = atol + 6.0 * standard_error + rounding
+            if residual > allowance:
                 _fail(
                     "the sample mean matches the declared expectation",
                     f"E[(X, u_{i})] == {observed:g} but "
                     f"(m, u_{i}) == {expected:g}, beyond {allowance:g}",
                 )
+            excess = max(residual - rounding, 0.0)
+            _record(
+                defects,
+                "the sample mean matches the declared expectation",
+                excess / standard_error if standard_error > 0.0 else excess,
+            )
 
     if covariance is None:
         return CheckReport("check_measure", defects)
@@ -1463,19 +1568,22 @@ def check_measure(
     for i, u in enumerate(probes):
         for j, v in enumerate(probes):
             expected = space.inner_product(covariance(u), v)
-            scale = np.sqrt(max(diagonal[i], 0.0) * max(diagonal[j], 0.0))
-            _record(
-                defects,
-                "the sample covariance matches the declared covariance",
-                abs(empirical[i, j] - expected) / max(scale, 1e-12),
-            )
-            allowance = atol + rtol * max(scale, 1e-12)
-            if abs(empirical[i, j] - expected) > allowance:
+            scale = float(np.sqrt(max(diagonal[i], 0.0) * max(diagonal[j], 0.0)))
+            residual = abs(empirical[i, j] - expected)
+            rounding = _covariance_rounding(errors, spreads, i, j)
+            allowance = atol + rtol * scale + rounding
+            if residual > allowance:
                 _fail(
                     "the sample covariance matches the declared covariance",
                     f"Cov[(X,u_{i}), (X,u_{j})] == {empirical[i, j]:g} but "
                     f"(C u_{i}, u_{j}) == {expected:g}, beyond {allowance:g}",
                 )
+            excess = max(residual - rounding, 0.0)
+            _record(
+                defects,
+                "the sample covariance matches the declared covariance",
+                excess / scale if scale > 0.0 else excess,
+            )
     return CheckReport("check_measure", defects)
 
 
@@ -1676,13 +1784,22 @@ def check_affine(
     domain, codomain = operator.domain, operator.codomain
     linear = operator.linear_part
 
+    # The translation may be zero, and then has no size of its own: the
+    # scale takes in the linear part's at a probe.
+    at_zero = operator(domain.zero())
+    translation = operator.translation
     _assert_close(
         codomain,
-        operator(domain.zero()),
-        operator.translation,
+        at_zero,
+        translation,
         "applying the operator to zero recovers the translation",
         rtol=rtol,
         atol=atol,
+        scale=max(
+            codomain.norm(at_zero),
+            codomain.norm(translation),
+            codomain.norm(linear(_draw(domain, rng, measure))),
+        ),
         record=defects,
     )
     for _ in range(trials):
@@ -1752,7 +1869,12 @@ def check_scheme(
       :func:`check_measure` compares them, and so is the cross-covariance
       of position and velocity, which must vanish. The probes are draws of
       the reference, which weight its modes as it does, unless *measure* is
-      given.
+      given. The allowances are those of :func:`check_measure`, relative
+      to the reference's own scale: six standard errors on a mean, *rtol*
+      times ``sqrt(C_ii C_jj)`` on a covariance entry, and on top of each
+      the rounding of its inner products, at the size of the positions or
+      of the velocities. Along a direction the reference gives no variance
+      the rounding is the whole allowance.
     * **A deterministic word is reversed by a velocity flip.** Applying it,
       flipping, applying it again and flipping must return the start, on
       the scheme's own target, likelihood included.
@@ -1770,7 +1892,10 @@ def check_scheme(
         samples: how many draws the invariance check takes.
         rtol: the statistical agreement required of the moments, as in
             :func:`check_measure`.
-        atol: an absolute allowance added to every moment comparison.
+        atol: an absolute allowance added to every moment comparison and
+            to the round trip. Zero by default, and nothing else in the
+            check is absolute: the same scheme in other units of the model
+            space passes or fails alike.
         directions: how many probe directions the moments are compared
             along.
         reversibility_rtol: the agreement required of the round trip,
@@ -1778,8 +1903,9 @@ def check_scheme(
 
     Returns:
         The report: the mean's worst deviation in standard errors, the
-        covariances' worst deviation as the fraction *rtol* bounds, and the
-        round trip's worst relative defect.
+        covariances' worst deviation as the fraction *rtol* bounds, each
+        counted from beyond the rounding allowed it, and the round trip's
+        worst relative defect.
 
     Raises:
         AssertionError: if the reference is not left invariant or a
@@ -1798,16 +1924,25 @@ def check_scheme(
     probes = [_draw(space, rng, source) for _ in range(min(space.dim, directions))]
     count = len(probes)
 
-    rows = []
+    rows, positions, velocities = [], [], []
     for _ in range(samples):
         state = free.dynamics.initial_state(reference.sample(rng=rng), rng=rng)
         state, _ = free.apply(state, rng=rng)
         row = [space.inner_product(state.position, u) for u in probes]
+        positions.append(state.position)
         if state.velocity is not None:
             row += [space.inner_product(state.velocity, u) for u in probes]
+            velocities.append(state.velocity)
         rows.append(row)
     projections = np.array(rows)
     parts = 2 if projections.shape[1] > count else 1
+    # The rounding of an inner product scales with the norms of the two
+    # vectors in it: the probe's, and the position's or the velocity's.
+    errors, spreads = _projection_rounding(space, positions, probes)
+    if parts == 2:
+        more = _projection_rounding(space, velocities, probes)
+        errors = np.concatenate([errors, more[0]])
+        spreads = np.concatenate([spreads, more[1]])
     mean = reference.expectation
     expected_mean = [space.inner_product(mean, u) for u in probes] + [0.0] * (
         count if parts == 2 else 0
@@ -1815,18 +1950,22 @@ def check_scheme(
     spread = np.std(projections, axis=0)
     for i, expected in enumerate(expected_mean):
         observed = float(projections[:, i].mean())
-        standard_error = spread[i] / np.sqrt(samples) + 1e-300
-        _record(
-            defects,
-            "the reference's mean is invariant",
-            abs(observed - expected) / standard_error,
-        )
-        if abs(observed - expected) > atol + 6.0 * standard_error + 1e-12:
+        standard_error = float(spread[i]) / np.sqrt(samples)
+        residual = abs(observed - expected)
+        rounding = float(errors[i])
+        if residual > atol + 6.0 * standard_error + rounding:
             _fail(
                 "the reference's mean is invariant",
                 f"a projection's mean is {observed:g} after one step, "
-                f"{expected:g} before, beyond six standard errors",
+                f"{expected:g} before, beyond six standard errors of "
+                f"{standard_error:g}",
             )
+        excess = max(residual - rounding, 0.0)
+        _record(
+            defects,
+            "the reference's mean is invariant",
+            excess / standard_error if standard_error > 0.0 else excess,
+        )
 
     def gram(covariance):
         images = [covariance(u) for u in probes]
@@ -1853,19 +1992,22 @@ def check_scheme(
     diagonal = np.diag(expected_cov)
     for i in range(parts * count):
         for j in range(parts * count):
-            scale = np.sqrt(max(diagonal[i], 0.0) * max(diagonal[j], 0.0))
+            scale = float(np.sqrt(max(diagonal[i], 0.0) * max(diagonal[j], 0.0)))
             residual = abs(empirical[i, j] - expected_cov[i, j])
-            _record(
-                defects,
-                "the reference's covariance is invariant",
-                residual / max(scale, 1e-12),
-            )
-            if residual > atol + rtol * max(scale, 1e-12):
+            rounding = _covariance_rounding(errors, spreads, i, j)
+            allowance = atol + rtol * scale + rounding
+            if residual > allowance:
                 _fail(
                     "the reference's covariance is invariant",
                     f"entry ({i}, {j}) is {empirical[i, j]:g} after one step and "
-                    f"{expected_cov[i, j]:g} before, beyond {rtol * scale:g}",
+                    f"{expected_cov[i, j]:g} before, beyond {allowance:g}",
                 )
+            excess = max(residual - rounding, 0.0)
+            _record(
+                defects,
+                "the reference's covariance is invariant",
+                excess / scale if scale > 0.0 else excess,
+            )
 
     if scheme.is_deterministic and dynamics.has_velocity:
         for _ in range(3):
@@ -1887,3 +2029,304 @@ def check_scheme(
                     record=defects,
                 )
     return CheckReport("check_scheme", defects)
+
+
+def check_propagator(
+    system: "DynamicalSystem",
+    times: Sequence[float],
+    /,
+    *,
+    rng: Generator | None = None,
+    measure: ProbabilityMeasure | None = None,
+    trials: int = 3,
+    rtol: float = 1e-9,
+    atol: float = 0.0,
+) -> CheckReport:
+    """Check that a system's propagators compose, and start at the identity.
+
+    The rule a deterministic evolution obeys and an implementation can
+    break: carrying a state from ``s`` to ``t`` is carrying it from ``s`` to
+    any time ``r`` between and from there to ``t``,
+    ``Phi(t, s) == Phi(t, r) Phi(r, s)``, and carrying it over no time at all
+    leaves it where it was. Both are checked on probe states, for every three
+    of the given times in order, so that a propagator which is right over
+    one step and wrong over two fails. The propagators need not be linear.
+
+    Args:
+        system: a :class:`~pygeoinf.assimilation.DynamicalSystem`, or
+            anything with a ``state_space`` and a ``propagator(t, s)``.
+        times: the times to take triples from, increasing; at least two.
+            With two, the rule is checked with the middle time at either
+            end, which holds exactly when the propagator over no time is
+            the identity.
+        rng: the generator for the probe states.
+        measure: a measure on the state space to draw the probe states
+            from, in place of its ``random`` method; see the module
+            docstring. On a function space a prior, or the system's
+            stationary measure, is the realistic source.
+        trials: how many probe states to check each identity on.
+        rtol: the agreement required, relative to the size of the states
+            compared. An exact propagator passes at the default; one that
+            integrates numerically is checked with the ``rtol`` it can meet.
+        atol: an absolute allowance added to every comparison.
+
+    Returns:
+        The report, carrying the worst defect of the composition rule and
+        of the identity at equal times.
+
+    Raises:
+        AssertionError: naming the identity that failed.
+        ValueError: if fewer than two times are given, or they are not
+            increasing.
+    """
+    rng = resolve_rng(rng)
+    defects: dict[str, float] = {}
+    times = [float(time) for time in times]
+    if len(times) < 2 or any(b <= a for a, b in zip(times[:-1], times[1:])):
+        raise ValueError("check_propagator needs at least two increasing times.")
+    space = system.state_space
+
+    for _ in range(trials):
+        state = _draw(space, rng, measure)
+        for time in times:
+            _assert_close(
+                space,
+                system.propagator(time, time)(state),
+                state,
+                "the propagator over no time is the identity",
+                rtol=rtol,
+                atol=atol,
+                record=defects,
+            )
+        for first, start in enumerate(times):
+            for last in range(first + 1, len(times)):
+                end = times[last]
+                whole = system.propagator(end, start)(state)
+                # With only two times the middle one sits at either end.
+                between = times[first + 1 : last] or [start, end]
+                for middle in between:
+                    halfway = system.propagator(middle, start)(state)
+                    _assert_close(
+                        space,
+                        system.propagator(end, middle)(halfway),
+                        whole,
+                        "the propagators compose, Phi(t, s) == Phi(t, r) Phi(r, s)",
+                        rtol=rtol,
+                        atol=atol,
+                        record=defects,
+                    )
+    return CheckReport("check_propagator", defects)
+
+
+def check_stationary_measure(
+    problem: "AssimilationProblem",
+    stationary: ProbabilityMeasure,
+    t: float,
+    s: float,
+    /,
+    *,
+    rng: Generator | None = None,
+    measure: ProbabilityMeasure | None = None,
+    directions: int = 3,
+    rtol: float = 1e-9,
+    samples: int = 4000,
+    sample_rtol: float = 0.1,
+    atol: float = 0.0,
+) -> CheckReport:
+    """Check that a measure is left unchanged by a problem's forecast.
+
+    A stationary measure of a stochastic system is one the evolution maps to
+    itself: the forecast of it from ``s`` to ``t`` is the same measure,
+    whatever the interval. For a linear system with covariance ``B``,
+    propagator ``Phi`` and interval noise covariance ``Q`` that is
+    ``Phi B Phi* + Q == B``, the identity that fixes the interval noise once
+    the propagator and the stationary measure are known.
+
+    The two measures are compared through their expectations and their
+    covariances along probe directions. When both declare those moments the
+    comparison is of the operators themselves and is held to *rtol*: it is
+    exact algebra. When the forecast can only be sampled, as under a
+    nonlinear evolution, its sample moments are compared with the
+    stationary measure's, which are its declared ones or, failing those,
+    its own sample moments; the agreement is then statistical, the mean
+    within six standard errors and the covariance within *sample_rtol*, as
+    for :func:`check_measure`.
+
+    **The probes are not draws of the measure under test.** Such a draw has
+    nothing outside that measure's support, and a claimed measure that is
+    missing variance there, a stationary measure with its short scales cut
+    off for one, would be compared with its forecast only where the two
+    agree. The probes are of two kinds, *directions* of each:
+
+    * the space's ``random`` vectors, which weight every direction alike, so
+      that a covariance wrong in a direction of small variance is seen at
+      its full size relative to the largest. A covariance is trace class,
+      and takes even so rough a probe to a smooth image;
+    * draws of the forecast, when it can be drawn from. Its support holds
+      the claimed measure's and the interval noise's, and its draws weight
+      the directions as the state itself does.
+
+    A draw weights a direction by the root of its variance there, so the
+    second kind alone sees a defect in a direction of relative variance
+    ``w`` at ``w^(3/2)``, and misses one below about ``rtol^(2/3)``; the
+    first kind sees it at ``w``.
+
+    Args:
+        problem: an :class:`~pygeoinf.assimilation.AssimilationProblem`, or
+            anything with a ``state_space`` and a ``forecast(measure, t, s)``.
+        stationary: the measure claimed to be stationary.
+        t: the time forecast to.
+        s: the time forecast from.
+        rng: the generator, for the probes and for any draws. Seed it.
+        measure: a measure on the state space to draw every probe from, in
+            place of the two kinds above. Give one whose support holds the
+            forecast's: a draw sees nothing outside the support of the
+            measure it came from.
+        directions: how many probe directions of each kind the moments are
+            compared along.
+        rtol: the agreement required of declared moments, relative to the
+            size of what is compared.
+        samples: how many draws a sampled comparison takes.
+        sample_rtol: the agreement required of a sampled covariance, as a
+            fraction of the geometric mean of the two variances involved.
+        atol: an absolute allowance added to every comparison. Zero by
+            default, and nothing else in the check is absolute: the same
+            system in other units of the state passes or fails alike.
+
+    Returns:
+        The report: the worst relative defect of the expectation and of the
+        covariance when they are declared, and otherwise the mean's worst
+        deviation in standard errors and the covariance's as the fraction
+        *sample_rtol* bounds.
+
+    Raises:
+        AssertionError: if the forecast differs from the measure.
+        ValueError: if *stationary*, or *measure*, lives on another space.
+    """
+    rng = resolve_rng(rng)
+    defects: dict[str, float] = {}
+    space = problem.state_space
+    if stationary.domain != space:
+        raise ValueError(
+            f"The measure lives on {stationary.domain!r}, and the problem's "
+            f"state space is {space!r}."
+        )
+    forecast = problem.forecast(stationary, t, s)
+    count = min(space.dim, directions)
+    probes = [_draw(space, rng, measure) for _ in range(count)]
+    if measure is None and forecast.can_sample:
+        probes += [forecast.sample(rng=rng) for _ in range(count)]
+
+    declared = stationary.has_expectation and stationary.has_covariance
+    if declared and forecast.has_expectation and forecast.has_covariance:
+        images = [stationary.covariance(probe) for probe in probes]
+        for probe, image in zip(probes, images):
+            _assert_close(
+                space,
+                forecast.covariance(probe),
+                image,
+                "the covariance is unchanged by the forecast",
+                rtol=rtol,
+                atol=atol,
+                record=defects,
+            )
+        # An expectation is often zero, and then has no size of its own: the
+        # scale takes in the measure's standard deviation along the probes.
+        spread = max(
+            (
+                np.sqrt(max(space.inner_product(probe, image), 0.0)) / space.norm(probe)
+                for probe, image in zip(probes, images)
+            ),
+            default=0.0,
+        )
+        _assert_close(
+            space,
+            forecast.expectation,
+            stationary.expectation,
+            "the expectation is unchanged by the forecast",
+            rtol=rtol,
+            atol=atol,
+            scale=max(
+                space.norm(forecast.expectation),
+                space.norm(stationary.expectation),
+                float(spread),
+            ),
+            record=defects,
+        )
+        return CheckReport("check_stationary_measure", defects)
+
+    def projections(
+        drawn: ProbabilityMeasure,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """The draws' inner products with the probes, and what rounding
+        does to them: the two numbers of :func:`_projection_rounding` for
+        each probe."""
+        draws = drawn.samples(samples, rng=rng)
+        table = np.array(
+            [[space.inner_product(x, probe) for probe in probes] for x in draws]
+        )
+        return table, *_projection_rounding(space, draws, probes)
+
+    def moments(table: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        centered = table - table.mean(axis=0, keepdims=True)
+        return table.mean(axis=0), centered.T @ centered / (samples - 1)
+
+    table, errors, spreads = projections(forecast)
+    observed_mean, observed_covariance = moments(table)
+    if declared:
+        mean = stationary.expectation
+        expected_mean = np.array([space.inner_product(mean, u) for u in probes])
+        images = [stationary.covariance(u) for u in probes]
+        expected_covariance = np.array(
+            [[space.inner_product(image, v) for v in probes] for image in images]
+        )
+        # One sample mean is uncertain, the other exact.
+        inflation = 1.0
+    else:
+        table, other_errors, other_spreads = projections(stationary)
+        expected_mean, expected_covariance = moments(table)
+        errors = np.maximum(errors, other_errors)
+        spreads = np.maximum(spreads, other_spreads)
+        # Both are sample moments, and their errors add in quadrature.
+        inflation = float(np.sqrt(2.0))
+
+    # Every allowance scales with the state: the statistical ones with the
+    # variances compared, and the rounding with the draws, a mean's with
+    # their size and a covariance's with their spread about their mean,
+    # which is all that is left to allow for in a direction the measure
+    # gives no variance. A law far from the origin is then held to its
+    # covariance as closely as one about it.
+    variances = np.clip(np.diag(expected_covariance), 0.0, None)
+    for i in range(len(probes)):
+        standard_error = float(np.sqrt(variances[i] / samples)) * inflation
+        residual = abs(observed_mean[i] - expected_mean[i])
+        if residual > atol + 6.0 * standard_error + errors[i]:
+            _fail(
+                "the expectation is unchanged by the forecast",
+                f"a projection's mean is {observed_mean[i]:g} after the "
+                f"forecast and {expected_mean[i]:g} before, beyond six "
+                f"standard errors of {standard_error:g}",
+            )
+        _record(
+            defects,
+            "the expectation is unchanged by the forecast",
+            residual / standard_error if standard_error > 0.0 else residual,
+        )
+        for j in range(len(probes)):
+            scale = float(np.sqrt(variances[i] * variances[j]))
+            residual = abs(observed_covariance[i, j] - expected_covariance[i, j])
+            allowance = inflation * sample_rtol * scale
+            rounding = _covariance_rounding(errors, spreads, i, j)
+            if residual > atol + allowance + rounding:
+                _fail(
+                    "the covariance is unchanged by the forecast",
+                    f"entry ({i}, {j}) is {observed_covariance[i, j]:g} after "
+                    f"the forecast and {expected_covariance[i, j]:g} before, "
+                    f"beyond {allowance:g}",
+                )
+            _record(
+                defects,
+                "the covariance is unchanged by the forecast",
+                residual / scale if scale > 0.0 else residual,
+            )
+    return CheckReport("check_stationary_measure", defects)

@@ -11,6 +11,12 @@ here says the same thing: the answer does not depend on the worker count.
 
 from __future__ import annotations
 
+import gc
+import threading
+import time
+import weakref
+
+import joblib
 import numpy as np
 import pytest
 
@@ -410,6 +416,103 @@ class TestTheMapRunsProcesses:
         assert parallel_map(abs, [-1, -2], n_jobs=None) == [1, 2]
         with pytest.raises(TypeError):
             parallel_map(abs, [-1, -2], n_jobs=2, threads=True)
+
+
+def _odd_fails(item):
+    """An item's work in a worker process: odd items raise."""
+    if item % 2:
+        raise ValueError(f"item {item} is odd")
+    return item
+
+
+class TestAnItemsError:
+    """Under threads an item that raises keeps the items after it from
+    starting, and the map raises the error of the first item to raise, in
+    the order of the items, once the items running have finished. Under
+    processes joblib's own handling applies."""
+
+    def test_the_items_running_have_finished_when_it_raises(self):
+        from pygeoinf.parallel import parallel_map
+
+        started, finished = threading.Barrier(3), []
+
+        def work(item):
+            started.wait(timeout=10)
+            if item == 0:
+                raise ValueError("first")
+            time.sleep(0.3)
+            finished.append(item)
+
+        with joblib.parallel_config(backend="threading"):
+            with pytest.raises(ValueError, match="first"):
+                parallel_map(work, range(3), n_jobs=3)
+        assert sorted(finished) == [1, 2]
+
+    def test_the_items_after_it_are_not_started(self):
+        from pygeoinf.parallel import parallel_map
+
+        started = []
+
+        def work(item):
+            started.append(item)
+            if item == 0:
+                time.sleep(0.05)
+                raise ValueError("first")
+            time.sleep(0.5 if item == 1 else 0.0)
+
+        with joblib.parallel_config(backend="threading"):
+            with pytest.raises(ValueError, match="first"):
+                parallel_map(work, range(12), n_jobs=2)
+        assert 0 in started and max(started) <= 1
+
+    def test_the_error_is_the_first_items_whatever_finishes_first(self):
+        from pygeoinf.parallel import parallel_map
+
+        def work(item):
+            name, delay = item
+            time.sleep(delay)
+            if name != "fine":
+                raise ValueError(name)
+
+        items = [("fine", 0.0), ("late", 0.3), ("early", 0.0)]
+        with joblib.parallel_config(backend="threading"):
+            with pytest.raises(ValueError, match="late"):
+                parallel_map(work, items, n_jobs=3)
+
+    def test_the_error_does_not_keep_the_results(self):
+        from pygeoinf.parallel import parallel_map
+
+        class Result:
+            pass
+
+        made = []
+
+        def work(item):
+            if item == 3:
+                raise ValueError("three")
+            result = Result()
+            made.append(weakref.ref(result))
+            return result
+
+        with joblib.parallel_config(backend="threading"):
+            with pytest.raises(ValueError) as raised:
+                parallel_map(work, range(4), n_jobs=2)
+        gc.collect()
+        assert raised.value is not None
+        assert len(made) == 3 and all(ref() is None for ref in made)
+
+    def test_the_results_under_threads_when_none_raises(self):
+        from pygeoinf.parallel import parallel_map
+
+        with joblib.parallel_config(backend="threading"):
+            assert parallel_map(abs, [-1, -2, -3], n_jobs=2) == [1, 2, 3]
+
+    def test_from_a_process_the_error_comes_with_the_workers_traceback(self):
+        from pygeoinf.parallel import parallel_map
+
+        with pytest.raises(ValueError, match="item 1 is odd") as raised:
+            parallel_map(_odd_fails, [0, 1, 2, 4], n_jobs=2)
+        assert "_odd_fails" in str(raised.value.__cause__)
 
 
 class TestTheAlgebrasProbes:

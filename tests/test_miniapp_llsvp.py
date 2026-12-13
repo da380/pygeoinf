@@ -26,6 +26,8 @@ import sys
 import numpy as np
 import pytest
 
+from .conftest import app_on_the_path
+
 pytest.importorskip("pyshtools")
 pytest.importorskip("cartopy")
 pytest.importorskip("shapely")
@@ -124,8 +126,7 @@ def results(app, scale, tmp_path_factory):
     outdir = tmp_path_factory.mktemp("llsvp")
     # The chains run in worker processes, which import the app's modules by
     # their plain names from the path they are given.
-    sys.path.insert(0, str(MINIAPP))
-    try:
+    with app_on_the_path(MINIAPP):
         results = {"a": app["proofs"].run(scale, outdir=outdir)}
         results["b"] = app["synthetic"].run(scale, outdir=outdir)
         state = results["b"]["setup"]
@@ -134,8 +135,6 @@ def results(app, scale, tmp_path_factory):
         results["e"] = app["answers"].run(
             scale, outdir=outdir, state=state, gibbs=results["d"]
         )
-    finally:
-        sys.path.remove(str(MINIAPP))
     return results, outdir
 
 

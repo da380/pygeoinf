@@ -25,6 +25,7 @@ A solver turns an operator into its inverse, *as an operator*:
 from __future__ import annotations
 
 import copy
+import threading
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import Any, Callable, ClassVar, Literal
@@ -680,6 +681,34 @@ _Factors = tuple[
 apply_transposed)``, the second ``None`` when the factors cannot give it."""
 
 
+class _Factorization:
+    """A matrix's factors, made on first use and kept: under a lock, so that
+    threads asking at once wait for one factorization; and with the lock
+    left out when pickled and made anew when unpickled, so that an inverse
+    still crosses to worker processes."""
+
+    def __init__(self, make: Callable[[], _Factors], /) -> None:
+        self._make = make
+        self._factors: _Factors | None = None
+        self._lock = threading.Lock()
+
+    def __call__(self) -> _Factors:
+        if self._factors is None:
+            with self._lock:
+                if self._factors is None:
+                    self._factors = self._make()
+        return self._factors
+
+    def __getstate__(self) -> dict[str, Any]:
+        state = self.__dict__.copy()
+        del state["_lock"]
+        return state
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        self.__dict__.update(state)
+        self._lock = threading.Lock()
+
+
 class DirectSolver(LinearSolver):
     """A solver that factorizes a matrix representation.
 
@@ -724,14 +753,15 @@ class DirectSolver(LinearSolver):
         # never applied -- an inversion constructed to be reduced, swept or
         # made a surrogate of, a preconditioner that is compared but not
         # used -- costs nothing. Once done the factors are kept, so the
-        # O(n^3) step is paid once however many solves follow.
-        factors: list[_Factors] = []
-
-        def factorized() -> _Factors:
-            if not factors:
-                matrix = operator.matrix(form=self.form, n_jobs=self._n_jobs)
-                factors.append(self._factorize(matrix))
-            return factors[0]
+        # O(n^3) step is paid once however many solves follow; and made
+        # under a lock, so that solves on several threads at once, the first
+        # solves of a parallel loop, wait for one factorization rather than
+        # each making its own.
+        factorized = _Factorization(
+            lambda: self._factorize(
+                operator.matrix(form=self.form, n_jobs=self._n_jobs)
+            )
+        )
 
         def solve_fn(y, x0):
             apply_inverse, _ = factorized()

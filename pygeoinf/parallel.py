@@ -75,10 +75,25 @@ worker, not copied per task.
 **Seeding.** Every sampling loop here spawns one generator per item from the
 caller's ``rng`` *whether or not it runs in parallel*, so a result is a
 function of the seed alone and does not change with ``n_jobs``.
+
+**Errors.** Under a process backend joblib's own handling applies: the
+first error to reach the caller is raised and the workers are stopped.
+Threads cannot be stopped, and an item left running behind the caller goes
+on with the caller's objects -- one in native code with the GIL released as
+the interpreter exits is ended in the middle of its call, which takes a C++
+extension down with it. So under threads an item that raises keeps the
+items after it, in the order of the items, from starting; the map waits for
+the items already running, then raises the error of the first item, in the
+order of the items, that raised: the same error whatever the timing. An
+item that never ends keeps the map waiting. This is for an ``Exception``;
+anything else, a ``KeyboardInterrupt``, is raised by joblib at once.
 """
 
 from __future__ import annotations
 
+import functools
+import math
+import threading
 from typing import Any, Callable, Iterable, Sequence
 
 __all__ = ["parallel_map", "resolve_jobs"]
@@ -142,6 +157,45 @@ def _context_is_set() -> bool:
         return False
 
 
+class _FirstError:
+    """The error of the lowest-indexed item to raise so far, shared by the
+    threads of one map: the items above it are not started."""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.index: float = math.inf
+        self.error: Exception | None = None
+
+    def record(self, index: int, error: Exception, /) -> None:
+        """Keep an item's error if no item before it has raised."""
+        with self.lock:
+            if index < self.index:
+                self.index, self.error = index, error
+
+
+def _guarded(
+    function: Callable[[Any], Any], first: _FirstError, pair: tuple[int, Any], /
+) -> Any:
+    """``function(item)`` for an item and its index, unless an item before it
+    has raised; an error is recorded rather than raised."""
+    index, item = pair
+    if index > first.index:
+        return None
+    try:
+        return function(item)
+    except Exception as error:
+        first.record(index, error)
+        return None
+
+
+def _uses_threads() -> bool:
+    """Whether the backend joblib would use here runs its items on threads."""
+    from joblib.parallel import get_active_backend
+
+    backend, _ = get_active_backend()
+    return bool(getattr(backend, "uses_threads", False))
+
+
 def parallel_map(
     function: Callable[[Any], Any],
     items: Iterable[Any],
@@ -165,6 +219,13 @@ def parallel_map(
 
     Returns:
         The results, in the order of *items*.
+
+    Raises:
+        Exception: whatever *function* raises: serially, for the first item
+            that raises; under threads, for the first item, in the order of
+            *items*, that raises, once the items running have finished;
+            under processes, for the first to reach the caller (see the
+            module docstring on errors).
     """
     workers = resolve_jobs(n_jobs)
     materialized: Sequence[Any] = list(items)
@@ -174,9 +235,25 @@ def parallel_map(
     from joblib import Parallel, delayed, parallel_config
 
     def run() -> list[Any]:
-        return list(
-            Parallel(n_jobs=workers)(delayed(function)(item) for item in materialized)
+        if not _uses_threads():
+            return list(
+                Parallel(n_jobs=workers)(
+                    delayed(function)(item) for item in materialized
+                )
+            )
+        first = _FirstError()
+        guarded = functools.partial(_guarded, function, first)
+        results = list(
+            Parallel(n_jobs=workers)(
+                delayed(guarded)(pair) for pair in enumerate(materialized)
+            )
         )
+        if first.error is None:
+            return results
+        # Neither the results nor the record are kept by the error raised.
+        error, first.error = first.error, None
+        del results
+        raise error
 
     if _context_is_set():
         return run()

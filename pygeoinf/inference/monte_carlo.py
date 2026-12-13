@@ -202,8 +202,9 @@ class MonteCarloEstimator(MeasureEstimator):
         Args:
             data: the observations.
             start: where chains start: a model, or a measure each chain
-                draws its start from; the reference if omitted. Tempering
-                always starts from the prior.
+                draws its start from; the reference if omitted. A tempered
+                sampler takes a population to start from in place of draws
+                of the prior, one position for each particle.
 
         Returns:
             The sampled posterior, or the weighted ensemble.
