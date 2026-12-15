@@ -14,6 +14,8 @@ space, a spherical-harmonic field or a finite element space. The subpackages:
   sampler is built on;
 * ``sampling`` -- function-space Markov chain Monte Carlo: moves, and the
   chains and tempered populations that run them;
+* ``variational`` -- variational inference by transport of a Gaussian
+  reference: transport families, and the fits that choose a member;
 * ``inference`` -- forward problems and the estimators built on them;
 * ``symmetric_space``, ``interval``, ``ball``, ``disk``, ``slab`` and ``strip``
   -- concrete function spaces, all but the first on the ``spectral_element``
@@ -44,6 +46,7 @@ from . import (
     spectral_element,
     strip,
     symmetric_space,
+    variational,
 )
 from .algebra.diagonal import DiagonalLinearOperator
 from .algebra.direct_sum import (
@@ -130,6 +133,7 @@ from .inference import (
     NormalOperator,
     TikhonovFamily,
     TikhonovNormalOperator,
+    VariationalApproximation,
 )
 from .sampling import (
     HMC,
@@ -141,6 +145,11 @@ from .sampling import (
     Gibbs,
     SampledPosterior,
     WeightedEnsemble,
+)
+from .variational import (
+    SampleAverage,
+    TransportMap,
+    VariationalPosterior,
 )
 from .numerics.preconditioners import (
     BandedPreconditioner,
@@ -187,6 +196,7 @@ __all__ = [
     "plotting",
     "probability",
     "sampling",
+    "variational",
     "symmetric_space",
     "spectral_element",
     "interval",
@@ -221,6 +231,7 @@ __all__ = [
     "NormalOperator",
     "TikhonovFamily",
     "TikhonovNormalOperator",
+    "VariationalApproximation",
     # sampling: the moves, the runs and what they return
     "Chains",
     "GeneralizedHMC",
@@ -231,6 +242,10 @@ __all__ = [
     "SMC",
     "SampledPosterior",
     "WeightedEnsemble",
+    # variational: the family, the fit and what it returns
+    "SampleAverage",
+    "TransportMap",
+    "VariationalPosterior",
     # solvers and preconditioners
     "BandedPreconditioner",
     "BiCGStabSolver",

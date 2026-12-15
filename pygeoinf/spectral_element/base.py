@@ -761,6 +761,12 @@ class SpectralElementSpace(
         """The pointwise square root, left on the grid."""
         return np.sqrt(np.asarray(x))
 
+    def apply_pointwise(
+        self, function: Callable[[np.ndarray], np.ndarray], x: np.ndarray, /
+    ) -> np.ndarray:
+        """``function`` applied to the field's values, left on the grid."""
+        return np.asarray(function(np.asarray(x)), dtype=float)
+
     def multiplication_operator(self, f: np.ndarray, /) -> LinearOperator:
         """The operator ``u -> f u``, with the metric handled.
 

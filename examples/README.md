@@ -95,6 +95,8 @@ failing test rather than a surprise later.
 | 37 | `sampling` | the sampling moves, run by the Monte Carlo estimator, on a posterior with two modes: which chains cross the barrier, how the diagnostics say so, and tempering's evidence |
 | 38 | `sampling_discretization_invariance` | one nonlinear problem on four grids: pCN, MALA and HMC accept at the same rate and settle on the same step on every one, while a random walk stops moving as the grid is refined |
 | 39 | `splitting_schemes` | `HMC` taken apart into its dynamics, splitting scheme and correction, the same chains by hand, and two other words for the same dynamics: all second order, with error constants and stability ranges that decide what a gradient buys |
+| 49 | `variational_inference` | the posterior approximated by the prior pushed through a fitted map: on a linear problem on a circle a Gaussian whose divergence from the exact posterior is computed exactly and recovered from the free energy, and on the quadratic scalar problem of 37 a fit that holds one of the two modes and pays about log 2 for the other, beside pCN, which finds both |
+| 50 | `variational_discretization_invariance` | one nonlinear datum on a circle at 32, 256 and 2048 points, its posterior unimodal but flat-topped: stages that read the field through the datum's smooth average fit with the same nine parameters, the same exact determinants and the same free energy on every grid, within a hundredth of a nat of the evidence; and the map fitted on the coarsest grid, used unchanged on the finest |
 
 **Systems that evolve**
 

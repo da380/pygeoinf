@@ -2261,6 +2261,24 @@ class SymmetricSpace[V](HilbertModule[V], DiagonalMetricSpace[V]):
         """
         return self._own_grid_values(np.sqrt(self.grid_values(x)))
 
+    def apply_pointwise(
+        self, function: Callable[[np.ndarray], np.ndarray], x: np.ndarray, /
+    ) -> np.ndarray:
+        """``function`` applied to the field's values, left on the grid.
+
+        Untruncated for the reason :meth:`multiply` is.
+
+        Args:
+            function: an elementwise function on arrays.
+            x: the field.
+
+        Returns:
+            The field of values, on the grid.
+        """
+        return self._own_grid_values(
+            np.asarray(function(self.grid_values(x)), dtype=float)
+        )
+
     def multiplication_operator(self, f: np.ndarray, /) -> LinearOperator:
         """The operator ``u -> f u``, with the metric handled.
 

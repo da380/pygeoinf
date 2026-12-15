@@ -64,6 +64,7 @@ from .point import (
     MinimumNorm,
 )
 from .monte_carlo import MonteCarloEstimator
+from .variational import VariationalApproximation
 from .problem import ForwardProblem, LinearForwardProblem
 
 
@@ -86,6 +87,7 @@ __all__ = [
     "LinearGaussianInversion",
     "LinearGaussianMixtureInversion",
     "MonteCarloEstimator",
+    "VariationalApproximation",
     "FactoredNormalOperator",
     "NormalOperator",
     "NormalDiagonalPreconditioner",

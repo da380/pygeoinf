@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from functools import cached_property
-from typing import TYPE_CHECKING, Any, Hashable, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Hashable, Sequence
 
 import numpy as np
 from numpy.random import Generator, default_rng
@@ -878,6 +878,32 @@ class HilbertModule[V](HilbertSpace[V], ABC):
     def sqrt(self, x: V) -> V:
         """The pointwise square root of a vector."""
 
+    def apply_pointwise(self, function: Callable[[np.ndarray], np.ndarray], x: V, /) -> V:
+        """The field ``p -> function(x(p))``: a function of one real
+        variable applied at every point.
+
+        The general form of :meth:`sqrt`. Its derivative along ``dx`` is
+        ``function'(x) dx``, a :meth:`multiplication_operator`, so a
+        nonlinearity applied this way has an exact derivative with its
+        adjoint whatever the space's metric. Left on the grid and not
+        truncated, for the reason :meth:`multiply` is.
+
+        Args:
+            function: an elementwise function on arrays, ``np.tanh`` say.
+            x: the field.
+
+        Returns:
+            The field of values.
+
+        Raises:
+            NotImplementedError: on a module that does not say how its
+                values are reached; every module in the package does.
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} does not say how to apply a function to "
+            "its values pointwise."
+        )
+
     def multiplication_operator(self, f: V, /) -> "LinearOperator[V, V]":
         """The operator ``u -> f u``.
 
@@ -1161,6 +1187,10 @@ class _MassWeightedModule[V](MassWeightedSpace[V], HilbertModule[V]):
     def sqrt(self, x: V) -> V:
         """Pointwise square root, the base's."""
         return self._base.sqrt(x)
+
+    def apply_pointwise(self, function: Callable[[np.ndarray], np.ndarray], x: V, /) -> V:
+        """A function applied to the values, the base's."""
+        return self._base.apply_pointwise(function, x)
 
     def multiplication_operator(self, f: V, /) -> "LinearOperator[V, V]":
         """The operator ``u -> f u``, with the base's adjoint lifted.

@@ -64,6 +64,7 @@ SLOW = {
     "27_coupled_fields",
     "28_preconditioning",
     "39_splitting_schemes",
+    "50_variational_discretization_invariance",
 }
 
 

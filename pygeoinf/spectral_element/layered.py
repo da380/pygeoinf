@@ -723,6 +723,14 @@ class Layered(CoordinateDirectSum, HilbertModule):
         """The pointwise square root, layer by layer."""
         return tuple(layer.sqrt(a) for layer, a in zip(self.layers, x))
 
+    def apply_pointwise(
+        self, function: Callable[[np.ndarray], np.ndarray], x: tuple, /
+    ) -> tuple:
+        """``function`` applied to the values, layer by layer."""
+        return tuple(
+            layer.apply_pointwise(function, a) for layer, a in zip(self.layers, x)
+        )
+
     def multiplication_operator(self, f: tuple, /) -> LinearOperator:
         """The operator ``u -> f u``: each layer's own, side by side."""
         return BlockDiagonalLinearOperator(
