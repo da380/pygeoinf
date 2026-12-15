@@ -28,9 +28,11 @@ Two problems whose answers are known:
 * a linear one on a circle, averages of a field over arcs with Gaussian
   errors. With a linear response each stage is affine, so ``q`` is Gaussian
   and can be compared with the exact posterior, divergence and all;
-* the quadratic scalar problem of example 37, one datum ``d == m^2 + eta``,
-  whose posterior has two modes. Its answer is known by quadrature, and pCN
-  is run beside it.
+* a quadratic scalar problem, one datum ``d == m^2 + a + eta``, with the
+  offset ``a`` set where the two modes of example 37's problem merge into
+  one. The posterior is unimodal but flat-topped, plainly not Gaussian, and
+  is the one example 50 fits on a circle. Its answer is known by quadrature,
+  and pCN is run beside it.
 
 Needs matplotlib.
 """
@@ -202,17 +204,25 @@ axis.legend(fontsize=8)
 # 2. The quadratic scalar problem                                    #
 # ------------------------------------------------------------------ #
 #
-# Example 37's problem: m with a standard normal prior, one datum 1.0 of m^2
-# with an error of 0.3. The sign of m is invisible to the data, so the
-# posterior has a mode at each of m == +-1, with a barrier between them.
+# Example 37's problem is m with a standard normal prior and one datum 1.0 of
+# m^2, with an error of 0.3. The sign of m is invisible to the data, and its
+# posterior has a mode at each of m == +-1, with a barrier between them. Here
+# the datum reads m^2 + a. Its misfit is that of a datum d - a of m^2, and
+# -log p(m) has curvature 1 - 2 (d - a) / sigma^2 at m == 0. The offset
+# a == d - sigma^2 / 2 makes that zero: the two modes merge into one, with a
+# flat top. That is example 50's posterior, there of the average s in units
+# of its prior standard deviation, here of m.
 
 X = EuclideanSpace(1)
 D = EuclideanSpace(1)
+scalar_noise = 0.3
+scalar_data = np.array([1.0])
+offset = scalar_data[0] - 0.5 * scalar_noise**2
 
 
 def value(m: np.ndarray) -> np.ndarray:
-    """The prediction, ``m^2``."""
-    return m**2
+    """The prediction, ``m^2 + a``."""
+    return m**2 + offset
 
 
 def derivative(m: np.ndarray) -> LinearOperator:
@@ -223,9 +233,8 @@ def derivative(m: np.ndarray) -> LinearOperator:
 scalar_prior = GaussianMeasure.from_standard_deviation(X, 1.0)
 scalar_problem = ForwardProblem(
     Operator.from_callables(X, D, value, derivative=derivative),
-    error=GaussianMeasure.from_standard_deviation(D, 0.3),
+    error=GaussianMeasure.from_standard_deviation(D, scalar_noise),
 )
-scalar_data = np.array([1.0])
 
 # The posterior and its evidence by quadrature.
 potential = scalar_problem.potential(scalar_data)
@@ -235,22 +244,44 @@ weight = np.exp(-np.array([potential(np.array([m])) for m in line]))
 weight *= np.exp(-0.5 * line**2) / np.sqrt(2.0 * np.pi)
 scalar_evidence = weight.sum() * spacing
 density = weight / scalar_evidence
-second_moment = float((line**2 * density).sum() * spacing)
-print("The quadratic scalar problem")
+
+
+def moments(m: np.ndarray, weights: np.ndarray | None = None) -> tuple[float, float]:
+    """The standard deviation and excess kurtosis of m, symmetric about 0."""
+    weights = (
+        np.full(m.size, 1.0 / m.size) if weights is None else weights / weights.sum()
+    )
+    second = weights @ m**2
+    return float(np.sqrt(second)), float((weights @ m**4) / second**2 - 3.0)
+
+
+exact_sd, exact_kurtosis = moments(line, density)
+print("The quadratic scalar problem, where the two modes merge")
 print(
-    f"  exact: E[m^2] = {second_moment:.3f}, P(m > 0) = 0.5, "
-    f"-log Z = {-np.log(scalar_evidence):.3f}"
+    f"  exact: sd(m) = {exact_sd:.3f}, excess kurtosis {exact_kurtosis:.2f} "
+    f"(a Gaussian's is 0), -log Z = {-np.log(scalar_evidence):.3f}"
 )
 
-# Four stages with a tanh response; on a space of one dimension the coupling
+# Example 50's family: a stage with a linear response, which narrows m, then
+# two with tanh, which reshape it. On a space of one dimension the coupling
 # is a number. Each stage's sharpness, a parameter, divides the slope its
 # contraction allows between reading the model on a fine scale and moving it
 # far, so the stages can make features narrower than the prior's.
+#
+# The fit averages over 512 draws. With nine parameters, a fit to a sample
+# of a hundred or so draws tunes itself to that sample: its F on the sample
+# falls below -log Z, and on fresh draws the gap is several hundredths of a
+# nat or more, depending on the sample. On 512 it is under a hundredth
+# whatever the sample.
 scalar_transport = TransportMap(
-    stages=[Displacement(coupling=DenseCoupling()) for _ in range(4)],
+    stages=[
+        Displacement(coupling=DenseCoupling(), response=LinearResponse()),
+        Displacement(coupling=DenseCoupling()),
+        Displacement(coupling=DenseCoupling()),
+    ],
     contraction=0.8,
 )
-scalar_fit = SampleAverage(draws=64, optimizer=LBFGS(max_iterations=500), rng=rng)
+scalar_fit = SampleAverage(draws=512, optimizer=LBFGS(max_iterations=150), rng=rng)
 started = time.perf_counter()
 scalar_q = VariationalApproximation(
     scalar_problem, scalar_prior, transport=scalar_transport, fit=scalar_fit
@@ -258,54 +289,63 @@ scalar_q = VariationalApproximation(
 elapsed = time.perf_counter() - started
 fresh, _ = scalar_q.estimate_free_energy(draws=2000, rng=rng)
 q_draws = np.array([scalar_q.sample(rng=rng)[0] for _ in range(4000)])
+q_sd, q_kurtosis = moments(q_draws)
 print(
-    f"  variational, fitted in {elapsed:.0f} s: E[m^2] = {np.mean(q_draws**2):.3f}, "
-    f"P(m > 0) = {np.mean(q_draws > 0):.2f}"
+    f"  variational, fitted in {elapsed:.0f} s: sd(m) = {q_sd:.3f}, "
+    f"excess kurtosis {q_kurtosis:.2f}"
 )
 print(
-    f"  F on fresh draws {fresh.value:.3f} +- {fresh.standard_error:.3f}, "
-    f"against -log Z = {-np.log(scalar_evidence):.3f} and "
-    f"-log Z + log 2 = {np.log(2.0) - np.log(scalar_evidence):.3f}"
+    f"  F on fresh draws {fresh.value:.3f} +- {fresh.standard_error:.3f}; "
+    f"F + log Z = {fresh.value + np.log(scalar_evidence):.3f}, "
+    "the divergence of q from the posterior"
 )
 
-# pCN, four chains, as in example 37.
+# pCN, four chains, as in example 37. The prior covers this posterior well,
+# so the step is fixed: adapted to the usual quarter's acceptance, it would
+# grow until each proposal is a fresh prior draw.
 record = LinearOperator.from_matrix(X, EuclideanSpace(1), np.eye(1), form="components")
 started = time.perf_counter()
 chains = MonteCarloEstimator(
     scalar_problem,
     scalar_prior,
-    sampler=Chains(PCN(step=0.1), steps=1000, burn_in=300, chains=4, rng=rng),
+    sampler=Chains(
+        PCN(step=1.0, acceptance=None), steps=1000, burn_in=300, chains=4, rng=rng
+    ),
     record=record,
     record_names=["m"],
 )(scalar_data, start=scalar_prior)
 elapsed = time.perf_counter() - started
 pcn_draws = chains.scalars()[1].ravel()
+pcn_sd, pcn_kurtosis = moments(pcn_draws)
 print(
-    f"  pCN, 4 chains of 1000 steps in {elapsed:.0f} s: "
-    f"E[m^2] = {np.mean(pcn_draws**2):.3f}, P(m > 0) = {np.mean(pcn_draws > 0):.2f}"
+    f"  pCN, 4 chains of 1000 steps in {elapsed:.0f} s: sd(m) = {pcn_sd:.3f}, "
+    f"excess kurtosis {pcn_kurtosis:.2f}"
 )
 print()
-print("The variational q holds one mode. That is what the free energy asks for:")
-print("  it is KL(q || posterior), the average over q of log(q / posterior), so")
-print("  mass that q puts where the posterior has little is costly, while mass")
-print("  of the posterior that q leaves out costs at most its share. A q over")
-print("  the barrier between the modes pays for it; a q on one mode pays log 2")
-print("  for the other, and F is a little above -log Z + log 2. Within its mode")
-print("  q is narrower than the posterior, as such fits tend to be, so E[m^2],")
-print("  which does not see the sign, comes out low. The chains of pCN cross")
-print("  the barrier and find both modes. A question about the sign needs a")
-print("  sampler, or a mixture of such maps; q is exact to draw from and")
-print("  carries the posterior's density, so a sampler can start from it.")
+print("q is the posterior to within its free energy's error: F on fresh draws")
+print("  is -log Z to a few thousandths of a nat. It has the posterior's width")
+print("  and its flat top, which no Gaussian has: the linear stage narrows the")
+print("  prior, and the tanh stages flatten it. The chains of pCN agree. Example")
+print("  50 fits the same posterior, of an average of a field on a circle, with")
+print("  the same family, on every grid.")
 
-# Each histogram is a density of its own draws, so q, all its mass in one
-# mode, stands about twice as tall there as the posterior.
 figure, axis = plt.subplots(figsize=(7, 4), constrained_layout=True)
 axis.plot(line, density, color="black", label="exact posterior")
-bins = np.linspace(-2.0, 2.0, 61)
-axis.hist(q_draws, bins=bins, density=True, alpha=0.5, color="C0", label="variational q")
+axis.plot(
+    line,
+    np.exp(-0.5 * (line / exact_sd) ** 2) / (np.sqrt(2.0 * np.pi) * exact_sd),
+    color="0.5",
+    linestyle="--",
+    label="a Gaussian of its variance",
+)
+bins = np.linspace(-1.5, 1.5, 41)
+axis.hist(
+    q_draws, bins=bins, density=True, alpha=0.5, color="C0", label="variational q"
+)
 axis.hist(pcn_draws, bins=bins, density=True, alpha=0.4, color="C1", label="pCN")
+axis.set_xlim(-1.5, 1.5)
 axis.set_xlabel("m")
-axis.set_title("one datum of m^2: the posterior's two modes and q's one")
+axis.set_title("one datum of m^2 + a: the posterior's flat top")
 axis.legend(fontsize=8)
 
 print()
