@@ -11,9 +11,22 @@ the posterior known through its draws. The answer draws exactly and cheaply
 from the approximation and carries the exact posterior's density, so a
 sampler can take it up where the approximation is not enough::
 
-    transport = TransportMap(stages=4)
-    fit = SampleAverage(draws=64, rng=rng)
-    posterior = VariationalApproximation(problem, prior, transport=transport, fit=fit)(data)
+    family = MeasureFamily(LikelihoodInformed(), contrast=3.0)
+    laplace = LaplaceApproximation.from_problem(problem, prior, rank=20)
+    fit = SampleAverage(draws=128, rng=rng)
+    estimator = VariationalApproximation(
+        problem, prior, family=family, reference=laplace, fit=fit
+    )
+    posterior = estimator(data)
+
+The family is a set of measures equivalent to the prior, described by what
+it contains (:class:`~pygeoinf.variational.families.MeasureFamily`), or a
+transport map given directly, ``transport=TransportMap(stages=4)``. A
+likelihood-informed support takes its first directions from a Laplace
+approximation, the reference's when the support has none of its own, and
+is enlarged after the fit where the support's diagnostic finds the
+potential still depends on directions outside it, and the family fitted
+again.
 
 The fit (:mod:`pygeoinf.variational`) knows nothing of the problem. The
 estimator builds the target for the data, the likelihood potential against
@@ -34,6 +47,7 @@ from ..algebra.spaces import HilbertSpace
 from ..probability.gaussian import GaussianMeasure
 from ..probability.reference import MixtureReference
 from ..sampling.target import Target
+from ..variational.families import LikelihoodInformed, MeasureFamily
 from ..variational.fitting import Fit, SampleAverage
 from ..variational.results import VariationalPosterior
 from ..variational.transport import TransportMap
@@ -64,7 +78,12 @@ class VariationalApproximation(MeasureEstimator):
         prior: the Gaussian prior on the model space.
         transport: the family of maps, a
             :class:`~pygeoinf.variational.transport.TransportMap`; two default
-            stages if omitted.
+            stages if neither it nor *family* is given.
+        family: the family, described by what it contains, a
+            :class:`~pygeoinf.variational.families.MeasureFamily`, in place
+            of *transport*. The fitted result records it, resolved, as its
+            ``measure_family``, and for a likelihood-informed support the
+            support's last diagnostic as its ``support_error``.
         fit: how the family is fitted, a
             :class:`~pygeoinf.variational.fitting.Fit`; a
             :class:`~pygeoinf.variational.fitting.SampleAverage` of default
@@ -77,11 +96,12 @@ class VariationalApproximation(MeasureEstimator):
             prior, whose ``reference`` is built for the data at each call.
 
     Raises:
-        TypeError: if the transport or the fit is of the wrong kind, or the
-            reference is none of the kinds above.
+        TypeError: if the transport, the family or the fit is of the wrong
+            kind, or the reference is none of the kinds above.
         ValueError: if the prior is not on the model space, the forward
-            operator has no derivative, or the reference is over another
-            prior.
+            operator has no derivative, the reference is over another prior,
+            both a transport and a family are given, or a likelihood-informed
+            support has no Laplace approximation to start from.
     """
 
     def __init__(
@@ -91,14 +111,34 @@ class VariationalApproximation(MeasureEstimator):
         /,
         *,
         transport: TransportMap | None = None,
+        family: MeasureFamily | None = None,
         fit: Fit | None = None,
         reference: Any = None,
     ) -> None:
         if prior.domain != problem.model_space:
             raise ValueError("The prior is not defined on the model space.")
-        transport = TransportMap() if transport is None else transport
+        if family is not None:
+            if transport is not None:
+                raise ValueError("Give a transport map or a family, not both.")
+            if not isinstance(family, MeasureFamily):
+                raise TypeError(
+                    f"A family is a MeasureFamily, not a {type(family).__name__}."
+                )
+            support = family.support
+            if (
+                isinstance(support, LikelihoodInformed)
+                and support.laplace is None
+                and not isinstance(reference, LaplaceApproximation)
+            ):
+                raise ValueError(
+                    "A likelihood-informed support takes its directions from a "
+                    "LaplaceApproximation with a rank: give one to the support, "
+                    "or use one as the reference."
+                )
+        else:
+            transport = TransportMap() if transport is None else transport
         fit = SampleAverage() if fit is None else fit
-        if not isinstance(transport, TransportMap):
+        if family is None and not isinstance(transport, TransportMap):
             raise TypeError(
                 "The family is a TransportMap, TransportMap(stages=4) say; got "
                 f"{type(transport).__name__}."
@@ -122,6 +162,7 @@ class VariationalApproximation(MeasureEstimator):
         self._problem = problem
         self._prior = prior
         self._transport = transport
+        self._family = family
         self._fit = fit
         self._reference = reference
 
@@ -136,9 +177,15 @@ class VariationalApproximation(MeasureEstimator):
         return self._prior
 
     @property
-    def transport(self) -> TransportMap:
-        """The family of maps."""
+    def transport(self) -> TransportMap | None:
+        """The family of maps, or ``None`` when a family describes it."""
         return self._transport
+
+    @property
+    def family(self) -> MeasureFamily | None:
+        """The family as described, or ``None`` when a transport map was
+        given."""
+        return self._family
 
     @property
     def fit(self) -> Fit:
@@ -172,10 +219,16 @@ class VariationalApproximation(MeasureEstimator):
         Returns:
             The target.
         """
+        return self._target(data)
+
+    def _target(self, data: Any, /, *, at: Any = None) -> Target:
+        """The target, with a Laplace reference placed at *at* when given."""
         reference = self._reference
         if reference is None:
             reference = self._prior
-        elif isinstance(reference, (LinearGaussianInversion, LaplaceApproximation)):
+        elif isinstance(reference, LaplaceApproximation):
+            reference = reference.reference(data, at=at)
+        elif isinstance(reference, LinearGaussianInversion):
             reference = reference.reference(data)
         return Target(self._problem.potential(data), reference)
 
@@ -194,7 +247,46 @@ class VariationalApproximation(MeasureEstimator):
         Raises:
             ValueError: as for the fit.
         """
-        return self._fit(self.target(data), self._transport, start=start)
+        if self._family is None:
+            return self._fit(self.target(data), self._transport, start=start)
+        return self._fit_family(data, start)
+
+    def _fit_family(self, data: Any, start: Any, /) -> VariationalPosterior:
+        """Resolve the family for the data and fit it, enlarging a
+        likelihood-informed support while its diagnostic exceeds the
+        tolerance."""
+        family = self._family
+        support = family.support
+        reference = self._reference
+        laplace = reference if isinstance(reference, LaplaceApproximation) else None
+        at = None
+        if isinstance(support, LikelihoodInformed) and laplace is not None and (
+            support.laplace is None or support.laplace is laplace
+        ):
+            # One search for the mode serves the reference and the support.
+            at = laplace.estimator.solve(data).minimizer
+        target = self._target(data, at=at)
+        resolved = family.resolve(target.reference, data=data, laplace=laplace, at=at)
+        posterior = self._fit(target, resolved.transport, start=start)
+        check = None
+        if isinstance(support, LikelihoodInformed):
+            for round_ in range(support.rounds + 1):
+                check = posterior.estimate_support_error(
+                    functionals=resolved.functionals,
+                    draws=support.draws,
+                    rng=support.rng,
+                    n_jobs=support.n_jobs,
+                )
+                if round_ == support.rounds or check.mean.value <= support.tolerance:
+                    break
+                count = min(max(check.count_for(support.tolerance), 1), support.added)
+                directions = check.directions(count)
+                if not directions:
+                    break
+                resolved = family.enlarged(resolved, directions)
+                posterior = self._fit(target, resolved.transport)
+        posterior._describe(resolved, check)
+        return posterior
 
     def push_forward(self, operator: LinearOperator, /) -> MeasureEstimator:
         """The estimator of the law of ``T m`` rather than of ``m``.
@@ -214,4 +306,6 @@ class VariationalApproximation(MeasureEstimator):
         return _PushedMeasureEstimator(self, operator)
 
     def __repr__(self) -> str:
+        if self._family is not None:
+            return f"VariationalApproximation(family={self._family!r}, fit={self._fit!r})"
         return f"VariationalApproximation(transport={self._transport!r}, fit={self._fit!r})"

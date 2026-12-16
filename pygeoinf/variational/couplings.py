@@ -33,9 +33,10 @@ module is kept as a set of interchangeable pieces.
 * :class:`SubspaceCoupling` reads the field through a few given linear
   functionals and acts along their representers. Where the data depend on
   the field only through such functionals, the posterior differs from the
-  prior only along them, and a stage built on them moves the field as a
+  prior only through them, and a stage built on them moves the field as a
   function of their values. Its parameters are as many as the functionals'
-  square, on every grid.
+  square, or as the functionals when they are shaped independently, on
+  every grid.
 * :class:`DenseCoupling` couples every component to every other, for small
   problems and checks.
 """
@@ -183,11 +184,11 @@ class Coupling(ABC):
         parameter, ``P`` an isometry from ``R^r`` and ``||N|| <= 1``; ``None``,
         the default, for one of full rank.
 
-        A stage on a coupling of finite rank acts only along ``P``: its
-        response is applied to the coordinates ``N P* v + e`` on ``R^r``
-        rather than at every point, so its force lies along ``P``; its
-        scales follow the reference's covariance seen through ``P``; and its
-        determinant is exactly one of size ``r``. Its
+        A stage on a coupling of finite rank acts only along ``P``: it
+        whitens the range's coordinates by the reference, applies ``N`` and
+        its response to them on ``R^r`` rather than at every point, so its
+        force lies along ``P``; and its determinant is exactly one of size
+        ``r``. Its
         :class:`CouplingAt` gives ``N`` and its gradient
         (:attr:`CouplingAt.matrix`, :meth:`CouplingAt.matrix_gradient`).
 
@@ -328,17 +329,31 @@ class _DenseAt(CouplingAt):
 
 
 class SubspaceCoupling(Coupling):
-    """``W == Q (M / sqrt(1 + ||M||_F^2)) Q*``, with ``Q`` an orthonormal basis
-    of the representers of given linear functionals.
+    """``W == Q N Q*``, with ``Q`` an orthonormal basis of the representers of
+    given linear functionals and ``N`` a matrix of norm below one.
 
     Given functionals ``l_1, ..., l_k`` of the model, ``Q`` is an
     ``L2``-orthonormal basis of their representers on the pairing space, so
-    ``Q* v`` holds the functionals' values in an orthonormal frame, and ``W``
-    mixes these values by the matrix ``M`` and writes them back along the
-    representers. The argument of the response is then a function of the
-    functionals' values at each point, and the force acts where they look.
-    That is the structure of a posterior whose data see the field only
-    through the functionals. ``||W|| < 1`` for every ``M``.
+    ``Q* v`` holds the functionals' values in an orthonormal frame. A stage
+    built on the coupling reads the model only through these values and
+    moves it only along the reference's covariance applied to the
+    representers. Every member of its family then differs from the
+    reference only through the functionals: the reference's conditional law
+    given their values is kept. That is the structure of a posterior whose
+    data see the field only through the functionals, and it is exact for
+    one.
+
+    A stage does not apply ``N`` in the frame of ``Q`` but in the same
+    range's coordinates whitened by the reference, which are independent
+    and of unit variance under it (see
+    :mod:`~pygeoinf.variational.transport`). So ``N`` reads every
+    coordinate on the scale of its own spread.
+
+    ``N == M (I + M^T M)^(-1/2)`` for a free matrix ``M``. Its singular
+    values are ``s / sqrt(1 + s^2) < 1`` for those ``s`` of ``M``, so every
+    direction may approach the full contraction at once. With *independent*,
+    ``N`` is diagonal, ``N_ii == m_i / sqrt(1 + m_i^2)``, and each coordinate
+    is shaped on its own: ``k`` parameters in place of ``k^2``.
 
     Where the functionals are bounded on ``L2``, their representers are
     functions, and the family is the same on every grid: build it from each
@@ -349,9 +364,11 @@ class SubspaceCoupling(Coupling):
     grid, is.
 
     Args:
-        functionals: a linear operator from the model space to a space of
-            dimension ``k``, whose components are the functionals; the
-            linear part of a forward problem, for instance.
+        functionals: a linear operator from the model space, or from the
+            pairing space, to a space of dimension ``k``, whose components
+            are the functionals; the linear part of a forward problem, for
+            instance.
+        independent: make ``N`` diagonal.
 
     Raises:
         TypeError: if the operator is not linear, or its domain has no
@@ -360,7 +377,9 @@ class SubspaceCoupling(Coupling):
             the operator's domain's vectors, or if the functionals vanish.
     """
 
-    def __init__(self, functionals: LinearOperator, /) -> None:
+    def __init__(
+        self, functionals: LinearOperator, /, *, independent: bool = False
+    ) -> None:
         if not isinstance(functionals, LinearOperator):
             raise TypeError(
                 "A subspace coupling is built on a LinearOperator, not a "
@@ -368,12 +387,18 @@ class SubspaceCoupling(Coupling):
             )
         require_coordinates(functionals.domain)
         self._functionals = functionals
+        self._independent = bool(independent)
         self._frames: dict[int, tuple[HilbertSpace, np.ndarray, np.ndarray]] = {}
 
     @property
     def functionals(self) -> LinearOperator:
         """The operator whose components are the functionals."""
         return self._functionals
+
+    @property
+    def independent(self) -> bool:
+        """Whether ``N`` is diagonal."""
+        return self._independent
 
     def rank(self, space: HilbertSpace, /) -> int:
         """The number of independent functionals, ``k``.
@@ -387,16 +412,17 @@ class SubspaceCoupling(Coupling):
         return self._frame(space)[0].shape[1]
 
     def parameter_space(self, space: HilbertSpace, /) -> EuclideanSpace:
-        """The entries of the ``k x k`` matrix ``M``, row by row.
+        """The entries of the ``k x k`` matrix ``M``, row by row, or its
+        diagonal when the coupling is independent.
 
         Args:
             space: the pairing space.
 
         Returns:
-            A Euclidean space of dimension ``k^2``.
+            A Euclidean space of dimension ``k^2``, or ``k``.
         """
         k = self.rank(space)
-        return EuclideanSpace(k * k)
+        return EuclideanSpace(k if self._independent else k * k)
 
     def range_synthesis(self, space: HilbertSpace, /) -> LinearOperator:
         """``Q``, the representers' orthonormal basis: a stage built on this
@@ -420,17 +446,24 @@ class SubspaceCoupling(Coupling):
         )
 
     def at(self, space: HilbertSpace, parameters: Any, /) -> CouplingAt:
-        """The coupling for the entries of ``M``.
+        """The coupling for the parameters.
 
         Args:
             space: the pairing space.
-            parameters: the entries of ``M``.
+            parameters: the entries of ``M``, or its diagonal.
 
         Returns:
             The operator and its derivative.
         """
         basis, reading = self._frame(space)
-        return _SubspaceAt(space, basis, reading, np.asarray(parameters, dtype=float))
+        k = basis.shape[1]
+        parameters = np.asarray(parameters, dtype=float)
+        normalized = (
+            _DiagonalNormalized(parameters)
+            if self._independent
+            else _Normalized(parameters.reshape(k, k))
+        )
+        return _SubspaceAt(space, basis, reading, normalized)
 
     def _frame(self, space: HilbertSpace, /) -> tuple[np.ndarray, np.ndarray]:
         """``Q``'s components, and those of ``G Q``, which read ``Q* v`` off a
@@ -471,33 +504,104 @@ class SubspaceCoupling(Coupling):
         return basis, reading
 
     def __repr__(self) -> str:
-        return f"SubspaceCoupling(functionals={self._functionals.codomain.dim})"
+        independent = ", independent=True" if self._independent else ""
+        count = self._functionals.codomain.dim
+        return f"SubspaceCoupling(functionals={count}{independent})"
+
+
+class _Normalized:
+    """``N == M (I + M^T M)^(-1/2)``, with its derivative and gradient in
+    ``M``.
+
+    With ``S == I + M^T M == V diag(d) V^T``, the derivative of ``S^(-1/2)``
+    along ``dS`` is ``V (D o (V^T dS V)) V^T``, ``D`` holding the divided
+    differences of ``t -> t^(-1/2)`` at the eigenvalues.
+    """
+
+    def __init__(self, matrix: np.ndarray, /) -> None:
+        k = matrix.shape[0]
+        values, vectors = np.linalg.eigh(np.eye(k) + matrix.T @ matrix)
+        root = values**-0.5
+        self.free = matrix
+        self._vectors = vectors
+        self._inverse_root = (vectors * root) @ vectors.T
+        self.matrix = matrix @ self._inverse_root
+        upper, lower = np.meshgrid(values, values, indexing="ij")
+        gap = upper - lower
+        close = np.abs(gap) <= 1e-10 * np.maximum(upper, lower)
+        self._differences = np.where(
+            close,
+            -0.5 * upper**-1.5,
+            (upper**-0.5 - lower**-0.5) / np.where(close, 1.0, gap),
+        )
+
+    @property
+    def size(self) -> int:
+        """The number of parameters."""
+        return self.free.size
+
+    def _through_root(self, x: np.ndarray, /) -> np.ndarray:
+        """``V (D o (V^T x V)) V^T``."""
+        v = self._vectors
+        return v @ (self._differences * (v.T @ x @ v)) @ v.T
+
+    def derivative(self, step: np.ndarray, /) -> np.ndarray:
+        """``dN`` for the step ``dM``, given flat."""
+        m = self.free
+        step = np.asarray(step, dtype=float).reshape(m.shape)
+        return step @ self._inverse_root + m @ self._through_root(step.T @ m + m.T @ step)
+
+    def gradient(self, values: np.ndarray, weights: np.ndarray, /) -> np.ndarray:
+        """The gradient in ``M`` of ``w . N v``, flat."""
+        m = self.free
+        z = self._through_root(m.T @ np.outer(weights, values))
+        return (np.outer(weights, self._inverse_root @ values) + m @ (z + z.T)).reshape(-1)
+
+
+class _DiagonalNormalized:
+    """``N == diag(m / sqrt(1 + m^2))``, with its derivative and gradient."""
+
+    def __init__(self, diagonal: np.ndarray, /) -> None:
+        self.free = diagonal
+        self._slope = (1.0 + diagonal**2) ** -1.5
+        self.matrix = np.diag(diagonal / np.sqrt(1.0 + diagonal**2))
+
+    @property
+    def size(self) -> int:
+        """The number of parameters."""
+        return self.free.size
+
+    def derivative(self, step: np.ndarray, /) -> np.ndarray:
+        """``dN`` for the step ``dm``."""
+        return np.diag(self._slope * np.asarray(step, dtype=float))
+
+    def gradient(self, values: np.ndarray, weights: np.ndarray, /) -> np.ndarray:
+        """The gradient in ``m`` of ``w . N v``."""
+        return self._slope * weights * values
 
 
 class _SubspaceAt(CouplingAt):
-    """A subspace coupling at fixed entries."""
+    """A subspace coupling at fixed parameters."""
 
     def __init__(
         self,
         space: HilbertSpace,
         basis: np.ndarray,
         reading: np.ndarray,
-        parameters: np.ndarray,
+        normalized: "_Normalized | _DiagonalNormalized",
         /,
     ) -> None:
-        k = basis.shape[1]
         self._space = space
         self._basis = basis
         self._reading = reading
-        self._matrix = parameters.reshape(k, k)
-        self._normalization = float(np.sqrt(1.0 + np.sum(self._matrix**2)))
-        scaled = self._matrix / self._normalization
+        self._normalized = normalized
+        matrix = normalized.matrix
 
         def value(v: Any) -> Any:
-            return space.from_components(basis @ (scaled @ self._read(v)))
+            return space.from_components(basis @ (matrix @ self._read(v)))
 
         def adjoint(a: Any) -> Any:
-            return space.from_components(basis @ (scaled.T @ self._read(a)))
+            return space.from_components(basis @ (matrix.T @ self._read(a)))
 
         self._operator = LinearOperator.from_callables(space, space, value, adjoint=adjoint)
 
@@ -507,45 +611,37 @@ class _SubspaceAt(CouplingAt):
 
     @property
     def matrix(self) -> np.ndarray:
-        """``N == M / s``."""
-        return self._matrix / self._normalization
+        """``N``."""
+        return self._normalized.matrix
 
     def matrix_gradient(self, values: np.ndarray, weights: np.ndarray, /) -> np.ndarray:
-        """``w v^T / s - M (w . M v) / s^3``, flattened."""
-        matrix, s = self._matrix, self._normalization
-        result = np.outer(weights, values) / s - matrix * (
-            float(weights @ (matrix @ values)) / s**3
-        )
-        return result.reshape(-1)
+        """The gradient of ``w . N v`` in the parameters."""
+        return self._normalized.gradient(values, weights)
 
     @property
     def operator(self) -> LinearOperator:
-        """``Q (M / s) Q*``."""
+        """``Q N Q*``."""
         return self._operator
 
     def parameter_derivative(self, field: Any, /) -> LinearOperator:
-        """``dM -> Q (dM / s - M <M, dM>_F / s^3) Q* v``."""
+        """``dM -> Q dN Q* v``."""
         space = self._space
-        matrix, s = self._matrix, self._normalization
         values = self._read(field)
-        image = matrix @ values
 
         def value(delta: np.ndarray) -> Any:
-            step = np.asarray(delta, dtype=float).reshape(matrix.shape)
-            pairing = float(np.sum(matrix * step))
             return space.from_components(
-                self._basis @ (step @ values / s - image * pairing / s**3)
+                self._basis @ (self._normalized.derivative(delta) @ values)
             )
 
         return LinearOperator.from_callables(
-            EuclideanSpace(matrix.size),
+            EuclideanSpace(self._normalized.size),
             space,
             value,
             adjoint=lambda a: self.parameter_gradient(field, a),
         )
 
     def parameter_gradient(self, field: Any, direction: Any, /) -> np.ndarray:
-        """``Q* a (Q* v)^T / s - M (Q* a . M Q* v) / s^3``, flattened."""
+        """The gradient of ``(a, Q N Q* v)`` in the parameters."""
         return self.matrix_gradient(self._read(field), self._read(direction))
 
 

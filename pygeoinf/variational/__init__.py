@@ -18,6 +18,23 @@ against a reference, and knows nothing of forward problems.
 :class:`~pygeoinf.inference.variational.VariationalApproximation` builds the
 target for a problem's data and fits a family to it::
 
+    family = MeasureFamily(LikelihoodInformed(), contrast=3.0)
+    laplace = LaplaceApproximation.from_problem(problem, prior, rank=20)
+    estimator = VariationalApproximation(
+        problem, prior, family=family, reference=laplace
+    )
+    posterior = estimator(data)
+    print(posterior.measure_family.describe())
+
+A family is a set of measures equivalent to the prior, and a
+:class:`MeasureFamily` (:mod:`.families`) describes it by what it contains:
+its support, the directions it may change; how far it may narrow the
+reference; its contrast, how deep a dip between two modes it may make, in
+nats; its resolution, the narrowest feature it may make; and whether the
+support's coordinates interact. It builds the transport map that realizes
+it. The transport maps are the flexible layer beneath, as splitting schemes
+are for the samplers: any family can be built, or changed, by hand::
+
     transport = TransportMap(stages=4, contraction=0.5)
     fit = SampleAverage(draws=64, rng=rng, n_jobs=4)
     posterior = VariationalApproximation(problem, prior, transport=transport, fit=fit)(data)
@@ -75,31 +92,50 @@ from .determinants import (
     ProjectedDeterminant,
     SeriesDeterminant,
 )
+from .families import (
+    Band,
+    FiniteSupport,
+    Functionals,
+    LikelihoodInformed,
+    MeasureFamily,
+    ResolvedFamily,
+    Support,
+    WholeSpace,
+)
 from .fitting import Fit, FreeEnergy, SampleAverage
 from .responses import LinearResponse, Response, TanhResponse
-from .results import VariationalPosterior
+from .results import SupportError, VariationalPosterior
 from .transport import Displacement, DrawTerms, TransportFamily, TransportMap
 
 __all__ = [
+    "Band",
     "Coupling",
     "CouplingAt",
     "DenseCoupling",
     "Displacement",
     "DrawTerms",
     "ExactDeterminant",
+    "FiniteSupport",
     "Fit",
     "FreeEnergy",
+    "Functionals",
+    "LikelihoodInformed",
     "LinearResponse",
     "LogDeterminant",
+    "MeasureFamily",
     "ProjectedDeterminant",
+    "ResolvedFamily",
     "Response",
     "SandwichCoupling",
     "SampleAverage",
     "SeriesDeterminant",
     "SpectralCoupling",
     "SubspaceCoupling",
+    "Support",
+    "SupportError",
     "TanhResponse",
     "TransportFamily",
     "TransportMap",
     "VariationalPosterior",
+    "WholeSpace",
 ]

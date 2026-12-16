@@ -300,7 +300,9 @@ class SampleAverage(Fit):
         )
         start = family.initial_parameters() if start is None else start
         result = self._optimizer.minimize(objective, start)
-        free_energy, relative_entropy = objective.estimate(result.minimizer)
+        terms = objective.terms(result.minimizer)
+        free_energy, relative_entropy = _estimates(terms)
+        log_determinants = [term.log_determinant for term in terms]
         return VariationalPosterior(
             target,
             family,
@@ -308,6 +310,7 @@ class SampleAverage(Fit):
             fit=result,
             free_energy=free_energy,
             relative_entropy=relative_entropy,
+            realized_contrast=max(log_determinants) - min(log_determinants),
         )
 
     def __repr__(self) -> str:

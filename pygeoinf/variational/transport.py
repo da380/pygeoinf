@@ -21,22 +21,32 @@ measure is equivalent to the reference.
 The scales are ``c == kappa / sqrt(k)`` and
 ``a == rho / (kappa L sqrt(k))``. Here ``k`` bounds ``||W J K J*||`` on
 ``H`` for every coupling of the stage: the norm of ``J K J*``, the
-reference's covariance on ``H``, unless the coupling has a finite range
-``P``, when ``||J K J* P||``, which may be much smaller. ``L`` bounds
-``|sigma'|``; ``rho < 1`` is the family's contraction; and
-``kappa == (1 + exp(eta)) / 2`` with ``eta`` the stage's sharpness, a
-parameter. The force reads the model only through ``y == W J u``, and the
-product ``a c`` makes ``y -> W J x - W J K J* f(y)``, the stage's inverse
-problem, a contraction of ratio ``rho``, and bounds the spectral radius of
-the stage's ``A`` by ``rho``, for every parameter. That is what makes each
-stage invertible by fixed-point iteration and its log-determinant series
-converge. The bound holds by construction, not as a constraint. The
-sharpness divides the product between the two: a large ``eta`` reads the
-field on a fine scale, where ``sigma`` bends, and moves it less, which is
-how a stage makes features narrower than the reference's own, the two
-modes of a posterior among them. The scales also make the family the same
-in any units: measuring the fields in other units rescales ``b`` and
-nothing else.
+reference's covariance on ``H``. ``L`` bounds ``|sigma'|``; ``rho < 1`` is
+the family's contraction; and ``kappa`` lies between one half and
+``1 / w``, set by the stage's sharpness ``eta``, a parameter, with ``w``
+the stage's resolution. The force reads the model only through
+``y == W J u``, and the product ``a c`` makes
+``y -> W J x - W J K J* f(y)``, the stage's inverse problem, a contraction
+of ratio ``rho``, and bounds the spectral radius of the stage's ``A`` by
+``rho``, for every parameter. That is what makes each stage invertible by
+fixed-point iteration and its log-determinant series converge. The bound
+holds by construction, not as a constraint. The sharpness divides the
+product between the two: a large ``eta`` reads the field on a fine scale,
+where ``sigma`` bends, and moves it less, which is how a stage makes
+features narrower than the reference's own, the two modes of a posterior
+among them. Its bound ``1 / w`` is the narrowest feature allowed, ``w``
+in units of ``sqrt(k)``. The scales also make the family the same in any
+units: measuring the fields in other units rescales ``b`` and nothing
+else.
+
+A coupling of finite range ``P`` makes a stage that acts only along it. The
+stage reads the range's coordinates whitened by the reference,
+``z == F* J u`` with ``F == P U g^(-1/2)`` and ``P* C P == U diag(g) U^T``,
+which are standard normal under the reference, and moves the model by
+``K J* F a sigma(c (N z + e))``, the response applied to each coordinate.
+There ``k == 1``: the contraction holds coordinate by coordinate, and the
+resolution is in standard deviations of each. Every member of such a
+family keeps the reference's conditional law given ``P* J u``.
 
 The family is the composition of stages, ``T == T_L o ... o T_1``, and the
 transported reference is ``q == T # nu``. With ``u_0 == m + xi`` a draw of
@@ -110,6 +120,15 @@ class Displacement:
     it lies along the coupling's range instead, and *offset_modes* is not
     used.
 
+    The sharpness is bounded: ``kappa`` lies between one half and
+    ``1 / resolution``. A stage bends where its argument changes by about
+    one, which is where the reading changes by ``1 / kappa`` of its scale:
+    for a stage of finite rank, one standard deviation of the reference
+    along each of its whitened coordinates; for one of full rank, the
+    square root of ``k``. So *resolution* is the narrowest feature the stage
+    may make, in those units. The bound also keeps the fit from chasing a
+    step response, which the family does not contain.
+
     Args:
         coupling: the family of operators ``W``. A
             :class:`~pygeoinf.variational.couplings.SpectralCoupling` with its
@@ -120,12 +139,14 @@ class Displacement:
             :class:`~pygeoinf.variational.responses.TanhResponse` if omitted.
         offset_modes: how many of the Laplacian's leading eigenfunctions span
             the offset, completed to the end of the last eigenvalue.
+        resolution: the narrowest feature, ``w``, in ``(0, 2)``: the
+            sharpness is at most ``1 / w``.
 
     Raises:
         TypeError: if the coupling or the response is of the wrong kind.
         ValueError: if the response does not vanish at zero, its bound on
-            the slope is not positive and finite, or *offset_modes* is below
-            one.
+            the slope is not positive and finite, *offset_modes* is below
+            one, or the resolution is outside ``(0, 2)``.
     """
 
     def __init__(
@@ -135,6 +156,7 @@ class Displacement:
         coupling: Coupling | None = None,
         response: Response | None = None,
         offset_modes: int = 9,
+        resolution: float = 0.1,
     ) -> None:
         coupling = SpectralCoupling() if coupling is None else coupling
         response = TanhResponse() if response is None else response
@@ -154,9 +176,15 @@ class Displacement:
             )
         if offset_modes < 1:
             raise ValueError(f"An offset is spanned by one mode at least, got {offset_modes}.")
+        if not 0.0 < resolution < 2.0:
+            raise ValueError(
+                "A resolution lies in (0, 2), so that the sharpness's bound "
+                f"1 / resolution exceeds its least value, one half; got {resolution}."
+            )
         self._coupling = coupling
         self._response = response
         self._offset_modes = int(offset_modes)
+        self._resolution = float(resolution)
 
     @property
     def coupling(self) -> Coupling:
@@ -173,10 +201,15 @@ class Displacement:
         """How many leading eigenfunctions span the offset."""
         return self._offset_modes
 
+    @property
+    def resolution(self) -> float:
+        """The narrowest feature, ``w``: the sharpness is at most ``1 / w``."""
+        return self._resolution
+
     def __repr__(self) -> str:
         return (
             f"Displacement(coupling={self._coupling!r}, response={self._response!r}, "
-            f"offset_modes={self._offset_modes})"
+            f"offset_modes={self._offset_modes}, resolution={self._resolution:g})"
         )
 
 
@@ -189,7 +222,9 @@ class TransportMap:
     Args:
         stages: how many default stages to use, or the stages themselves.
         contraction: ``rho``, in ``(0, 1)``. It bounds the Lipschitz constant
-            of each stage's displacement, in the ``L2`` norm, by construction.
+            of each stage's displacement, by construction: in the ``L2``
+            norm, or, for a stage of finite rank, in the whitened coordinates
+            of its range.
             Nearer one, each stage can do more; nearer zero, the
             log-determinant series converge faster and the inverse takes
             fewer iterations.
@@ -396,8 +431,9 @@ class TransportFamily:
         return len(self._stages)
 
     def initial_parameters(self) -> tuple:
-        """Zero couplings, offsets and sharpnesses: every member's identity,
-        so the fit starts at the reference.
+        """Zero couplings and offsets, which make every stage the identity,
+        so the fit starts at the reference; each sharpness at ``kappa == 1``,
+        or midway when the bound is below one.
 
         Returns:
             A vector of :attr:`parameter_space`.
@@ -628,7 +664,7 @@ class TransportFamily:
             - log_det
         )
         if not gradient:
-            return DrawTerms(potential, log_ratio, None)
+            return DrawTerms(potential, log_ratio, None, log_determinant=log_det)
 
         # The reverse pass. ``adjoint_u`` is the gradient in the current
         # position, ``adjoint_force`` the gradient in the summed force, which
@@ -644,7 +680,7 @@ class TransportFamily:
             det_theta, det_u = at.log_determinant_gradient(pairs)
             gradients[index] = stage_space.subtract(theta_part, det_theta)
             adjoint_u = space.add(adjoint_u, space.subtract(u_part, det_u))
-        return DrawTerms(potential, log_ratio, tuple(gradients))
+        return DrawTerms(potential, log_ratio, tuple(gradients), log_determinant=log_det)
 
     def __repr__(self) -> str:
         return (
@@ -661,14 +697,25 @@ class DrawTerms:
         potential: ``Phi_ref(T u_0)``.
         log_ratio: ``log dq/dnu (T u_0)``, whose mean is ``KL(q || nu)``.
         gradient: the gradient of the sum in the parameters, or ``None``.
+        log_determinant: ``sum_l log det(I + A_l)`` at the draw. Its spread
+            over draws is how far from Gaussian the member is there.
     """
 
-    __slots__ = ("potential", "log_ratio", "gradient")
+    __slots__ = ("potential", "log_ratio", "gradient", "log_determinant")
 
-    def __init__(self, potential: float, log_ratio: float, gradient: Any) -> None:
+    def __init__(
+        self,
+        potential: float,
+        log_ratio: float,
+        gradient: Any,
+        /,
+        *,
+        log_determinant: float = 0.0,
+    ) -> None:
         self.potential = float(potential)
         self.log_ratio = float(log_ratio)
         self.gradient = gradient
+        self.log_determinant = float(log_determinant)
 
     @property
     def value(self) -> float:
@@ -695,10 +742,11 @@ class _Stage:
             self.reach = family.covariance_norm
             self.determinant_columns = None
         else:
-            # The offset is in the coordinates on the range, where the
-            # response is applied.
+            # The range's coordinates, whitened by the reference: the offset
+            # is in them, and the response is applied to them.
+            self.span, self.determinant_columns = _whitened_range(family, self.span)
             self.offset = LinearOperator.identity(self.span.domain)
-            self.reach, self.determinant_columns = _range_factor(family, self.span)
+            self.reach = 1.0
         self.parameter_space = DirectSum(
             [self.coupling_space, self.offset.domain, EuclideanSpace(1)],
             labels=("coupling", "offset", "sharpness"),
@@ -706,38 +754,51 @@ class _Stage:
         root = math.sqrt(self.reach)
         self.inner_scale = 1.0 / root
         self.outer_scale = family.contraction / (spec.response.lipschitz * root)
+        self.sharpest = 1.0 / spec.resolution
 
     def scales(self, sharpness: Any, /) -> tuple[float, float, float]:
         """``c == kappa / sqrt(k)`` and ``a == rho / (kappa L sqrt(k))``, with
-        ``kappa == (1 + exp(eta)) / 2`` for the sharpness ``eta``, and
-        ``d log kappa / d eta``.
+        ``kappa == 1/2 + (kappa_max - 1/2) s(eta)`` for the sharpness
+        ``eta``, ``s`` the logistic function, and ``d log kappa / d eta``.
 
         ``kappa`` exceeds one half, so ``a`` is bounded, and with it the
         force: a stage cannot become linear in its offset by reading the
-        field ever more coarsely.
+        field ever more coarsely. It is below ``kappa_max == 1 / w``, so the
+        stage makes no feature narrower than the resolution ``w``.
 
         Raises:
-            EvaluationError: for a sharpness too large to exponentiate, which
-                a line search then treats as a step too far.
+            EvaluationError: for a sharpness that is not finite, which a line
+                search then treats as a step too far.
         """
         eta = float(np.asarray(sharpness).reshape(-1)[0])
-        if eta > 700.0 or not math.isfinite(eta):
-            raise EvaluationError(f"A stage's sharpness {eta:g} is out of range.")
-        growth = math.exp(eta)
-        kappa = 0.5 * (1.0 + growth)
+        if not math.isfinite(eta):
+            raise EvaluationError(f"A stage's sharpness {eta:g} is not finite.")
+        span = self.sharpest - 0.5
+        share = 0.5 * (1.0 + math.tanh(0.5 * eta))
+        kappa = 0.5 + span * share
         return (
             self.inner_scale * kappa,
             self.outer_scale / kappa,
-            growth / (1.0 + growth),
+            span * share * (1.0 - share) / kappa,
         )
 
+    def initial_sharpness(self) -> float:
+        """The sharpness at which ``kappa == 1``, or midway when the bound is
+        below one."""
+        span = self.sharpest - 0.5
+        if span <= 0.5:
+            return 0.0
+        share = 0.5 / span
+        return math.log(share / (1.0 - share))
+
     def initial_parameters(self) -> tuple:
-        """Zero coupling parameters, a zero offset and a zero sharpness."""
+        """Zero coupling parameters, a zero offset, and the sharpness of
+        :meth:`initial_sharpness`."""
         pairing = self.family.pairing_space
         return (
             self.spec.coupling.initial_parameters(pairing),
             self.offset.domain.zero(),
-            np.zeros(1),
+            np.array([self.initial_sharpness()]),
         )
 
     def at(self, parameters: tuple, position: Any, /) -> "_StageAt | _ReducedStageAt":
@@ -948,7 +1009,8 @@ class _StageAt:
 class _ReducedStageAt:
     """One stage of a coupling of finite rank, at one position.
 
-    With ``P`` the coupling's range and ``N`` its matrix, the stage reads the
+    With ``P`` the stage's span, the coupling's range whitened by the
+    reference, and ``N`` the coupling's matrix, the stage reads the
     coordinates ``x == P* J u`` and moves the model by
     ``K J* P a sigma(z)``, ``z == c (N x + e)``, the response applied to
     each coordinate. Its force's derivative is ``R == a c J* P S N P* J``
@@ -958,7 +1020,7 @@ class _ReducedStageAt:
 
     def __init__(self, stage: _Stage, parameters: tuple, position: Any, /) -> None:
         family = stage.family
-        space, inclusion = family.model_space, family.inclusion
+        space = family.model_space
         response = stage.spec.response
         coupling_parameters, offset, sharpness = parameters
         self.stage = stage
@@ -1151,16 +1213,24 @@ def _pairing_space(space: HilbertSpace, /) -> HilbertSpace:
     return space
 
 
-def _range_factor(family: "TransportFamily", span: LinearOperator, /) -> tuple:
-    """For a coupling of range ``P``: ``||G||`` with ``G == P* C P`` and
-    ``C == J K J*``, the reference's covariance on the range, which bounds
-    ``||N G||`` for every parameter; and vectors ``xi_i`` that, with others
-    the functionals ``P* J`` do not see, factor the covariance:
-    ``xi == K J* P G^(-1/2)``. A stage of this range reads nothing along
-    the others, so its determinant is exactly that of Sylvester's matrix on
+def _whitened_range(family: "TransportFamily", span: LinearOperator, /) -> tuple:
+    """For a coupling of range ``P``, the range's coordinates whitened by the
+    reference, and the covariance's factor along them.
+
+    With ``G == P* C P == U diag(g) U^T`` and ``C == J K J*``, the reference's
+    covariance on the range, the whitened range is ``F == P U g^(-1/2)``:
+    under the reference ``F* J u`` is standard normal, and the stage applies
+    its matrix and response to these coordinates. The vectors
+    ``xi_i == K J* F e_i`` factor the covariance together with others that
+    ``F* J`` does not see. A stage of this range reads nothing along the
+    others, so its determinant is exactly that of Sylvester's matrix on
     these alone.
+
+    Raises:
+        ValueError: if the reference does not vary along a direction of the
+            range: the coordinate along it cannot be whitened.
     """
-    pairing, inclusion = family.pairing_space, family.inclusion
+    inclusion = family.inclusion
     count = span.domain.dim
     lifted = [
         family._covariance(inclusion.adjoint(span(e))) for e in np.eye(count)
@@ -1168,11 +1238,14 @@ def _range_factor(family: "TransportFamily", span: LinearOperator, /) -> tuple:
     seen = [inclusion(x) for x in lifted]
     pairings = np.array([[span.adjoint(x)[i] for x in seen] for i in range(count)])
     values, vectors = np.linalg.eigh(0.5 * (pairings + pairings.T))
-    reach = float(values[-1])
-    keep = values > 1e-12 * max(values[-1], 0.0)
-    if not reach > 0.0 or not np.any(keep):
-        raise ValueError("The reference does not vary along the coupling's range.")
-    weights = vectors[:, keep] / np.sqrt(values[keep])
+    if not values[-1] > 0.0 or values[0] <= 1e-12 * values[-1]:
+        raise ValueError(
+            "The reference does not vary along a direction of the coupling's "
+            "range, relative to its largest variance there, "
+            f"{values[0]:.3g} against {values[-1]:.3g}: drop the functional "
+            "that reads it."
+        )
+    weights = vectors / np.sqrt(values)
     space = family.model_space
     columns = []
     for column in weights.T:
@@ -1180,7 +1253,14 @@ def _range_factor(family: "TransportFamily", span: LinearOperator, /) -> tuple:
         for weight, x in zip(column, lifted):
             xi = space.axpy(float(weight), x, xi)
         columns.append(xi)
-    return reach, columns
+    coordinates = EuclideanSpace(count)
+    whitened = LinearOperator.from_callables(
+        coordinates,
+        span.codomain,
+        lambda c: span(weights @ np.asarray(c, dtype=float)),
+        adjoint=lambda a: weights.T @ np.asarray(span.adjoint(a), dtype=float),
+    )
+    return whitened, columns
 
 
 def _offset_synthesis(family: "TransportFamily", count: int, /) -> LinearOperator:

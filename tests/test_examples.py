@@ -65,6 +65,7 @@ SLOW = {
     "28_preconditioning",
     "39_splitting_schemes",
     "50_variational_discretization_invariance",
+    "51_variational_measure_families",
 }
 
 

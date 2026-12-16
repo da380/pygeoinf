@@ -49,7 +49,12 @@ from .gaussian import (
     LinearGaussianInversion,
     LowRankGaussianPosterior,
 )
-from .laplace import LaplaceApproximation, LaplaceResult, MaximumAPosteriori
+from .laplace import (
+    InformedDirections,
+    LaplaceApproximation,
+    LaplaceResult,
+    MaximumAPosteriori,
+)
 from .minimization import (
     ConstrainedMinimization,
     Minimization,
@@ -69,6 +74,7 @@ from .problem import ForwardProblem, LinearForwardProblem
 
 
 __all__ = [
+    "InformedDirections",
     "LaplaceApproximation",
     "LaplaceResult",
     "MaximumAPosteriori",

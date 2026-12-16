@@ -16,13 +16,16 @@ The posterior of ``s`` is then unimodal but flat-topped, plainly not
 Gaussian, and it is known by quadrature on any grid. Every other direction
 of the field keeps its prior law given ``s``.
 
-What makes the fit the same on every grid:
+The family is described, not built: ``MeasureFamily(Functionals(average),
+contrast=3.0)`` is the set of measures whose density against the prior is a
+function of the average alone, with dips of up to three nats in it. What
+makes the fit the same on every grid:
 
-* the stages read the field through the average only (a
-  ``SubspaceCoupling`` on the datum's functional), apply their response to
-  that one number, and move the field along the covariance's image of the
-  average's representer. That representer is a function, the same on every
-  grid, so each stage has three parameters on every grid;
+* the family's support is the average, a function that is the same on
+  every grid. Its stages read the field through that one number, apply
+  their response to it, and move the field along the covariance's image of
+  the average's representer, so each stage has three parameters on every
+  grid;
 * each stage's log-determinant is exact, and of size one, because a stage
   of rank one changes volume in one direction only;
 * the free energy is averaged over a fixed sample of prior draws. A free
@@ -51,12 +54,10 @@ from pygeoinf.numerics.optimization import LBFGS
 from pygeoinf.sampling.target import Target
 from pygeoinf.symmetric_space import circle
 from pygeoinf.variational import (
-    Displacement,
     FreeEnergy,
-    LinearResponse,
+    Functionals,
+    MeasureFamily,
     SampleAverage,
-    SubspaceCoupling,
-    TransportMap,
 )
 
 rng = np.random.default_rng(50)
@@ -155,19 +156,19 @@ print()
 # The family and the fit, on three grids                             #
 # ------------------------------------------------------------------ #
 #
-# Three stages on the average: the first with a linear response, which
-# narrows s; then two with tanh, which reshape it. The fit averages the free
-# energy over 128 prior draws. The prior draws a field mode by mode, from the
-# longest wavelength down, so with the same seed a draw on a coarse grid is
-# the draw on a fine one with its short wavelengths cut: every grid fits to
-# the same sample of s, and differs only in what s does not see.
+# The family's support is the average; a contrast of three nats asks for two
+# tanh stages at the default contraction 0.8, each of which can deepen a dip
+# by -log(1 - 0.8) == 1.61 nats, and the family on the prior adds one linear
+# stage, which narrows s, before them. The fit averages the free energy over
+# 128 prior draws. The prior draws a field mode by mode, from the longest
+# wavelength down, so with the same seed a draw on a coarse grid is the draw
+# on a fine one with its short wavelengths cut: every grid fits to the same
+# sample of s, and differs only in what s does not see.
 
 
-def transport_for(average: LinearOperator) -> TransportMap:
-    """Three stages that read and move the field through the average."""
-    linear = Displacement(coupling=SubspaceCoupling(average), response=LinearResponse())
-    bent = [Displacement(coupling=SubspaceCoupling(average)) for _ in range(2)]
-    return TransportMap(stages=[linear, *bent], contraction=0.8)
+def family_for(average: LinearOperator) -> MeasureFamily:
+    """Measures whose density against the prior depends on the average."""
+    return MeasureFamily(Functionals(average), contrast=3.0)
 
 
 grids = (32, 256, 2048)
@@ -183,7 +184,7 @@ for points in grids:
         draws=128, optimizer=LBFGS(max_iterations=100), rng=np.random.default_rng(1)
     )
     estimator = VariationalApproximation(
-        problem, prior, transport=transport_for(average), fit=fit
+        problem, prior, family=family_for(average), fit=fit
     )
     started = time.perf_counter()
     approximation = estimator(datum)
@@ -196,6 +197,8 @@ for points in grids:
     family = approximation.family
     sizes = sum(len(stage.determinant_columns) for stage in family._stages)
     fits[points] = (approximation, draws)
+    if points == grids[0]:
+        described = approximation.measure_family.describe(draws=128)
     print(
         f"{points:6d} {family.parameter_space.dim:6d} {sizes:8d} "
         f"{approximation.fit.iterations:5d} {elapsed:7.1f} "
@@ -203,6 +206,8 @@ for points in grids:
         f"{fresh.value - local_negative_log_evidence:9.3f} {q_sd:6.3f} {q_kurtosis:8.2f}"
     )
 print(f"{'exact':>6s} {'':>48s} {0.0:9.3f} {exact_sd:6.3f} {exact_kurtosis:8.2f}")
+print()
+print(described)
 print()
 print("The number of parameters and the size of the determinants are the same on")
 print("  every grid, and so are the free energy, its gap to -log Z, which is the")
@@ -226,7 +231,7 @@ print()
 coarse, _ = fits[grids[0]]
 space, prior, average = build(grids[-1])
 target = Target(problem_for(space, average).potential(datum), prior)
-fine_family = transport_for(average).on(target.reference)
+fine_family = family_for(average).transport(prior).on(target.reference)
 carried, _ = FreeEnergy(
     fine_family, target, draws=400, rng=np.random.default_rng(2)
 ).estimate(coarse.parameters)

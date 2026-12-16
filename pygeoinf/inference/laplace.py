@@ -58,7 +58,12 @@ if TYPE_CHECKING:  # pragma: no cover
     from ..probability.reference import GaussianReference
     from .gaussian import GaussianPosterior
 
-__all__ = ["MaximumAPosteriori", "LaplaceApproximation", "LaplaceResult"]
+__all__ = [
+    "InformedDirections",
+    "LaplaceApproximation",
+    "LaplaceResult",
+    "MaximumAPosteriori",
+]
 
 
 class MaximumAPosteriori(Minimization):
@@ -820,6 +825,74 @@ class LaplaceApproximation(MeasureEstimator):
             prior, whitened, whitened_images, mean, s
         )
 
+    def informed_directions(
+        self, data: Any, /, *, at: Any = None, start: Any = None
+    ) -> "InformedDirections":
+        """The directions the data inform most, at the mode or at a model.
+
+        They are the leading eigenvectors of the misfit's curvature ``H`` seen
+        through the prior's factor ``L``, ``L* H L w_i == lambda_i w_i``: the
+        directions ``L w_i`` of the model, and the functionals
+        ``u -> (H L w_i, u)``, which the prior's covariance sends to
+        ``lambda_i L w_i``. A family that differs from the prior only through
+        these functionals changes the model only along these directions. Needs
+        the low-rank route, ``rank=``.
+
+        Args:
+            data: the observations.
+            at: where to take them; the MAP model, found for the data, if
+                omitted.
+            start: where the search for the mode begins, when *at* is
+                omitted.
+
+        Returns:
+            The directions, their functionals, their eigenvalues and the
+            mode's coordinates along them, ordered by eigenvalue, largest
+            first, with the directions the data do not inform left out.
+
+        Raises:
+            ValueError: if the estimator has no rank, or the error measure no
+                precision.
+        """
+        if self._rank is None:
+            raise ValueError(
+                "The informed directions are the low-rank route's: build the "
+                "estimator with a rank."
+            )
+        estimator = self._estimator
+        model = estimator.solve(data, start=start).minimizer if at is None else at
+        problem = estimator.forward_problem
+        prior = estimator.prior
+        space = self.model_space
+        error = problem.error_measure
+        if error.precision is None:
+            raise ValueError("The error measure needs a precision.")
+        curvature, directions, eigenvalues = self._low_rank_parts(
+            model, data, self._exact()
+        )
+        order = [k for k in np.argsort(-eigenvalues, kind="stable") if eigenvalues[k] > 0.0]
+        unit = np.identity(len(eigenvalues))
+        through = prior.covariance_factor @ directions
+        modes = through.apply_block([unit[:, k] for k in order], n_jobs=self._n_jobs)
+        functionals = curvature.apply_block(modes, n_jobs=self._n_jobs)
+        data_space = problem.data_space
+        linearization = problem.forward_operator.at(model)
+        residual = data_space.subtract(
+            data_space.subtract(data, linearization.value), error.expectation
+        )
+        gradient = space.negative(
+            linearization.derivative.adjoint(error.precision(residual))
+        )
+        coordinates = np.array([-space.inner_product(mode, gradient) for mode in modes])
+        return InformedDirections(
+            space,
+            model,
+            eigenvalues[order],
+            tuple(modes),
+            tuple(functionals),
+            coordinates,
+        )
+
     def _log_normalizer(
         self,
         model: Any,
@@ -921,3 +994,104 @@ class LaplaceApproximation(MeasureEstimator):
 
     def __repr__(self) -> str:
         return f"LaplaceApproximation({self.data_space!r} -> {self.model_space!r})"
+
+
+class InformedDirections:
+    """The directions the data inform most, from a Laplace approximation's
+    low-rank route.
+
+    In the prior's whitened eigenbasis of the misfit's curvature, the
+    linearized problem is a product of one-dimensional ones: along ``L w_i``
+    the data narrow the prior's standard deviation by ``(1 + lambda_i)^(-1/2)``
+    and move its mean to ``m_i``. A family that keeps the prior's conditional
+    law given the first ``r`` of the functionals is then off by exactly
+
+    .. code-block:: text
+
+        KL == sum_{i > r} (lambda_i - log(1 + lambda_i) + (1 + lambda_i) m_i^2) / 2
+
+    for the linearized problem against the prior (:meth:`support_error`), the
+    rule by which a likelihood-informed support is truncated.
+
+    Attributes:
+        model_space: where the directions live.
+        model: where they were taken, the mode by default.
+        eigenvalues: ``lambda_i``, decreasing and positive.
+        directions: ``L w_i``.
+        functionals: ``H L w_i``, representers in the model space of the
+            functionals the directions are read by.
+        coordinates: ``m_i``, the mode's whitened coordinates along them,
+            ``-(L w_i, grad Phi)`` at the model: the linearized posterior
+            mean's when the model is the mode.
+    """
+
+    def __init__(
+        self,
+        model_space: HilbertSpace,
+        model: Any,
+        eigenvalues: np.ndarray,
+        directions: tuple,
+        functionals: tuple,
+        coordinates: np.ndarray,
+        /,
+    ) -> None:
+        self.model_space = model_space
+        self.model = model
+        self.eigenvalues = np.asarray(eigenvalues, dtype=float)
+        self.directions = directions
+        self.functionals = functionals
+        self.coordinates = np.asarray(coordinates, dtype=float)
+
+    @property
+    def count(self) -> int:
+        """How many directions there are."""
+        return len(self.eigenvalues)
+
+    def support_error(self, rank: int, /) -> float:
+        """The linearized problem's support error, in nats, when the first
+        *rank* directions are kept.
+
+        Args:
+            rank: how many are kept.
+
+        Returns:
+            The error, over the directions computed; those past the
+            estimator's rank are not counted.
+        """
+        lam = self.eigenvalues[rank:]
+        m = self.coordinates[rank:]
+        return float(0.5 * np.sum(lam - np.log1p(lam) + (1.0 + lam) * m**2))
+
+    def rank_for(self, tolerance: float, /) -> int:
+        """The fewest directions whose support error is within *tolerance*.
+
+        Args:
+            tolerance: in nats.
+
+        Returns:
+            The rank, at least one.
+        """
+        for rank in range(1, self.count + 1):
+            if self.support_error(rank) <= tolerance:
+                return rank
+        return max(self.count, 1)
+
+    def narrowing(self, rank: int, /) -> float:
+        """The most the data narrow the prior along the first *rank*
+        directions: the least ``(1 + lambda_i)^(-1/2)``."""
+        return float(np.min((1.0 + self.eigenvalues[: max(rank, 1)]) ** -0.5))
+
+    def reading(self, *, rank: int | None = None) -> LinearOperator:
+        """The functionals as one operator.
+
+        Args:
+            rank: how many, the first; all of them if omitted.
+
+        Returns:
+            The operator from the model space onto ``R^rank``.
+        """
+        vectors = self.functionals if rank is None else self.functionals[:rank]
+        return LinearOperator.from_vectors(self.model_space, vectors).adjoint
+
+    def __repr__(self) -> str:
+        return f"InformedDirections(count={self.count})"

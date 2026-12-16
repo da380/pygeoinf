@@ -147,6 +147,7 @@ from .sampling import (
     WeightedEnsemble,
 )
 from .variational import (
+    MeasureFamily,
     SampleAverage,
     TransportMap,
     VariationalPosterior,
@@ -243,6 +244,7 @@ __all__ = [
     "SampledPosterior",
     "WeightedEnsemble",
     # variational: the family, the fit and what it returns
+    "MeasureFamily",
     "SampleAverage",
     "TransportMap",
     "VariationalPosterior",

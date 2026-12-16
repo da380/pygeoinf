@@ -16,6 +16,7 @@ from pygeoinf import testing
 from pygeoinf.algebra.operators import LinearOperator, Operator
 from pygeoinf.algebra.spaces import EuclideanSpace
 from pygeoinf.inference.gaussian import LinearGaussianInversion
+from pygeoinf.inference.laplace import LaplaceApproximation
 from pygeoinf.inference.problem import ForwardProblem, LinearForwardProblem
 from pygeoinf.inference.variational import VariationalApproximation
 from pygeoinf.numerics.optimization import LBFGS
@@ -25,11 +26,15 @@ from pygeoinf.sampling.target import Target
 from pygeoinf.symmetric_space import circle
 from pygeoinf.variational.determinants import _sylvester
 from pygeoinf.variational import (
+    Band,
     DenseCoupling,
     Displacement,
     ExactDeterminant,
     FreeEnergy,
+    Functionals,
+    LikelihoodInformed,
     LinearResponse,
+    MeasureFamily,
     ProjectedDeterminant,
     SampleAverage,
     SandwichCoupling,
@@ -39,6 +44,7 @@ from pygeoinf.variational import (
     TanhResponse,
     TransportMap,
     VariationalPosterior,
+    WholeSpace,
 )
 
 # ------------------------------------------------------------------ #
@@ -104,8 +110,9 @@ def circle_problem(points: int = 16, seed: int = 1):
 
 def mixed_stages(space):
     """A tanh stage and a linear one: dense on a Euclidean space, a sandwich
-    and a spectral multiplier on a function space, which also has a tanh
-    stage of finite rank, on a window's average."""
+    and a spectral multiplier on a function space, which also has tanh
+    stages of finite rank: on a window's average, and on two arcs' averages
+    shaped independently, with a coarser resolution."""
     if isinstance(space, EuclideanSpace):
         return [
             Displacement(coupling=DenseCoupling()),
@@ -115,6 +122,10 @@ def mixed_stages(space):
         Displacement(coupling=SandwichCoupling(modes=3)),
         Displacement(coupling=SpectralCoupling(count=2), response=LinearResponse()),
         Displacement(coupling=SubspaceCoupling(window(space))),
+        Displacement(
+            coupling=SubspaceCoupling(arc_averages(space), independent=True),
+            resolution=0.5,
+        ),
     ]
 
 
@@ -189,6 +200,19 @@ class TestTransportFamily:
         back = family.inverse(parameters, family.map(parameters)(x))
         assert space.norm(space.subtract(back, x)) <= 1e-10 * space.norm(x)
 
+    def test_the_sharpness_is_bounded_by_the_resolution(self):
+        """``kappa`` lies in ``(1/2, 1/w)`` for any sharpness, and starts at
+        one."""
+        family, _, _ = family_and_target(circle_problem)
+        for stage in family._stages:
+            root = np.sqrt(stage.reach)
+            low = stage.scales(np.array([-60.0]))[0] * root
+            high = stage.scales(np.array([60.0]))[0] * root
+            start = stage.scales(np.array([stage.initial_sharpness()]))[0] * root
+            assert low == pytest.approx(0.5)
+            assert high == pytest.approx(1.0 / stage.spec.resolution)
+            assert start == pytest.approx(1.0)
+
     def test_the_initial_member_is_the_identity(self):
         rng = np.random.default_rng(4)
         family, _, prior = family_and_target(circle_problem)
@@ -198,7 +222,8 @@ class TestTransportFamily:
     @pytest.mark.parametrize("build", [euclidean_problem, circle_problem])
     def test_each_stage_contracts_by_construction(self, build):
         """``||J (F(u) - F(v))||_H <= rho ||J (u - v)||_H`` at parameters far
-        from the start, where nothing but the construction holds it."""
+        from the start, where nothing but the construction holds it; for a
+        stage of finite rank, in its whitened coordinates."""
         rng = np.random.default_rng(5)
         family, _, prior = family_and_target(build, contraction=0.7)
         space, pairing, inclusion = (
@@ -208,14 +233,22 @@ class TestTransportFamily:
         )
         parameters = random_parameters(family, 20.0, rng)
         for stage, theta in zip(family._stages, parameters):
+            if stage.span is None:
+
+                def norm(w):
+                    return pairing.norm(inclusion(w))
+
+            else:
+
+                def norm(w, span=stage.span):
+                    return float(np.linalg.norm(span.adjoint(inclusion(w))))
+
             for _ in range(5):
                 u, v = prior.sample(rng=rng), prior.sample(rng=rng)
                 change = space.subtract(
                     stage.at(theta, u).displacement, stage.at(theta, v).displacement
                 )
-                lhs = pairing.norm(inclusion(change))
-                rhs = 0.7 * pairing.norm(inclusion(space.subtract(u, v)))
-                assert lhs <= rhs * (1.0 + 1e-12)
+                assert norm(change) <= 0.7 * norm(space.subtract(u, v)) * (1.0 + 1e-12)
 
     def test_the_covariance_norm_from_the_spectrum_is_the_dense_one(self):
         from scipy.linalg import eigh
@@ -331,6 +364,7 @@ COUPLINGS = [
     SandwichCoupling(),
     SandwichCoupling(spectral=SpectralCoupling(count=2), modes=2),
     SubspaceCoupling(arc_averages(circle.Sobolev(32, 1.0, 0.3))),
+    SubspaceCoupling(arc_averages(circle.Sobolev(32, 1.0, 0.3)), independent=True),
     SubspaceCoupling(window(circle.Sobolev(32, 1.0, 0.3))),
 ]
 
@@ -497,11 +531,21 @@ class TestDeterminants:
         dense = np.linalg.slogdet(np.identity(space.dim) + np.column_stack(columns))[1]
         assert value == pytest.approx(dense, rel=1e-10, abs=1e-12)
 
-    def test_a_finite_rank_stage_reaches_further(self):
-        """Its scales follow the covariance seen through its range, which is
-        smaller than the covariance's norm."""
+    def test_a_finite_rank_stage_reads_whitened_coordinates(self):
+        """Its coordinates are standard normal under the reference: the span's
+        adjoint sees the reference's covariance on it as the identity."""
         family, _, _ = family_and_target(circle_problem)
-        assert family._stages[2].reach < family.covariance_norm
+        stage = family._stages[2]
+        span, inclusion = stage.span, family.inclusion
+        count = span.domain.dim
+        seen = np.column_stack(
+            [
+                span.adjoint(inclusion(family._covariance(inclusion.adjoint(span(e)))))
+                for e in np.eye(count)
+            ]
+        )
+        np.testing.assert_allclose(seen, np.eye(count), atol=1e-10)
+        assert stage.reach == 1.0
 
     def test_the_series_agrees_with_the_exact_route(self):
         rng = np.random.default_rng(8)
@@ -714,6 +758,66 @@ class TestFit:
         assert entropy.samples == 16
 
 
+class TestPullback:
+    def fitted(self, stages):
+        problem, prior, data = euclidean_problem()
+        target = Target(problem.potential(data), prior)
+        posterior = SampleAverage(
+            draws=4, optimizer=LBFGS(max_iterations=3), rng=np.random.default_rng(18)
+        )(target, TransportMap(stages=stages))
+        return problem, prior, data, posterior
+
+    @pytest.mark.parametrize("finite", [False, True], ids=["full", "finite"])
+    def test_the_residual_is_the_free_energy_s_integrand(self, finite):
+        space = EuclideanSpace(4)
+        if finite:
+            functionals = LinearOperator.from_matrix(
+                space,
+                EuclideanSpace(2),
+                np.random.default_rng(19).standard_normal((2, 4)),
+                form="components",
+            )
+            stages = [Displacement(coupling=SubspaceCoupling(functionals))]
+        else:
+            stages = dense_stages(2)
+        problem, prior, data, posterior = self.fitted(stages)
+        pulled = posterior.pullback().residual_functional()
+        covariance = prior.covariance.matrix(form="components")
+        mean = prior.expectation
+
+        def quadratic(x):
+            return 0.5 * (x - mean) @ np.linalg.solve(covariance, x - mean)
+
+        for seed in (20, 21):
+            u = prior.sample(rng=np.random.default_rng(seed))
+            x = posterior.transport(u)
+            jacobian = posterior.transport.derivative(u).matrix(form="components")
+            expected = (
+                problem.potential(data)(x)
+                + quadratic(x)
+                - quadratic(u)
+                - np.linalg.slogdet(jacobian)[1]
+            )
+            assert pulled(u) == pytest.approx(expected, rel=1e-9)
+
+    def test_a_chain_on_it_records_posterior_draws(self):
+        from pygeoinf.sampling import PCN, Chains
+
+        _, prior, _, posterior = self.fitted(dense_stages(1))
+        result = Chains(
+            PCN(step=0.5, acceptance=None),
+            steps=20,
+            chains=2,
+            rng=np.random.default_rng(22),
+        )(
+            posterior.pullback(),
+            record=posterior.transport,
+            record_names=[f"m{i}" for i in range(4)],
+        )
+        assert result.scalars().shape[:2] == (5, 2)
+        assert 0.0 < result.acceptance_rate <= 1.0
+
+
 class TestVariationalApproximation:
     def test_refuses_a_forward_operator_without_a_derivative(self):
         problem, prior, _ = euclidean_problem()
@@ -741,3 +845,227 @@ class TestVariationalApproximation:
         estimator = VariationalApproximation(problem, prior, reference=reference)
         assert estimator.target(data).reference is reference
         assert estimator.property_space == prior.domain
+
+    def test_refuses_a_transport_and_a_family_together(self):
+        problem, prior, _ = circle_problem()
+        with pytest.raises(ValueError):
+            VariationalApproximation(
+                problem, prior, transport=TransportMap(), family=MeasureFamily(WholeSpace())
+            )
+
+    def test_refuses_a_likelihood_informed_support_without_a_laplace(self):
+        problem, prior, _ = circle_problem()
+        with pytest.raises(ValueError):
+            VariationalApproximation(
+                problem, prior, family=MeasureFamily(LikelihoodInformed())
+            )
+
+    def test_a_family_fit_records_its_family_and_its_diagnostic(self):
+        """A likelihood-informed support on a Laplace reference: the support is
+        resolved at the mode, fitted, checked, and enlarged once at most."""
+        problem, prior, data = circle_problem()
+        laplace = LaplaceApproximation.from_problem(
+            problem, prior, rank=4, rng=np.random.default_rng(30)
+        )
+        support = LikelihoodInformed(
+            rank=2, tolerance=1e-6, rounds=1, added=1, draws=4,
+            rng=np.random.default_rng(31),
+        )
+        estimator = VariationalApproximation(
+            problem,
+            prior,
+            family=MeasureFamily(support, contrast=1.0, interaction="independent"),
+            reference=laplace,
+            fit=SampleAverage(
+                draws=4, optimizer=LBFGS(max_iterations=2), rng=np.random.default_rng(32)
+            ),
+        )
+        posterior = estimator(data)
+        family = posterior.measure_family
+        assert family.rank == 3 and family.added == 1
+        assert family.linear_stages == 0
+        assert posterior.support_error.rank == 3
+        assert "1 added" in family.describe(draws=4)
+        assert posterior.realized_contrast >= 0.0
+
+
+# ------------------------------------------------------------------ #
+#                           Measure families                         #
+# ------------------------------------------------------------------ #
+
+
+class TestMeasureFamily:
+    def test_the_contrast_and_the_scale_set_the_stages(self):
+        """``tanh`` stages deepen a dip by ``-log(1 - rho)`` each, linear
+        stages narrow by ``1 - rho`` each."""
+        _, prior, _ = circle_problem()
+        family = MeasureFamily(Band(3), scale=0.1, contrast=3.3, contraction=0.8)
+        assert family.nonlinear_stages == 3
+        assert family.linear_stages(0.2) == 1 and family.linear_stages(0.1) == 2
+        resolved = family.resolve(prior)
+        responses = [type(stage.response) for stage in resolved.transport.stages]
+        assert responses == [LinearResponse] * 2 + [TanhResponse] * 3
+        assert resolved.contrast_bound == pytest.approx(-3.0 * np.log(0.2))
+
+    def test_a_family_with_no_stage_is_refused(self):
+        _, prior, _ = circle_problem()
+        with pytest.raises(ValueError):
+            MeasureFamily(Band(3), scale=1.0, contrast=0.0).resolve(prior)
+
+    def test_the_whole_space_has_no_independent_coordinates(self):
+        with pytest.raises(ValueError):
+            MeasureFamily(WholeSpace(), interaction="independent")
+
+    @pytest.mark.parametrize(
+        "support",
+        [
+            Band(4),
+            WholeSpace(count=2),
+            Band(2) + Functionals(window(circle.Sobolev(16, 1.0, 0.3))),
+        ],
+        ids=repr,
+    )
+    def test_the_parameter_count_is_the_built_family_s(self, support):
+        _, prior, _ = circle_problem()
+        resolved = MeasureFamily(support, interaction="full").resolve(prior)
+        built = resolved.transport.on(prior)
+        assert resolved.parameter_count == built.parameter_space.dim
+        assert resolved.sample_bias(10) == resolved.parameter_count / 20.0
+
+    def test_a_band_completes_its_last_eigenvalue(self):
+        """Four modes on the circle are completed to five, the constant and two
+        pairs."""
+        _, prior, _ = circle_problem()
+        assert MeasureFamily(Band(4)).resolve(prior).rank == 5
+
+    def test_supports_add(self):
+        space = circle.Sobolev(16, 1.0, 0.3)
+        prior = space.sobolev_measure(2.0, 0.3)
+        support = Band(2) + Functionals(window(space))
+        assert MeasureFamily(support).resolve(prior).rank == 4
+
+    def test_an_enlarged_family_reads_the_new_functionals(self):
+        rng = np.random.default_rng(33)
+        _, prior, _ = circle_problem()
+        family = MeasureFamily(Band(2))
+        resolved = family.resolve(prior)
+        enlarged = family.enlarged(resolved, [prior.sample(rng=rng)])
+        assert enlarged.rank == resolved.rank + 1 and enlarged.added == 1
+        assert "1 added" in enlarged.describe()
+
+    def test_the_description_names_the_axes(self):
+        _, prior, _ = circle_problem()
+        text = MeasureFamily(Band(2), contrast=1.0).resolve(prior).describe(draws=8)
+        for phrase in ("support", "Gaussian part", "contrast", "resolution", "draws"):
+            assert phrase in text
+
+
+# ------------------------------------------------------------------ #
+#                     Supports: what the theory says                 #
+# ------------------------------------------------------------------ #
+
+
+def wide_linear_gaussian():
+    """A linear problem on R^5 with three data and a prior of nonzero mean."""
+    rng = np.random.default_rng(40)
+    n = 5
+    space = EuclideanSpace(n)
+    b = rng.standard_normal((n, n))
+    prior = GaussianMeasure.from_covariance_matrix(
+        space, b @ b.T / n + 0.5 * np.eye(n), form="components",
+        expectation=0.3 * rng.standard_normal(n),
+    )
+    data_space = EuclideanSpace(3)
+    operator = LinearOperator.from_matrix(
+        space, data_space, rng.standard_normal((3, n)), form="components"
+    )
+    error = GaussianMeasure.from_standard_deviation(data_space, 0.5)
+    problem = LinearForwardProblem(operator, error=error)
+    data = operator(prior.sample(rng=rng)) + 0.5 * rng.standard_normal(3)
+    return problem, prior, data
+
+
+class TestSupports:
+    def test_the_linearized_support_error_is_the_exact_gap(self):
+        """For a linear problem, the best measure that keeps the prior's
+        conditional law given ``R u`` is the posterior with the potential
+        replaced by its conditional mean, a linear posterior for the forward
+        operator ``G S R``; its relative entropy to the posterior is the
+        informed directions' support error."""
+        problem, prior, data = wide_linear_gaussian()
+        laplace = LaplaceApproximation.from_problem(
+            problem, prior, rank=3, rng=np.random.default_rng(41)
+        )
+        informed = laplace.informed_directions(data)
+        exact = LinearGaussianInversion(problem, prior)(data)
+        space = prior.domain
+        c0 = prior.covariance.matrix(form="components")
+        m0 = prior.expectation
+        g = problem.forward_operator.matrix(form="components")
+        noise = 0.25 * np.eye(3)
+        assert informed.count == 3
+        for rank in range(informed.count + 1):
+            if rank == 0:
+                best = prior
+            else:
+                r = np.array([space.to_components(f) for f in informed.functionals[:rank]])
+                s = c0 @ r.T @ np.linalg.inv(r @ c0 @ r.T)
+                forward = g @ s @ r
+                shifted = data - g @ (np.eye(5) - s @ r) @ m0
+                precision = np.linalg.inv(c0) + forward.T @ np.linalg.solve(noise, forward)
+                covariance = np.linalg.inv(precision)
+                residual = np.linalg.solve(noise, shifted - forward @ m0)
+                mean = m0 + covariance @ forward.T @ residual
+                best = GaussianMeasure.from_covariance_matrix(
+                    space, 0.5 * (covariance + covariance.T), form="components",
+                    expectation=mean,
+                )
+            assert informed.support_error(rank) == pytest.approx(
+                best.kl_divergence(exact), rel=1e-6, abs=1e-9
+            )
+
+    def test_the_diagnostic_vanishes_when_the_data_see_only_the_functionals(self):
+        """The circle's data are functions of six arc integrals: off their
+        support the potential's gradient is zero, and off a band's it is not."""
+        problem, prior, data = circle_problem()
+        target = Target(problem.potential(data), prior)
+        posterior = SampleAverage(
+            draws=4, optimizer=LBFGS(max_iterations=1), rng=np.random.default_rng(42)
+        )(target, TransportMap(stages=[Displacement(coupling=SpectralCoupling(count=2))]))
+        arcs = [
+            (np.array([a]), np.array([a + 1.2]))
+            for a in np.linspace(0.0, 2.0 * np.pi, 7)[:-1]
+        ]
+        paths = prior.domain.path_integral_operator(arcs, dense=True)
+        whole = posterior.estimate_support_error(draws=6, rng=np.random.default_rng(43))
+        seen = posterior.estimate_support_error(
+            functionals=paths, draws=6, rng=np.random.default_rng(43)
+        )
+        band = MeasureFamily(Band(2)).resolve(prior).functionals
+        coarse = posterior.estimate_support_error(
+            functionals=band, draws=6, rng=np.random.default_rng(43)
+        )
+        assert whole.mean.value > 0.0
+        assert seen.maximum <= 1e-12 * whole.maximum
+        assert coarse.mean.value > 1e-3 * whole.mean.value
+        assert coarse.count_for(0.0) <= 6
+
+    def test_the_diagnostic_s_directions_remove_their_share(self):
+        """Adding the leading direction lowers the estimate by half its
+        share, at the same draws."""
+        problem, prior, data = circle_problem()
+        target = Target(problem.potential(data), prior)
+        posterior = SampleAverage(
+            draws=4, optimizer=LBFGS(max_iterations=1), rng=np.random.default_rng(44)
+        )(target, TransportMap(stages=[Displacement(coupling=SpectralCoupling(count=2))]))
+        family = MeasureFamily(Band(2))
+        resolved = family.resolve(prior)
+        before = posterior.estimate_support_error(
+            functionals=resolved.functionals, draws=6, rng=np.random.default_rng(45)
+        )
+        enlarged = family.enlarged(resolved, before.directions(1))
+        after = posterior.estimate_support_error(
+            functionals=enlarged.functionals, draws=6, rng=np.random.default_rng(45)
+        )
+        assert after.mean.value == pytest.approx(before.remaining(1), rel=1e-8, abs=1e-12)
+
